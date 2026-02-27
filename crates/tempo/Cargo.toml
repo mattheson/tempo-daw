@@ -1,0 +1,11 @@
+[package]
+name = "tempo"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "tempo"
+path = "src/main.rs"
+
+[dependencies]
+cpal = "0.17.3"

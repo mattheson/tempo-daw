@@ -1,0 +1,11 @@
+[package]
+name = "vis"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "vis"
+path = "src/main.rs"
+
+[dependencies]
+plotters = "0.3"
