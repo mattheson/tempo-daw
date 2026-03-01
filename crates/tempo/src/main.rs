@@ -324,7 +324,7 @@ struct ADSR {
     decay_ms: f32,
     // 0-1
     sustain_amp: f32,
-    // time from sustain_amp -> 0
+    // time from last amp while held -> 0
     release_ms: f32,
 }
 
@@ -333,7 +333,7 @@ enum ADSRState {
     Attack { curr_ms: f32 },
     Decay { curr_ms: f32 },
     Sustain,
-    Release { curr_ms: f32 },
+    Release { final_amp: f32, curr_ms: f32 },
 }
 
 struct ADSRConfig {
@@ -370,25 +370,44 @@ impl ADSR {
                 }
             }
             ADSRState::Attack { curr_ms } => {
-                *curr_ms += dt;
-                if *curr_ms >= self.attack_ms {
-                    self.state = ADSRState::Decay {
-                        curr_ms: *curr_ms - self.attack_ms,
+                if held {
+                    *curr_ms += dt;
+                    if *curr_ms >= self.attack_ms {
+                        self.state = ADSRState::Decay {
+                            curr_ms: *curr_ms - self.attack_ms,
+                        }
                     }
+                } else {
+                    let final_amp = self.read();
+                    self.state = ADSRState::Release {
+                        final_amp,
+                        curr_ms: 0.,
+                    };
                 }
             }
             ADSRState::Decay { curr_ms } => {
-                *curr_ms += dt;
-                if *curr_ms >= self.decay_ms {
-                    self.state = ADSRState::Sustain
+                if held {
+                    *curr_ms += dt;
+                    if *curr_ms >= self.decay_ms {
+                        self.state = ADSRState::Sustain
+                    }
+                } else {
+                    let final_amp = self.read();
+                    self.state = ADSRState::Release {
+                        final_amp,
+                        curr_ms: 0.,
+                    };
                 }
             }
             ADSRState::Sustain => {
                 if !held {
-                    self.state = ADSRState::Release { curr_ms: 0. }
+                    self.state = ADSRState::Release {
+                        final_amp: self.sustain_amp,
+                        curr_ms: 0.,
+                    }
                 }
             }
-            ADSRState::Release { curr_ms } => {
+            ADSRState::Release { curr_ms, .. } => {
                 *curr_ms += dt;
                 if *curr_ms >= self.release_ms {
                     self.state = ADSRState::Inactive
@@ -399,14 +418,21 @@ impl ADSR {
 
     /// returns amp (0-1)
     fn read(&self) -> f32 {
+        // let bruh =
+        //     |t: f32, c: f32| -> f32 { f32::exp(-t / c) - ((1. / ::std::f32::consts::E) * (t / c)) };
+
+        const BBBRUH: f32 = 1. / ::std::f32::consts::E;
+
+        let bruh = |t: f32, c: f32| -> f32 { (f32::exp(-t / c) - BBBRUH) / (1. - BBBRUH) };
+
         match self.state {
             ADSRState::Inactive => 0.,
-            ADSRState::Attack { curr_ms } => curr_ms / self.attack_ms,
+            ADSRState::Attack { curr_ms } => bruh(self.attack_ms - curr_ms, self.attack_ms),
             ADSRState::Decay { curr_ms } => {
-                1. - ((1. - self.sustain_amp) * (curr_ms / self.decay_ms))
+                1. - ((1. - self.sustain_amp) * bruh(self.decay_ms - curr_ms, self.decay_ms))
             }
             ADSRState::Sustain => self.sustain_amp,
-            ADSRState::Release { curr_ms } => self.sustain_amp * (1. - (curr_ms / self.release_ms)),
+            ADSRState::Release { final_amp, curr_ms } => final_amp * bruh(curr_ms, self.release_ms),
         }
     }
 }
@@ -423,18 +449,17 @@ pub fn adsr_test(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal::St
     let dt = phase_delta / TAU;
 
     let mut adsr = ADSR::new(ADSRConfig {
-        attack_ms: 200.,
+        attack_ms: 10.,
         decay_ms: 100.,
-        sustain_amp: 0.5,
-        release_ms: 200.,
+        sustain_amp: 0.2,
+        release_ms: 300.,
     });
 
     let mut ms: f32 = 0.;
     let d_ms: f32 = 1000. / config.sample_rate as f32;
 
-    const ADSR_MS: f32 = 5. * 1000.;
-
-    println!("d_ms: {d_ms}");
+    const ADSR_MS: f32 = 1. * 1000.;
+    // const ADSR_MS: f32 = 100.;
 
     let stream = device
         .build_output_stream(
@@ -455,6 +480,66 @@ pub fn adsr_test(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal::St
 
                     adsr.tick(d_ms, ms < ADSR_MS);
                     value *= adsr.read();
+
+                    value *= AMP;
+
+                    for sample in frame.iter_mut() {
+                        *sample = value;
+                    }
+
+                    phase = (phase + phase_delta) % TAU;
+                }
+            },
+            |_| {},
+            None,
+        )
+        .unwrap();
+
+    stream.play().unwrap();
+
+    stream
+}
+
+fn build_sine_wavetable(num_samp: usize) -> Vec<f32> {
+    let mut s: Vec<f32> = Vec::with_capacity(num_samp);
+
+    let phase_inc: f32 = TAU / num_samp as f32;
+    let mut phase: f32 = 0.;
+
+    for s in s.iter_mut() {
+        if phase > TAU {
+            break;
+        }
+        *s = f32::sin(phase);
+        phase += phase_inc;
+    }
+
+    s
+}
+
+pub fn wavetable_sine(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal::Stream {
+    const FREQ: f32 = 440.;
+    const AMP: f32 = 0.1;
+
+    let phase_delta = TAU * FREQ / config.sample_rate as f32;
+
+    let mut phase = 0f32;
+    let channels = config.channels as usize;
+
+    let dt = phase_delta / TAU;
+
+    let wt = build_sine_wavetable(1024);
+
+    let stream = device
+        .build_output_stream(
+            &config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                for frame in data.chunks_mut(channels) {
+                    let wt_lo = (((phase / TAU) * (wt.len() - 1) as f32)).trunc() as usize;
+                    let wt_hi = (wt_lo + 1) % wt.len();
+
+                    let lo_idx = wt_pos
+
 
                     value *= AMP;
 

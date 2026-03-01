@@ -24,6 +24,15 @@
 - Phase range is arbitrary — 0 to 2π is convenient for sine waves but a square wave only does a threshold check, so 0 to 1 works fine. Keep consistent if oscillator switches waveforms
 - Phase polarity (starting high vs low) is inaudible for a single oscillator, only matters when mixing multiple signals
 
+### ADSR Envelope
+- State machine with four stages: Attack (0→1), Decay (1→sustain), Sustain (hold at level), Release (current→0)
+- Sustain is a level, not a duration — holds as long as the key is held
+- Release must be triggerable from any stage (attack, decay, sustain) — capture the current amplitude at the moment of release to avoid clicks
+- Linear curves sound mechanical. Exponential curves modeled after RC circuits (capacitor charge/discharge) sound more natural
+- Raw `exp(-t/c)` never reaches 0 — normalize with `(exp(-t/c) - exp(-k)) / (1 - exp(-k))` where k controls steepness
+- Curve shape varies between synths: logarithmic attack (slow start, fast finish) vs exponential attack (fast start, slow finish) — neither is "correct", just different feel
+- TODO: experiment with different curve shapes and a configurable steepness parameter
+
 ### Performance
 - TODO: benchmark `f32::sin()` vs wavetable lookup + linear interpolation. sin() uses libm polynomial approximation (~10-20 cycles), wavetable is array read + interpolation (~2-5 cycles). Real advantage of wavetables is any waveform costs the same as sine.
 
