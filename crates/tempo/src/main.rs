@@ -1,6 +1,7 @@
 use std::f32::consts::{PI, TAU};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rand::RngExt;
 
 fn main() {
     let host = cpal::default_host();
@@ -17,7 +18,11 @@ fn main() {
     // let _stream = polyblep_saw(&device, &config);
     // let _stream = naive_triangle(&device, &config);
     // let _stream = polyblamp_triangle(&device, &config);
-    let _stream = adsr_test(&device, &config);
+    // let _stream = adsr_test(&device, &config);
+    // let _stream = wavetable_sine(&device, &config);
+    // let _stream = square_with_delay(&device, &config);
+    // let _stream = karplus(&device, &config);
+    let _stream = basic_lowpass(&device, &config);
 
     std::thread::park()
 }
@@ -506,11 +511,11 @@ fn build_sine_wavetable(num_samp: usize) -> Vec<f32> {
     let phase_inc: f32 = TAU / num_samp as f32;
     let mut phase: f32 = 0.;
 
-    for s in s.iter_mut() {
+    for _ in 0..num_samp {
         if phase > TAU {
             break;
         }
-        *s = f32::sin(phase);
+        s.push(f32::sin(phase));
         phase += phase_inc;
     }
 
@@ -526,8 +531,6 @@ pub fn wavetable_sine(device: &cpal::Device, config: &cpal::StreamConfig) -> cpa
     let mut phase = 0f32;
     let channels = config.channels as usize;
 
-    let dt = phase_delta / TAU;
-
     let wt = build_sine_wavetable(1024);
 
     let stream = device
@@ -535,11 +538,171 @@ pub fn wavetable_sine(device: &cpal::Device, config: &cpal::StreamConfig) -> cpa
             &config,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                 for frame in data.chunks_mut(channels) {
-                    let wt_lo = (((phase / TAU) * (wt.len() - 1) as f32)).trunc() as usize;
+                    let i = (phase / TAU) * (wt.len() - 1) as f32;
+                    let wt_lo = i.trunc() as usize;
                     let wt_hi = (wt_lo + 1) % wt.len();
 
-                    let lo_idx = wt_pos
+                    // average, not lin interp!!!
+                    // let mut value = (wt[wt_lo] + wt[wt_hi]) / 2.;
+                    let mut value = ((1. - i.fract()) * wt[wt_lo]) + (i.fract() * wt[wt_hi]);
 
+                    value *= AMP;
+
+                    for sample in frame.iter_mut() {
+                        *sample = value;
+                    }
+
+                    phase = (phase + phase_delta) % TAU;
+                }
+            },
+            |_| {},
+            None,
+        )
+        .unwrap();
+
+    stream.play().unwrap();
+
+    stream
+}
+
+pub fn square_with_delay(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal::Stream {
+    const FREQ: f32 = 110.;
+    const AMP: f32 = 0.1;
+
+    let phase_delta = TAU * FREQ / config.sample_rate as f32;
+
+    let mut phase = 0f32;
+    let channels = config.channels as usize;
+
+    let dt = phase_delta / TAU;
+
+    const DELAY_FEEDBACK: f32 = 0.1;
+    const DELAY_MIX: f32 = 0.8;
+
+    // in s
+    const DELAY_TIME: f32 = 0.013;
+
+    let delay_read_offset: usize = (config.sample_rate as f32 * DELAY_TIME).round() as usize;
+
+    let mut delay_buf: Vec<f32> = vec![0.; config.sample_rate as usize];
+
+    let mut delay_write_idx: usize = 0;
+
+    let stream = device
+        .build_output_stream(
+            &config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                for frame in data.chunks_mut(channels) {
+                    let mut value = if phase < PI { 1. } else { -1. };
+
+                    let t = phase / TAU;
+
+                    // handle rising edge @ phase = 0/2pi
+                    value += polyblep(t, dt);
+
+                    // handling falling edge @ phase = pi
+                    value -= polyblep((t + 0.5) % 1., dt);
+
+                    let delay_read_idx = if delay_write_idx < delay_read_offset {
+                        delay_buf.len() - (delay_read_offset - delay_write_idx)
+                    } else {
+                        delay_write_idx - delay_read_offset
+                    };
+
+                    let delay_samp = delay_buf[delay_read_idx];
+                    let mut mixed_value = (delay_samp * DELAY_MIX) + (value * (1. - DELAY_MIX));
+
+                    delay_buf[delay_write_idx] = value + (delay_samp * DELAY_FEEDBACK);
+
+                    mixed_value *= AMP;
+
+                    for sample in frame.iter_mut() {
+                        *sample = mixed_value;
+                    }
+
+                    phase = (phase + phase_delta) % TAU;
+                    delay_write_idx = (delay_write_idx + 1) % delay_buf.len();
+                }
+            },
+            |_| {},
+            None,
+        )
+        .unwrap();
+
+    stream.play().unwrap();
+
+    stream
+}
+
+pub fn karplus(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal::Stream {
+    const FREQ: f32 = 110.;
+    const AMP: f32 = 0.2;
+
+    let channels = config.channels as usize;
+
+    let mut rng = rand::rng();
+
+    let mut samples: Vec<f32> = std::iter::repeat_with(|| rng.random_range(-1f32..=1f32))
+        .take((config.sample_rate as f32 / FREQ).round() as usize)
+        .collect();
+
+    let mut i: usize = 0;
+
+    let stream = device
+        .build_output_stream(
+            &config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                for frame in data.chunks_mut(channels) {
+                    let samp = samples[i];
+                    let prev = samples[if i == 0 { samples.len() - 1 } else { i - 1 }];
+
+                    let mut samp = (samp + prev) / 2.;
+                    samples[i] = samp;
+
+                    samp *= AMP;
+
+                    for sample in frame.iter_mut() {
+                        *sample = samp;
+                    }
+
+                    i = (i + 1) % samples.len();
+                }
+            },
+            |_| {},
+            None,
+        )
+        .unwrap();
+
+    stream.play().unwrap();
+
+    stream
+}
+
+pub fn basic_lowpass(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal::Stream {
+    const FREQ: f32 = 440.;
+    const AMP: f32 = 0.1;
+
+    let phase_delta = TAU * FREQ / config.sample_rate as f32;
+
+    let mut phase = 0f32;
+    let channels = config.channels as usize;
+
+    let dt = phase_delta / TAU;
+
+    let stream = device
+        .build_output_stream(
+            &config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                for frame in data.chunks_mut(channels) {
+                    let mut value = if phase < PI { 1. } else { -1. };
+
+                    let t = phase / TAU;
+
+                    // handle rising edge @ phase = 0/2pi
+                    value += polyblep(t, dt);
+
+                    // handling falling edge @ phase = pi
+                    value -= polyblep((t + 0.5) % 1., dt);
 
                     value *= AMP;
 

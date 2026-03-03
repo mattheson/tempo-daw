@@ -9,3 +9,4 @@ path = "src/main.rs"
 
 [dependencies]
 cpal = "0.17.3"
+rand = "0.10.0"

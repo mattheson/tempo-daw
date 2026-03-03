@@ -8,22 +8,23 @@ Hands-on projects building toward DAW engine fundamentals.
 - [x] Understand the realtime audio callback model
 
 ## Waveform Generation
-- [ ] Square wave (sign of sine, or threshold-based)
-- [ ] Sawtooth wave
-- [ ] Triangle wave
+- [x] Square wave (naive + polyBLEP)
+- [x] Sawtooth wave (naive + polyBLEP)
+- [x] Triangle wave (naive + polyBLAMP)
 - [ ] Mix/switch between waveforms
 
 ## Wavetable Oscillator
-- [ ] Precompute a single-cycle waveform into a table
-- [ ] Read from table using phase accumulator
-- [ ] Interpolation between table entries (linear, then try cubic)
+- [x] Precompute a single-cycle waveform into a table
+- [x] Read from table using phase accumulator
+- [x] Interpolation between table entries (linear, then try cubic)
 - [ ] Swap tables to switch waveforms (sine, square, saw, custom)
 - [ ] Compare CPU usage vs computing sin() per sample
 
 ## ADSR Envelope
-- [ ] Implement attack/decay/sustain/release state machine
-- [ ] Apply envelope to oscillator amplitude
+- [x] Implement attack/decay/sustain/release state machine
+- [x] Apply envelope to oscillator amplitude (exponential curves)
 - [ ] Trigger and release via keyboard/stdin
+- [ ] explore adsr curve types
 
 ## Playable Synth
 - [ ] Map keyboard or MIDI input to note frequencies
@@ -59,9 +60,10 @@ Hands-on projects building toward DAW engine fundamentals.
 - [ ] Transport: play, stop, loop
 
 ## Delay Effect
-- [ ] Circular buffer implementation
-- [ ] Read/write heads with offset
-- [ ] Feedback control
+- [x] Circular buffer implementation
+- [x] Read/write heads with offset
+- [x] Feedback control
+- [x] Wet/dry mix
 - [ ] Process audio in-place
 
 ## FM Synthesis
@@ -109,9 +111,10 @@ Hands-on projects building toward DAW engine fundamentals.
 - [ ] Anti-aliasing filters
 
 ## Karplus-Strong String Synthesis
-- [ ] Physical modeling approach
-- [ ] Feedback delay with filtering
-- [ ] Simple but produces realistic plucked string sounds
+- [x] Physical modeling approach
+- [x] Feedback delay with filtering
+- [x] Simple but produces realistic plucked string sounds
+- [ ] Understand the math/theory behind why it works
 
 ## Lock-Free Communication
 - [ ] Ring buffer between threads
