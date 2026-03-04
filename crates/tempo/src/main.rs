@@ -689,6 +689,28 @@ pub fn basic_lowpass(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal
 
     let dt = phase_delta / TAU;
 
+    const LP_FREQ: f32 = 10000.;
+
+    if LP_FREQ > config.sample_rate as f32 {
+        panic!(
+            "lp freq {LP_FREQ} is outside of sample range {}",
+            config.sample_rate
+        );
+    }
+    const E: f32 = ::std::f32::consts::E;
+
+    let lp_a: f32 = 1. - E.powf(-(TAU * LP_FREQ) / config.sample_rate as f32);
+
+    let mut sample: f32 = 0.;
+
+    /*
+    output = previous_output + alpha * (input - previous_output)
+
+    alpha <-> hz
+
+    alpha
+     */
+
     let stream = device
         .build_output_stream(
             &config,
@@ -704,10 +726,14 @@ pub fn basic_lowpass(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal
                     // handling falling edge @ phase = pi
                     value -= polyblep((t + 0.5) % 1., dt);
 
+                    sample = sample + (lp_a * (value - sample));
+
+                    value = sample;
+
                     value *= AMP;
 
-                    for sample in frame.iter_mut() {
-                        *sample = value;
+                    for s in frame.iter_mut() {
+                        *s = value;
                     }
 
                     phase = (phase + phase_delta) % TAU;
