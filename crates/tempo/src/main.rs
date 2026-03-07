@@ -1,9 +1,36 @@
-use std::f32::consts::{PI, TAU};
+use std::{
+    any::Any,
+    f32::consts::{PI, TAU},
+    path::{Path, PathBuf},
+};
 
+use clap::Parser;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rand::RngExt;
+use symphonia::{
+    core::{
+        audio::{AudioBufferRef, SampleBuffer},
+        codecs::{CodecParameters, Decoder, DecoderOptions},
+        conv::IntoSample,
+        formats::{FormatOptions, FormatReader},
+        io::{MediaSourceStream, MediaSourceStreamOptions},
+        meta::MetadataOptions,
+        probe::Hint,
+        units::Duration,
+    },
+    default::{codecs::PcmDecoder, formats::WavReader},
+};
+
+#[derive(clap::Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    /// wav filename to play
+    wav: Option<String>,
+}
 
 fn main() {
+    let args = Args::parse();
+
     let host = cpal::default_host();
 
     let device = host.default_output_device().expect("an audio device");
@@ -11,6 +38,12 @@ fn main() {
     println!("device: {:#?}", device.description().unwrap());
 
     let config = device.default_output_config().expect("a config").config();
+
+    if let Some(wav) = args.wav {
+        let filename: PathBuf = wav.try_into().unwrap();
+        let _stream = wav_playback(filename, &device, &config);
+        std::thread::park()
+    }
 
     // let _stream = naive_square(&device, &config);
     // let _stream = polyblep_square(&device, &config);
@@ -22,7 +55,7 @@ fn main() {
     // let _stream = wavetable_sine(&device, &config);
     // let _stream = square_with_delay(&device, &config);
     // let _stream = karplus(&device, &config);
-    let _stream = basic_lowpass(&device, &config);
+    // let _stream = basic_lowpass(&device, &config);
 
     std::thread::park()
 }
@@ -703,14 +736,6 @@ pub fn basic_lowpass(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal
 
     let mut sample: f32 = 0.;
 
-    /*
-    output = previous_output + alpha * (input - previous_output)
-
-    alpha <-> hz
-
-    alpha
-     */
-
     let stream = device
         .build_output_stream(
             &config,
@@ -737,6 +762,91 @@ pub fn basic_lowpass(device: &cpal::Device, config: &cpal::StreamConfig) -> cpal
                     }
 
                     phase = (phase + phase_delta) % TAU;
+                }
+            },
+            |_| {},
+            None,
+        )
+        .unwrap();
+
+    stream.play().unwrap();
+
+    stream
+}
+
+pub fn wav_playback<P>(
+    filename: P,
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+) -> cpal::Stream
+where
+    P: AsRef<Path>,
+{
+    let codecs = symphonia::default::get_codecs();
+
+    let wav_file = std::fs::File::open(filename).expect("wav");
+    let s = MediaSourceStream::new(Box::new(wav_file), MediaSourceStreamOptions::default());
+    let mut wav = WavReader::try_new(s, &FormatOptions::default()).unwrap();
+
+    let mut codec = codecs
+        .make(
+            &wav.default_track().unwrap().codec_params,
+            &DecoderOptions::default(),
+        )
+        .unwrap();
+
+    let track = wav.default_track().expect("default track");
+
+    if track.codec_params.channels.expect("channel count").count() != 2 {
+        panic!("expected 2 channels on default track for wav")
+    }
+
+    let wav_sr = track
+        .codec_params
+        .sample_rate
+        .expect("sample rate for default track");
+
+    println!("sample rate: {wav_sr}");
+
+    let mut wav_samples: Vec<f32> = Vec::new();
+    // let mut buf: SampleBuffer<f32> = SampleBuffer::new(config.sample_rate as u64, );
+
+    while let Ok(p) = wav.next_packet() {
+        let p = codec.decode(&p).unwrap();
+        let spec = p.spec().clone();
+        let mut buf = SampleBuffer::<f32>::new(p.capacity() as u64, spec);
+        buf.copy_interleaved_ref(p);
+
+        wav_samples.extend_from_slice(buf.samples());
+    }
+
+    println!("loaded samples: {}", wav_samples.len());
+
+    // big TODO need to handle sr conversion
+
+    const AMP: f32 = 0.1;
+
+    let channels = config.channels as usize;
+
+    let mut samp_idx: usize = 0;
+
+    let stream = device
+        .build_output_stream(
+            &config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                for frame in data.chunks_mut(channels) {
+                    for (off, s) in frame.iter_mut().enumerate() {
+                        let mut value: f32 = if wav_samples.len() > samp_idx {
+                            wav_samples[samp_idx + off]
+                        } else {
+                            0.
+                        };
+
+                        value *= AMP;
+                        *s = value;
+                    }
+
+                    samp_idx += channels;
                 }
             },
             |_| {},

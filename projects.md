@@ -32,8 +32,8 @@ Hands-on projects building toward DAW engine fundamentals.
 - [ ] Note on / note off handling
 
 ## Low-Pass Filter
-- [ ] Implement a basic one-pole low-pass filter
-- [ ] Cutoff frequency control
+- [x] Implement a basic one-pole low-pass filter
+- [x] Cutoff frequency control
 - [ ] Resonance (second-order filter)
 
 ## Subtractive Synth
@@ -42,9 +42,10 @@ Hands-on projects building toward DAW engine fundamentals.
 - [ ] Combine previous oscillator, filter, and envelope projects
 
 ## WAV File Playback
-- [ ] Parse/decode WAV files
-- [ ] Stream audio data to output
-- [ ] Handle different sample rates and channel counts
+- [x] Parse/decode WAV files (symphonia)
+- [x] Stream audio data to output
+- [ ] Sample rate conversion (44100↔48000 etc.)
+- [ ] Handle different channel counts (mono↔stereo)
 - [ ] Seeking (jump to position)
 
 ## Multi-Track Mixer
