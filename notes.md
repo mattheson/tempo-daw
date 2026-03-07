@@ -68,6 +68,46 @@
 - Reference impl: [martinfinke/PolyBLEP](https://github.com/martinfinke/PolyBLEP/blob/master/PolyBLEP.cpp) includes a `blamp()` function and triangle wave using it
 - TODO: revisit the math more carefully — work through integrating polyBLEP → polyBLAMP by hand to build better intuition for the scaling factor (`4 * dt`)
 
+### Delay Effect
+- Circular buffer (ring buffer) with read/write heads
+- Write head advances by 1 each sample, wraps with modulo
+- Read head = write head minus delay offset (in samples: `delay_time_seconds * sample_rate`)
+- Feedback: mix the delayed output back into what gets written — `buffer[write] = input + delayed * feedback`
+- Feedback of 0 = single echo, approaching 1.0 = echoes barely decay (careful with ears)
+- Wet/dry mix: blend original and delayed signal
+- Very short delay times (~1-20ms) produce flanging/chorus effects rather than distinct echoes
+
+### Karplus-Strong
+- Physical modeling of a plucked string using delay + filter
+- Fill a short buffer with random noise (the "pluck"), length = sample_rate / freq
+- Each sample: average with neighbor `(sample[n] + sample[n-1]) / 2` (crude low-pass filter)
+- High harmonics decay faster each lap through the buffer, sound goes from noisy to tonal to silence — like a real string
+- Delay line = string, filter = energy loss at bridge, noise = finger pluck
+
+### Low-Pass Filter
+- One-pole filter: `output = prev + alpha * (input - prev)`
+- Alpha controls cutoff: 0 = blocks everything, 1 = passes everything
+- Alpha from frequency: `alpha = 1 - e^(-2π * fc / sr)` — derived from discretizing an analog RC circuit
+- The 2π comes from `fc = 1/(2πRC)`, not from Euler's formula
+- Nonlinear relationship between alpha and cutoff frequency
+
+### WAV File I/O
+- Using symphonia for decoding — handles WAV, MP3, FLAC, OGG, etc.
+- Flow: open file → MediaSourceStream → probe/format reader → decoder → SampleBuffer
+- Packets are encoded data, decoder turns them into audio buffers, SampleBuffer converts to interleaved f32
+- Track metadata (sample rate, channels, bit depth) available on `track.codec_params`
+- Must handle sample rate conversion if file SR ≠ output SR (same problem as wavetable interpolation — fractional index + lerp)
+- Must handle channel count differences (stereo WAV = interleaved [L, R, L, R...])
+
+### Lock-Free Communication
+- Audio thread must never block, never allocate, never wait
+- **Atomics**: simple latest-value params (volume, freq). Use AtomicU32 + f32::to_bits/from_bits for floats
+- **SPSC ring buffer**: one writer, one reader, two atomic indices. The workhorse for events (note on/off), disk streaming, FFT data
+- **Triple buffer**: three buffers + atomic swap. Producer never blocks, consumer always gets latest complete snapshot. Good for large data (FFT frames)
+- **Memory ordering**: Relaxed (just atomicity), Release/Acquire (the main pair — writer Release ensures writes visible, reader Acquire sees them), SeqCst (strongest, rarely needed)
+- **DAW communication patterns**: UI→Audio (atomics for knobs, ring buffer for events), Audio→UI (ring buffer or triple buffer for meters/FFT), Disk→Audio (ring buffer with read-ahead thread)
+- Rust crates: `rtrb` (realtime SPSC ring buffer), `atomic_float`
+
 ### Resources
 
 #### Learning Paths
