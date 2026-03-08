@@ -36,3 +36,42 @@
 2. Derive `alpha = 1 - e^(-2π*fc/sr)` from the RC time constant and sample rate
 3. Plot alpha vs cutoff frequency for a fixed sample rate — observe the nonlinear relationship
 4. Explore: what happens to alpha as fc approaches sr/2 (Nyquist)? As fc approaches 0?
+
+## Atomic Memory Orderings
+
+**Gap**: Understanding when to use Relaxed, Release/Acquire, and SeqCst memory orderings. Currently using the correct orderings in the SPSC ring buffer by following the pattern (Release when advancing your own index, Acquire when reading the other's), but without deep understanding of *why* these are correct or what could go wrong with weaker orderings.
+
+**Context**: Came up while implementing the SPSC ring buffer. The ordering rules were applied as a recipe rather than from first principles.
+
+**What to understand**:
+- What "reordering" actually means — compiler and CPU can both reorder memory operations
+- Relaxed: only guarantees atomicity, no ordering constraints. Why is it safe for reading your *own* index?
+- Release: all prior writes become visible to a thread that Acquires the same atomic. Why the producer must Release after writing data to the buffer slot
+- Acquire: sees all writes that happened before the matching Release. Why the consumer must Acquire before reading the buffer slot
+- SeqCst: total global ordering across all threads. When is this actually needed vs Release/Acquire?
+- The "happens-before" relationship and how Release/Acquire creates it
+
+**Exercises**:
+1. Draw a timeline diagram: two threads, show how reordering without Release/Acquire could cause the consumer to read an uninitialized slot
+2. Trace through the SPSC push/pop with the orderings removed (all Relaxed) — identify the specific failure scenario
+3. Research: find a real-world example where SeqCst is necessary and Release/Acquire isn't sufficient
+4. Read the Rustonomicon section on atomics and the `std::sync::atomic` docs
+
+## Testing Lock-Free Data Structures
+
+**Gap**: How to test and gain confidence that the SPSC ring buffer implementation is correct. Lock-free code can have subtle bugs that only manifest under specific timing/interleaving conditions.
+
+**Context**: The SPSC ring buffer passes a basic 10,000-element test, but that doesn't prove correctness under all conditions.
+
+**What to explore**:
+- Stress testing: run millions of operations across threads, verify no data loss or corruption
+- Loom (Rust crate): model checker that explores all possible thread interleavings — can find bugs that stress tests miss
+- Miri: Rust's undefined behavior detector, can catch data races and invalid memory access
+- Property-based testing: generate random sequences of push/pop operations and verify invariants hold
+- Key invariants to verify: no data loss, no duplication, FIFO ordering preserved, no reads of uninitialized data
+
+**Exercises**:
+1. Write a stress test: producer sends 0..N, consumer collects all values, verify the received sequence is exactly 0..N in order
+2. Vary buffer sizes (tiny like 2, and large like 1024) — edge cases around wrapping
+3. Try running the ring buffer under Miri (`cargo +nightly miri run`) — see if it catches any UB
+4. Research Loom and how it exhaustively tests atomic orderings

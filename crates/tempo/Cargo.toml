@@ -8,7 +8,12 @@ name = "tempo"
 path = "src/main.rs"
 
 [dependencies]
+assert_no_alloc = "1.1.2"
 clap = { version = "4.5.60", features = ["derive"] }
 cpal = "0.17.3"
+crossterm = "0.29.0"
+fundsp = "0.23.0"
 rand = "0.10.0"
+rtrb = "0.3.3"
 symphonia = { version = "0.5.5", features = ["all"] }
+wmidi = "4.0.10"
