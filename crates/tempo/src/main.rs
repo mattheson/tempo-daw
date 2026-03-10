@@ -1,6 +1,8 @@
 mod args;
+mod engine;
 mod synth;
-mod terminal;
+mod test;
+mod ui;
 
 use clap::Parser;
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -23,6 +25,7 @@ fn main() {
     );
 
     match args.command {
-        Subcommands::Synth => synth::run(device, config),
+        Subcommands::Test => test::test(device, config),
+        Subcommands::Ui => ui::run(),
     }
 }

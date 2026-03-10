@@ -2,7 +2,8 @@ use clap::{Parser, Subcommand};
 
 #[derive(Subcommand, Debug)]
 pub enum Subcommands {
-    Synth,
+    Test,
+    Ui,
 }
 
 #[derive(Parser, Debug)]

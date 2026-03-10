@@ -15,5 +15,8 @@ crossterm = "0.29.0"
 fundsp = "0.23.0"
 rand = "0.10.0"
 rtrb = "0.3.3"
+slotmap = "1.1.1"
 symphonia = { version = "0.5.5", features = ["all"] }
 wmidi = "4.0.10"
+gpui = { git = "https://github.com/zed-industries/zed" }
+gpui_platform = { git = "https://github.com/zed-industries/zed" }
