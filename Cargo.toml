@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/*", "graphics"]
 default-members = ["crates/tempo"]
