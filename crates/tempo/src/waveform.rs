@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use bytemuck::{Pod, Zeroable};
 use tempo_model::{AudioAssetId, AudioData};
 
 use crate::quad::{ClipRect, Color};
@@ -11,39 +12,36 @@ const MIP_SHADER_SRC: &str = include_str!("shaders/waveform_mip.wgsl");
 const WAVEFORM_SHADER_SRC: &str = include_str!("shaders/waveform.wgsl");
 
 const MIP_STRIDES: [u32; 5] = [16, 64, 256, 1024, 4096];
+const MAX_WG_PER_DIM: u32 = 65_535;
 
 /// GPU waveform instance matching `WaveformInstance` in `shaders/waveform.wgsl` (64 bytes).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct WaveformInstance {
     pub bounds: [f32; 4],
     pub color: [f32; 4],
     pub clip_rect: [f32; 4],
-    pub params: [f32; 4],
+    pub start_sample_int: u32,
+    pub start_sample_frac: f32,
+    pub samples_per_logical_px: f32,
+    pub gain: f32,
 }
 
-impl WaveformInstance {
-    pub const SIZE_BYTES: usize = 64;
-
-    fn write_bytes(&self, out: &mut Vec<u8>) {
-        for lane in [self.bounds, self.color, self.clip_rect, self.params] {
-            for f in lane {
-                out.extend_from_slice(&f.to_ne_bytes());
-            }
-        }
-    }
-}
-
-/// CPU-side list of waveform draws collected during paint, paired with their audio asset data.
+/// CPU-side list of waveform instances collected in painter's order.
 #[derive(Default)]
 pub struct WaveformBatch {
-    entries: Vec<(AudioAssetId, Arc<AudioData>, WaveformInstance)>,
-    bytes: Vec<u8>,
+    instances: Vec<WaveformInstance>,
+    assets: Vec<(AudioAssetId, Arc<AudioData>)>,
 }
 
 impl WaveformBatch {
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.instances.clear();
+        self.assets.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.instances.len()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -57,44 +55,44 @@ impl WaveformBatch {
         h: f32,
         color: Color,
         clip: ClipRect,
-        start_sample: f32,
+        start_sample: f64,
         samples_per_logical_px: f32,
         gain: f32,
-    ) {
+    ) -> Option<u32> {
         if w <= 0.0 || h <= 0.0 {
-            return;
+            return None;
         }
-        self.entries.push((
-            asset_id,
-            asset,
-            WaveformInstance {
-                bounds: [x, y, w, h],
-                color: color.to_array(),
-                clip_rect: clip.to_array(),
-                params: [start_sample, samples_per_logical_px, gain, 0.0],
-            },
-        ));
+        let clamped = start_sample.max(0.0);
+        let start_sample_int = clamped.floor().min(u32::MAX as f64) as u32;
+        let start_sample_frac = (clamped - start_sample_int as f64) as f32;
+
+        let idx = self.instances.len() as u32;
+        self.instances.push(WaveformInstance {
+            bounds: [x, y, w, h],
+            color: color.to_array(),
+            clip_rect: clip.to_array(),
+            start_sample_int,
+            start_sample_frac,
+            samples_per_logical_px,
+            gain,
+        });
+        if !self.assets.iter().any(|(id, _)| *id == asset_id) {
+            self.assets.push((asset_id, asset));
+        }
+        Some(idx)
+    }
+
+    pub fn instances(&self) -> &[WaveformInstance] {
+        &self.instances
+    }
+
+    pub fn referenced_assets(&self) -> &[(AudioAssetId, Arc<AudioData>)] {
+        &self.assets
     }
 }
 
 #[repr(C)]
-struct Uniforms {
-    logical_size: [f32; 2],
-    scale_factor: f32,
-    _pad: f32,
-}
-
-impl Uniforms {
-    fn to_bytes(&self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&self.logical_size[0].to_ne_bytes());
-        out[4..8].copy_from_slice(&self.logical_size[1].to_ne_bytes());
-        out[8..12].copy_from_slice(&self.scale_factor.to_ne_bytes());
-        out[12..16].copy_from_slice(&self._pad.to_ne_bytes());
-        out
-    }
-}
-
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct MipParams {
     src_offset: u32,
     src_len: u32,
@@ -102,15 +100,11 @@ struct MipParams {
     dst_len: u32,
 }
 
-impl MipParams {
-    fn to_bytes(&self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&self.src_offset.to_ne_bytes());
-        out[4..8].copy_from_slice(&self.src_len.to_ne_bytes());
-        out[8..12].copy_from_slice(&self.dst_offset.to_ne_bytes());
-        out[12..16].copy_from_slice(&self.dst_len.to_ne_bytes());
-        out
-    }
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AssetMeta {
+    info: [u32; 4],
+    levels: [[u32; 4]; 5],
 }
 
 struct GpuWaveformAsset {
@@ -118,11 +112,6 @@ struct GpuWaveformAsset {
     _mip_buf: wgpu::Buffer,
     _meta_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-}
-
-pub struct WaveformDrawRun {
-    pub asset_id: AudioAssetId,
-    pub range: Range<u32>,
 }
 
 pub struct WaveformPipeline {
@@ -133,7 +122,6 @@ pub struct WaveformPipeline {
     render_pipeline: wgpu::RenderPipeline,
     global_bgl: wgpu::BindGroupLayout,
     asset_bgl: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
     global_bg: wgpu::BindGroup,
@@ -144,8 +132,11 @@ pub struct WaveformPipeline {
 impl WaveformPipeline {
     const INITIAL_CAPACITY: usize = 256;
 
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        // Compute mipmap pipeline.
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        uniform_buf: &wgpu::Buffer,
+    ) -> Self {
         let mip_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("waveform_mip_bgl"),
             entries: &[
@@ -208,13 +199,6 @@ impl WaveformPipeline {
             cache: None,
         });
 
-        // Render pipeline: group 0 = per-frame uniforms + instances, group 1 = per-asset buffers.
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("waveform_uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let instance_capacity = Self::INITIAL_CAPACITY;
         let instance_buf = Self::create_instance_buffer(device, instance_capacity);
 
@@ -281,7 +265,7 @@ impl WaveformPipeline {
         });
 
         let global_bg =
-            Self::create_global_bind_group(device, &global_bgl, &uniform_buf, &instance_buf);
+            Self::create_global_bind_group(device, &global_bgl, uniform_buf, &instance_buf);
 
         let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("waveform_render_shader"),
@@ -330,7 +314,6 @@ impl WaveformPipeline {
             render_pipeline,
             global_bgl,
             asset_bgl,
-            uniform_buf,
             instance_buf,
             instance_capacity,
             global_bg,
@@ -341,7 +324,7 @@ impl WaveformPipeline {
     fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("waveform_instances"),
-            size: (capacity * WaveformInstance::SIZE_BYTES) as u64,
+            size: (capacity * std::mem::size_of::<WaveformInstance>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -369,13 +352,9 @@ impl WaveformPipeline {
         })
     }
 
-    pub fn upload_uniforms(&self, queue: &wgpu::Queue, logical_w: f32, logical_h: f32, scale: f32) {
-        let uniforms = Uniforms {
-            logical_size: [logical_w.max(1.0), logical_h.max(1.0)],
-            scale_factor: scale.max(1.0),
-            _pad: 0.0,
-        };
-        queue.write_buffer(&self.uniform_buf, 0, &uniforms.to_bytes());
+    /// Evict GPU buffers for assets no longer present in the project.
+    pub fn retain_assets(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
+        self.assets.retain(|&id, _| keep(id));
     }
 
     /// Upload Level-0 PCM and build its 5-level (min, max) mipmap pyramid on the GPU once per asset.
@@ -390,25 +369,24 @@ impl WaveformPipeline {
             return;
         }
 
-        let pcm_len = data.mono_mix.len().max(1) as u32;
-        let mut pcm_bytes = Vec::with_capacity(pcm_len as usize * 4);
-        if data.mono_mix.is_empty() {
-            pcm_bytes.extend_from_slice(&0.0f32.to_ne_bytes());
+        let max_binding_bytes = device.limits().max_storage_buffer_binding_size as usize;
+        let max_pcm_samples = (max_binding_bytes / 4).max(1);
+        let fallback_zero = [0.0f32];
+        let pcm_slice: &[f32] = if data.mono_mix.is_empty() {
+            &fallback_zero
         } else {
-            for &s in &data.mono_mix {
-                pcm_bytes.extend_from_slice(&s.to_ne_bytes());
-            }
-        }
+            &data.mono_mix[..data.mono_mix.len().min(max_pcm_samples)]
+        };
+        let pcm_len = pcm_slice.len() as u32;
 
         let pcm_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("waveform_pcm"),
-            size: pcm_bytes.len() as u64,
+            size: (pcm_len as u64) * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&pcm_buf, 0, &pcm_bytes);
+        queue.write_buffer(&pcm_buf, 0, bytemuck::cast_slice(pcm_slice));
 
-        // Compute packed offsets and lengths for mip levels 0..5 (strides 16..4096).
         let mut levels = [[0u32; 4]; 5];
         let mut total_mip_entries = 0u32;
         for (k, &stride) in MIP_STRIDES.iter().enumerate() {
@@ -419,30 +397,23 @@ impl WaveformPipeline {
 
         let mip_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("waveform_mip"),
-            size: (total_mip_entries as u64) * 8, // vec2<f32> = 8 bytes
+            size: (total_mip_entries as u64) * 8,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
-        // Pack AssetMeta uniform (96 bytes: info vec4<u32> + 5 level vec4<u32>s).
-        let mut meta_bytes = Vec::with_capacity(96);
-        for v in [pcm_len, 0, 0, 0] {
-            meta_bytes.extend_from_slice(&v.to_ne_bytes());
-        }
-        for lv in &levels {
-            for v in lv {
-                meta_bytes.extend_from_slice(&v.to_ne_bytes());
-            }
-        }
+        let meta = AssetMeta {
+            info: [pcm_len, 0, 0, 0],
+            levels,
+        };
         let meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("waveform_asset_meta"),
-            size: 96,
+            size: std::mem::size_of::<AssetMeta>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&meta_buf, 0, &meta_bytes);
+        queue.write_buffer(&meta_buf, 0, bytemuck::bytes_of(&meta));
 
-        // Dispatch 5 sequential compute passes in one encoder (automatic GPU barriers between passes).
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("waveform_mip_encoder"),
         });
@@ -457,23 +428,19 @@ impl WaveformPipeline {
             let dst_offset = levels[k][0];
             let dst_len = levels[k][1];
 
+            let params = MipParams {
+                src_offset,
+                src_len,
+                dst_offset,
+                dst_len,
+            };
             let param_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("waveform_mip_params"),
-                size: 16,
+                size: std::mem::size_of::<MipParams>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(
-                &param_buf,
-                0,
-                &MipParams {
-                    src_offset,
-                    src_len,
-                    dst_offset,
-                    dst_len,
-                }
-                .to_bytes(),
-            );
+            queue.write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));
 
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("waveform_mip_bg"),
@@ -494,6 +461,11 @@ impl WaveformPipeline {
                 ],
             });
 
+            // 2D workgroup dispatch stays within the 65,535 per-dimension limit for long stems.
+            let total_wg = dst_len.div_ceil(64);
+            let wg_x = total_wg.min(MAX_WG_PER_DIM);
+            let wg_y = total_wg.div_ceil(wg_x);
+
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("waveform_mip_pass"),
@@ -505,7 +477,7 @@ impl WaveformPipeline {
                     &self.mip_next_pipeline
                 });
                 cpass.set_bind_group(0, &bg, &[]);
-                cpass.dispatch_workgroups(dst_len.div_ceil(64), 1, 1);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
             }
 
             param_bufs.push(param_buf);
@@ -543,22 +515,19 @@ impl WaveformPipeline {
         );
     }
 
-    /// Ensure all referenced assets are built on the GPU, group instances by asset, and upload.
     pub fn upload_batch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        batch: &mut WaveformBatch,
-    ) -> Vec<WaveformDrawRun> {
-        let count = batch.entries.len();
+        uniform_buf: &wgpu::Buffer,
+        batch: &WaveformBatch,
+    ) {
+        let count = batch.len();
         if count == 0 {
-            return Vec::new();
+            return;
         }
 
-        // Group instances by asset so clips sharing an audio file render in one instanced call.
-        batch.entries.sort_by_key(|(id, _, _)| id.0);
-
-        for (id, data, _) in &batch.entries {
+        for (id, data) in batch.referenced_assets() {
             self.ensure_asset(device, queue, *id, data);
         }
 
@@ -570,51 +539,32 @@ impl WaveformPipeline {
             self.global_bg = Self::create_global_bind_group(
                 device,
                 &self.global_bgl,
-                &self.uniform_buf,
+                uniform_buf,
                 &self.instance_buf,
             );
         }
 
-        batch.bytes.clear();
-        batch
-            .bytes
-            .reserve(count * WaveformInstance::SIZE_BYTES);
-
-        let mut runs = Vec::new();
-        let mut run_start = 0u32;
-        let mut current_asset = batch.entries[0].0;
-
-        for (i, (id, _, inst)) in batch.entries.iter().enumerate() {
-            inst.write_bytes(&mut batch.bytes);
-            if *id != current_asset {
-                runs.push(WaveformDrawRun {
-                    asset_id: current_asset,
-                    range: run_start..i as u32,
-                });
-                current_asset = *id;
-                run_start = i as u32;
-            }
-        }
-        runs.push(WaveformDrawRun {
-            asset_id: current_asset,
-            range: run_start..count as u32,
-        });
-
-        queue.write_buffer(&self.instance_buf, 0, &batch.bytes);
-        runs
+        queue.write_buffer(
+            &self.instance_buf,
+            0,
+            bytemuck::cast_slice(batch.instances()),
+        );
     }
 
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, runs: &[WaveformDrawRun]) {
-        if runs.is_empty() {
+    pub fn draw_range<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        asset_id: AudioAssetId,
+        range: Range<u32>,
+    ) {
+        if range.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.render_pipeline);
-        pass.set_bind_group(0, &self.global_bg, &[]);
-        for run in runs {
-            if let Some(asset) = self.assets.get(&run.asset_id) {
-                pass.set_bind_group(1, &asset.bind_group, &[]);
-                pass.draw(0..6, run.range.clone());
-            }
+        if let Some(asset) = self.assets.get(&asset_id) {
+            pass.set_pipeline(&self.render_pipeline);
+            pass.set_bind_group(0, &self.global_bg, &[]);
+            pass.set_bind_group(1, &asset.bind_group, &[]);
+            pass.draw(0..6, range);
         }
     }
 }

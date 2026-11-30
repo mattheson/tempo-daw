@@ -58,7 +58,7 @@ impl Sanitizer {
             }
             y_prev = y;
 
-            // Soft knee above 0.95 with hard safety ceiling at +/- 1.0.
+            // Hard safety ceiling at +/- 1.0 to protect output hardware.
             if y.abs() > ceiling {
                 report.clipped = true;
                 y = y.clamp(-ceiling, ceiling);

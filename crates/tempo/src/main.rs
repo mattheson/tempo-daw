@@ -19,8 +19,9 @@ use winit::{
 };
 
 use app::AppState;
-use arrangement::build_arrangement_ui;
+use arrangement::{build_arrangement_ui, timeline_id};
 use gpu::GpuState;
+use transport::TRANSPORT_BAR_HEIGHT;
 use ui::{CursorHint, InteractionState, Modifiers, PinchEvent, Rect, ScrollEvent};
 
 struct App {
@@ -29,6 +30,7 @@ struct App {
     state: AppState,
     modifiers: ModifiersState,
     last_cursor: CursorHint,
+    occluded: bool,
 }
 
 impl App {
@@ -39,6 +41,7 @@ impl App {
             state: AppState::demo(),
             modifiers: ModifiersState::empty(),
             last_cursor: CursorHint::Default,
+            occluded: false,
         }
     }
 
@@ -77,13 +80,18 @@ impl App {
     fn render_frame(&mut self) {
         self.state.flush_audio_sync();
         self.state.sync_from_audio();
-        {
+        let presented = {
             let Some(gpu) = self.gpu.as_mut() else {
                 return;
             };
+            let project = self.state.project();
+            gpu.retain_waveform_assets(|id| project.asset(id).is_some());
             let scale = gpu.scale_factor();
             let mut root = build_arrangement_ui(&self.state, scale);
-            gpu.render(&mut root, &mut self.interaction);
+            gpu.render(&mut root, &mut self.interaction)
+        };
+        if !presented {
+            self.occluded = true;
         }
         self.sync_cursor();
     }
@@ -92,61 +100,85 @@ impl App {
 impl ApplicationHandler for App {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         self.state.flush_audio_sync();
-        if self.state.is_playing() || self.state.meters_active() {
+        if !self.occluded && (self.state.is_playing() || self.state.meters_active()) {
             self.request_redraw();
         }
     }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = WindowAttributes::default()
                 .with_title("Tempo — Arrangement")
-                .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 720.0))
-                .with_visible(false);
+                .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 760.0));
             let window = Arc::new(event_loop.create_window(attrs).unwrap());
-            let mut gpu = GpuState::new(window, event_loop);
-            let scale = gpu.scale_factor();
-            let mut root = build_arrangement_ui(&self.state, scale);
-            gpu.render(&mut root, &mut self.interaction);
-            gpu.wait_idle();
-            gpu.window().set_visible(true);
-            self.gpu = Some(gpu);
+            self.gpu = Some(GpuState::new(window, event_loop));
+            self.request_redraw();
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some((scale, (logical_w, logical_h))) = self
-            .gpu
-            .as_ref()
-            .map(|gpu| (gpu.scale_factor(), gpu.logical_size()))
-        else {
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
+        let scale = gpu.scale_factor();
+        let (logical_w, logical_h) = gpu.logical_size();
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                gpu.wait_idle();
+                self.gpu = None;
+                event_loop.exit();
+            }
 
-            WindowEvent::Resized(new_size) => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.resize(new_size);
-                    let (_, new_logical_h) = gpu.logical_size();
-                    self.state.on_resize(new_logical_h, scale);
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded {
+                    self.request_redraw();
                 }
             }
 
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::Focused(true) => {
+                self.occluded = false;
                 self.request_redraw();
             }
 
-            WindowEvent::ModifiersChanged(mods) => {
-                self.modifiers = mods.state();
+            WindowEvent::Resized(size) => {
+                self.occluded = false;
+                gpu.resize(size);
+                let new_h = size.height as f32 / scale;
+                let timeline_h = self
+                    .interaction
+                    .bounds_of(timeline_id())
+                    .map(|r| (new_h - r.y).max(0.0))
+                    .unwrap_or_else(|| {
+                        (new_h - TRANSPORT_BAR_HEIGHT - self.state.viewport.ruler_height - 2.0 / scale)
+                            .max(0.0)
+                    });
+                self.state.on_resize(timeline_h);
+            }
+
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.occluded = false;
+                self.request_redraw();
+            }
+
+            WindowEvent::ModifiersChanged(new_mods) => {
+                self.modifiers = new_mods.state();
             }
 
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32 / scale, position.y as f32 / scale);
                 let mods = self.current_modifiers();
-                self.interaction.on_cursor_moved(pos, mods, &mut self.state);
+                let dirty = self.interaction.on_cursor_moved(pos, mods, &mut self.state);
                 self.sync_cursor();
-                self.request_redraw();
+                if dirty {
+                    self.request_redraw();
+                }
             }
 
             WindowEvent::CursorLeft { .. } => {
@@ -164,6 +196,8 @@ impl ApplicationHandler for App {
                 }
                 (MouseButton::Left, ElementState::Released) => {
                     self.interaction.on_left_release(&mut self.state);
+                    // Always clear any clip drag even if the active clip scrolled off-screen.
+                    self.state.end_drag();
                     self.sync_cursor();
                     self.request_redraw();
                 }
@@ -227,6 +261,7 @@ impl ApplicationHandler for App {
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
                 let mods = self.current_modifiers();
+                let timeline_bounds = self.interaction.bounds_of(timeline_id());
                 let changed = match &event.logical_key {
                     Key::Named(NamedKey::Space) => {
                         self.state.toggle_playback();
@@ -244,8 +279,8 @@ impl ApplicationHandler for App {
                         ch.as_str(),
                         mods,
                         self.interaction.cursor,
+                        timeline_bounds,
                         logical_w,
-                        scale,
                     ),
                     _ => false,
                 };
@@ -255,9 +290,10 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::DroppedFile(path) => {
+                let timeline_bounds = self.interaction.bounds_of(timeline_id());
                 if self
                     .state
-                    .drop_audio_file(&path, self.interaction.cursor, scale)
+                    .drop_audio_file(&path, self.interaction.cursor, timeline_bounds)
                 {
                     self.request_redraw();
                 }

@@ -11,8 +11,11 @@ struct WaveformInstance {
     color: vec4<f32>,
     // (min_x, min_y, max_x, max_y) in logical pixels.
     clip_rect: vec4<f32>,
-    // (start_sample, samples_per_logical_px, gain, 0.0)
-    params: vec4<f32>,
+    // Exact integer sample origin + fractional sub-sample offset + spp + gain.
+    start_sample_int: u32,
+    start_sample_frac: f32,
+    samples_per_logical_px: f32,
+    gain: f32,
 }
 
 struct AssetMeta {
@@ -68,12 +71,15 @@ fn vs_main(
     return out;
 }
 
-fn sample_lerp(pos: f32, pcm_len: u32) -> f32 {
-    let max_idx = f32(pcm_len - 1u);
-    let clamped = clamp(pos, 0.0, max_idx);
-    let i0 = u32(floor(clamped));
+fn sample_lerp_rel(base: u32, rel_pos: f32, pcm_len: u32) -> f32 {
+    let fl = floor(rel_pos);
+    let idx_i = i32(base) + i32(fl);
+    if (idx_i < 0 || idx_i >= i32(pcm_len)) {
+        return 0.0;
+    }
+    let i0 = u32(idx_i);
     let i1 = min(i0 + 1u, pcm_len - 1u);
-    let frac = clamped - f32(i0);
+    let frac = rel_pos - fl;
     return mix(pcm[i0], pcm[i1], frac);
 }
 
@@ -88,28 +94,34 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 // Evaluate (min, max) amplitude for one physical pixel column, scaled into physical pixels from center.
 fn eval_column_px(
     col_x_phys: f32,
-    start_sample: f32,
+    start_int: u32,
+    start_frac: f32,
     spp_phys: f32,
     pcm_len: u32,
     gain: f32,
     half_h_px: f32,
 ) -> vec2<f32> {
-    let s0 = start_sample + (col_x_phys - 0.5) * spp_phys;
-    let s1 = start_sample + (col_x_phys + 0.5) * spp_phys;
-    let max_f = f32(pcm_len - 1u);
-    let cs0 = clamp(s0, 0.0, max_f);
-    let cs1 = clamp(s1, 0.0, max_f);
+    let rel0 = start_frac + (col_x_phys - 0.5) * spp_phys;
+    let rel1 = start_frac + (col_x_phys + 0.5) * spp_phys;
+    let max_rel = f32(pcm_len) - f32(start_int);
+    let min_rel = -f32(start_int);
+    if (rel1 < min_rel || rel0 >= max_rel) {
+        return vec2<f32>(0.0, 0.0);
+    }
+
+    let c0_i = max(0, i32(start_int) + i32(floor(rel0)));
+    let c1_i = min(i32(pcm_len - 1u), max(0, i32(start_int) + i32(ceil(rel1))));
+    let i0 = u32(c0_i);
+    let i1 = max(i0, u32(c1_i));
 
     var v_min = 0.0;
     var v_max = 0.0;
 
     if (spp_phys < 1.5) {
-        let v = sample_lerp(0.5 * (cs0 + cs1), pcm_len);
+        let v = sample_lerp_rel(start_int, 0.5 * (rel0 + rel1), pcm_len);
         v_min = v;
         v_max = v;
     } else if (spp_phys < 32.0) {
-        let i0 = u32(floor(cs0));
-        let i1 = min(u32(ceil(cs1)), pcm_len - 1u);
         v_min = pcm[i0];
         v_max = v_min;
         for (var i = i0 + 1u; i <= i1; i = i + 1u) {
@@ -133,9 +145,9 @@ fn eval_column_px(
         let lv = asset_meta.levels[lvl];
         let offset = lv.x;
         let len = lv.y;
-        let stride = f32(lv.z);
-        let m0 = min(u32(floor(cs0 / stride)), len - 1u);
-        let m1 = min(u32(floor(cs1 / stride)), len - 1u);
+        let stride = lv.z;
+        let m0 = min(i0 / stride, len - 1u);
+        let m1 = min(i1 / stride, len - 1u);
         var acc = mip[offset + m0];
         for (var m = m0 + 1u; m <= m1; m = m + 1u) {
             let v = mip[offset + m];
@@ -166,11 +178,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let spp_phys = max(w.params.y / s, 0.0001);
+    let spp_phys = max(w.samples_per_logical_px / s, 0.0001);
     let local_x_phys = in.clip_pos.x - w.bounds.x * s;
-    let s0 = w.params.x + (local_x_phys - 0.5) * spp_phys;
-    let s1 = w.params.x + (local_x_phys + 0.5) * spp_phys;
-    if (s1 < 0.0 || s0 >= f32(pcm_len)) {
+    let rel0 = w.start_sample_frac + (local_x_phys - 0.5) * spp_phys;
+    let rel1 = w.start_sample_frac + (local_x_phys + 0.5) * spp_phys;
+    let min_rel = -f32(w.start_sample_int);
+    let max_rel = f32(pcm_len) - f32(w.start_sample_int);
+    if (rel1 < min_rel || rel0 >= max_rel) {
         discard;
     }
 
@@ -180,9 +194,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let p_y_px = (0.5 - (p_logical.y - w.bounds.y) / w.bounds.w) * h_px;
     let p = vec2<f32>(0.0, p_y_px);
 
-    let c_l = eval_column_px(local_x_phys - 1.0, w.params.x, spp_phys, pcm_len, w.params.z, half_h_px);
-    let c_m = eval_column_px(local_x_phys,       w.params.x, spp_phys, pcm_len, w.params.z, half_h_px);
-    let c_r = eval_column_px(local_x_phys + 1.0, w.params.x, spp_phys, pcm_len, w.params.z, half_h_px);
+    let c_l = eval_column_px(local_x_phys - 1.0, w.start_sample_int, w.start_sample_frac, spp_phys, pcm_len, w.gain, half_h_px);
+    let c_m = eval_column_px(local_x_phys,       w.start_sample_int, w.start_sample_frac, spp_phys, pcm_len, w.gain, half_h_px);
+    let c_r = eval_column_px(local_x_phys + 1.0, w.start_sample_int, w.start_sample_frac, spp_phys, pcm_len, w.gain, half_h_px);
 
     // 1. True 2D Euclidean distance to the upper and lower envelope polylines.
     let d_hi = min(

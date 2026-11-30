@@ -2,8 +2,8 @@ use tempo_engine::MeterReading;
 use tempo_model::Command;
 
 use crate::app::AppState;
-use crate::quad::{ClipRect, Color, QuadBatch};
-use crate::ui::{Align, CursorHint, Div, ElementId, Rect, canvas, div, text};
+use crate::quad::Color;
+use crate::ui::{Align, CursorHint, Div, ElementId, PaintCx, Rect, canvas, div, text};
 
 pub const TRANSPORT_BAR_HEIGHT: f32 = 40.0;
 
@@ -114,14 +114,9 @@ fn meter_zone_color(norm: f32, alpha: f32) -> Color {
 }
 
 /// Paint a compact vertical stereo meter (used inside track headers).
-pub fn paint_stereo_meter_vertical(
-    quads: &mut QuadBatch,
-    bounds: Rect,
-    meter: MeterBallistics,
-    clip: ClipRect,
-) {
+pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterBallistics) {
     let bg = Color::srgb(18, 20, 26, 1.0);
-    quads.rounded_rect(
+    cx.rounded_rect(
         bounds.x,
         bounds.y,
         bounds.w,
@@ -130,7 +125,6 @@ pub fn paint_stereo_meter_vertical(
         bg,
         0.0,
         Color::TRANSPARENT,
-        clip,
     );
 
     let pad = 2.0;
@@ -156,29 +150,24 @@ pub fn paint_stereo_meter_vertical(
 
         if peak_n > 0.0 {
             let h = inner_h * peak_n;
-            quads.rect(x, bottom - h, bar_w, h, meter_zone_color(peak_n, 0.55), clip);
+            cx.rect(x, bottom - h, bar_w, h, meter_zone_color(peak_n, 0.55));
         }
         if rms_n > 0.0 {
             let h = inner_h * rms_n;
-            quads.rect(x, bottom - h, bar_w, h, meter_zone_color(rms_n, 0.95), clip);
+            cx.rect(x, bottom - h, bar_w, h, meter_zone_color(rms_n, 0.95));
         }
         if hold_n > 0.01 {
             let y = (bottom - inner_h * hold_n).clamp(bounds.y + pad, bottom - 1.5);
-            quads.rect(x, y, bar_w, 1.5, meter_zone_color(hold_n, 1.0), clip);
+            cx.rect(x, y, bar_w, 1.5, meter_zone_color(hold_n, 1.0));
         }
     }
 }
 
 /// Paint a horizontal stereo meter (used for the master output in the transport bar).
-pub fn paint_stereo_meter_horizontal(
-    quads: &mut QuadBatch,
-    bounds: Rect,
-    meter: MeterBallistics,
-    clip: ClipRect,
-) {
+pub fn paint_stereo_meter_horizontal(cx: &mut PaintCx, bounds: Rect, meter: MeterBallistics) {
     let bg = Color::srgb(15, 17, 22, 1.0);
     let border = Color::srgb(42, 47, 58, 1.0);
-    quads.rounded_rect(bounds.x, bounds.y, bounds.w, bounds.h, 4.0, bg, 1.0, border, clip);
+    cx.rounded_rect(bounds.x, bounds.y, bounds.w, bounds.h, 4.0, bg, 1.0, border);
 
     let pad = 3.0;
     let gap = 2.0;
@@ -202,14 +191,14 @@ pub fn paint_stereo_meter_horizontal(
         let hold_n = linear_to_meter_norm(hold);
 
         if peak_n > 0.0 {
-            quads.rect(x0, y, inner_w * peak_n, bar_h, meter_zone_color(peak_n, 0.50), clip);
+            cx.rect(x0, y, inner_w * peak_n, bar_h, meter_zone_color(peak_n, 0.50));
         }
         if rms_n > 0.0 {
-            quads.rect(x0, y, inner_w * rms_n, bar_h, meter_zone_color(rms_n, 0.95), clip);
+            cx.rect(x0, y, inner_w * rms_n, bar_h, meter_zone_color(rms_n, 0.95));
         }
         if hold_n > 0.01 {
             let hx = (x0 + inner_w * hold_n - 1.5).clamp(x0, x0 + inner_w - 1.5);
-            quads.rect(hx, y, 1.5, bar_h, meter_zone_color(hold_n, 1.0), clip);
+            cx.rect(hx, y, 1.5, bar_h, meter_zone_color(hold_n, 1.0));
         }
     }
 }
@@ -228,9 +217,10 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     let btn_active = Color::srgb(74, 82, 100, 1.0);
 
     let playing = app.is_playing();
-    let (bar, beat, sixteenth) = app.project.playhead.bar_beat_sixteenth();
+    let project = app.project();
+    let (bar, beat, sixteenth) = project.playhead.bar_beat_sixteenth();
     let pos_label = format!("{bar}.{beat}.{sixteenth}");
-    let bpm_label = format!("{:.1} BPM", app.project.tempo.bpm);
+    let bpm_label = format!("{:.1} BPM", project.tempo.bpm);
     let master_meter = app.master_meter;
     let clipped = app.master_clipped;
 
@@ -331,14 +321,22 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                         cx.set_cursor(id, CursorHint::NsResize);
                         cx.on_drag(id, move |ev, app: &mut AppState| {
                             let step = if ev.modifiers.shift { 0.05 } else { 0.25 };
-                            let next = (app.project.tempo.bpm - ev.dy as f64 * step).clamp(20.0, 400.0);
+                            let next =
+                                (app.project().tempo.bpm - ev.dy as f64 * step).clamp(20.0, 400.0);
                             app.apply(Command::SetTempo(next));
                         });
                         cx.on_scroll(id, move |ev, app: &mut AppState| {
                             let step = if ev.shift { 0.1 } else { 1.0 };
-                            let dir = if ev.dy > 0.0 { 1.0 } else if ev.dy < 0.0 { -1.0 } else { 0.0 };
+                            let dir = if ev.dy > 0.0 {
+                                1.0
+                            } else if ev.dy < 0.0 {
+                                -1.0
+                            } else {
+                                0.0
+                            };
                             if dir != 0.0 {
-                                let next = (app.project.tempo.bpm + dir * step).clamp(20.0, 400.0);
+                                let next =
+                                    (app.project().tempo.bpm + dir * step).clamp(20.0, 400.0);
                                 app.apply(Command::SetTempo(next));
                             }
                         });
@@ -346,7 +344,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                     move |bounds, cx| {
                         let id = bpm_control_id();
                         if cx.is_active(id) || cx.is_hovered(id) {
-                            cx.quads.rounded_rect(
+                            cx.rounded_rect(
                                 bounds.x,
                                 bounds.y,
                                 bounds.w,
@@ -355,7 +353,6 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                                 Color::srgb(255, 255, 255, 0.05),
                                 1.0,
                                 Color::srgb(96, 112, 144, 0.7),
-                                cx.current_clip(),
                             );
                         }
                         let color = if cx.is_active(id) {
@@ -386,12 +383,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                     div().size(124.0, 16.0).child(canvas(
                         |_bounds, _cx| {},
                         move |bounds, cx| {
-                            paint_stereo_meter_horizontal(
-                                cx.quads,
-                                bounds,
-                                master_meter,
-                                cx.current_clip(),
-                            );
+                            paint_stereo_meter_horizontal(cx, bounds, master_meter);
                         },
                     )),
                 )

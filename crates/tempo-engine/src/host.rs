@@ -143,15 +143,17 @@ impl AudioHost {
     }
 
     pub fn play(&mut self) {
-        self.playing = true;
-        let _ = self.cmd_tx.push(EngineCommand::Play);
+        if self.cmd_tx.push(EngineCommand::Play).is_ok() {
+            self.playing = true;
+        }
     }
 
     pub fn pause(&mut self) {
-        self.playing = false;
-        let snap = self.telemetry.read_transport();
-        self.last_interpolated_samples = snap.playhead_samples as f64;
-        let _ = self.cmd_tx.push(EngineCommand::Pause);
+        if self.cmd_tx.push(EngineCommand::Pause).is_ok() {
+            self.playing = false;
+            let snap = self.telemetry.read_transport();
+            self.last_interpolated_samples = snap.playhead_samples as f64;
+        }
     }
 
     pub fn toggle_playback(&mut self) -> bool {
@@ -163,15 +165,24 @@ impl AudioHost {
         self.playing
     }
 
-    pub fn seek_tick(&mut self, tick: Tick, tempo: &TempoMap) {
+    pub fn seek_tick(&mut self, tick: Tick, tempo: &TempoMap) -> bool {
         let sample = tempo.tick_to_samples(tick, self.sample_rate);
-        self.seek_gen = self.seek_gen.wrapping_add(1);
-        self.last_seek_sample = sample;
-        self.last_interpolated_samples = sample as f64;
-        let _ = self.cmd_tx.push(EngineCommand::Seek {
-            sample,
-            generation: self.seek_gen,
-        });
+        let next_gen = self.seek_gen.wrapping_add(1);
+        if self
+            .cmd_tx
+            .push(EngineCommand::Seek {
+                sample,
+                generation: next_gen,
+            })
+            .is_ok()
+        {
+            self.seek_gen = next_gen;
+            self.last_seek_sample = sample;
+            self.last_interpolated_samples = sample as f64;
+            true
+        } else {
+            false
+        }
     }
 
     /// Interpolated playhead tick using triple-buffered audio position + monotonic host timestamp.
@@ -205,10 +216,14 @@ impl AudioHost {
     }
 
     /// Compile a fresh `ArrangementSnapshot` from `project` and swap it onto the audio thread.
-    pub fn sync_project(&mut self, project: &Project) {
+    /// Returns `false` if the command queue is momentarily full so the caller can retry next frame.
+    pub fn sync_project(&mut self, project: &Project) -> bool {
         self.drain_drops();
+        if self.cmd_tx.is_full() {
+            return false;
+        }
         let snap = Box::new(ArrangementSnapshot::from_project(project, self.sample_rate));
-        let _ = self.cmd_tx.push(EngineCommand::SwapSnapshot(snap));
+        self.cmd_tx.push(EngineCommand::SwapSnapshot(snap)).is_ok()
     }
 }
 

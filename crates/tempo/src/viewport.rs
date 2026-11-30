@@ -17,6 +17,7 @@ impl Viewport {
     pub const MIN_PX_PER_BEAT: f32 = 4.0;
     pub const MAX_PX_PER_BEAT: f32 = 480.0;
     pub const BEATS_PER_BAR: f64 = 4.0;
+    const BOTTOM_OVERSCROLL_PX: f32 = 120.0;
 
     pub fn new() -> Self {
         Self {
@@ -57,22 +58,52 @@ impl Viewport {
         (start, end)
     }
 
+    fn max_scroll_y(&self, num_tracks: usize, timeline_h: f32) -> f32 {
+        let content_h = num_tracks as f32 * self.track_height + Self::BOTTOM_OVERSCROLL_PX;
+        (content_h - timeline_h.max(0.0)).max(0.0)
+    }
+
     /// Pan horizontally and vertically by deltas in logical pixels.
     pub fn pan(&mut self, dx_px: f32, dy_px: f32, num_tracks: usize, timeline_h: f32) {
         self.scroll_x_beats =
             (self.scroll_x_beats - (dx_px as f64 / self.px_per_beat as f64)).max(0.0);
 
-        let content_h = num_tracks as f32 * self.track_height + 120.0;
-        let max_scroll_y = (content_h - timeline_h.max(0.0)).max(0.0);
+        let max_scroll_y = self.max_scroll_y(num_tracks, timeline_h);
         self.scroll_y_px = (self.scroll_y_px - dy_px).clamp(0.0, max_scroll_y);
+    }
+
+    /// Pan horizontally without disturbing vertical scroll (used by the top beat ruler).
+    pub fn pan_horizontal(&mut self, dx_px: f32) {
+        self.scroll_x_beats =
+            (self.scroll_x_beats - (dx_px as f64 / self.px_per_beat as f64)).max(0.0);
     }
 
     /// Clamp vertical scroll after window resizes so tracks never float off-screen.
     pub fn clamp_scroll(&mut self, num_tracks: usize, timeline_h: f32) {
-        let content_h = num_tracks as f32 * self.track_height + 120.0;
-        let max_scroll_y = (content_h - timeline_h.max(0.0)).max(0.0);
+        let max_scroll_y = self.max_scroll_y(num_tracks, timeline_h);
         self.scroll_y_px = self.scroll_y_px.clamp(0.0, max_scroll_y);
         self.scroll_x_beats = self.scroll_x_beats.max(0.0);
+    }
+
+    /// Map a timeline-space Y coordinate to a clamped track row index.
+    pub fn track_row_at_y(&self, y: f32, timeline_origin_y: f32, num_tracks: usize) -> Option<usize> {
+        if num_tracks == 0 {
+            return None;
+        }
+        let row = (((y - timeline_origin_y + self.scroll_y_px) / self.track_height).floor() as isize)
+            .clamp(0, (num_tracks - 1) as isize) as usize;
+        Some(row)
+    }
+
+    /// Snap a musical beat to the active adaptive grid unless `bypass` is held.
+    pub fn snap_tick(&self, beat: f64, bypass: bool) -> tempo_model::Tick {
+        let raw = tempo_model::Tick::from_beats(beat.max(0.0));
+        if bypass {
+            raw
+        } else {
+            let step = tempo_model::Tick::from_beats(GridLevels::for_zoom(self.px_per_beat).snap_beats());
+            raw.snap_to(step)
+        }
     }
 
     /// Zoom horizontally by `factor` while keeping the beat under `cursor_x` pinned.

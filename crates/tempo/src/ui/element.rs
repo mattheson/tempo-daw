@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::Arc;
 
-use crate::quad::{ClipRect, Color, QuadBatch};
-use crate::text::{FontSystem, GlyphBatch};
+use tempo_model::{AudioAssetId, AudioData};
+
+use crate::gpu::SceneBatch;
+use crate::quad::{ClipRect, Color};
+use crate::text::FontSystem;
 use crate::ui::fnv::FnvHasher;
 use crate::ui::layout::{LayoutStyle, Rect};
-use crate::waveform::WaveformBatch;
 
 /// Stable lightweight identifier for interactive UI elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -173,13 +176,17 @@ impl<S> InteractionState<S> {
             })
     }
 
-    fn bounds_for(&self, id: ElementId) -> Rect {
+    /// Look up the arranged bounds of a registered hitbox from the previous frame.
+    pub fn bounds_of(&self, id: ElementId) -> Option<Rect> {
         self.hitboxes
             .iter()
             .rev()
             .find(|hb| hb.id == id)
             .map(|hb| hb.bounds)
-            .unwrap_or_default()
+    }
+
+    fn bounds_for(&self, id: ElementId) -> Rect {
+        self.bounds_of(id).unwrap_or_default()
     }
 
     /// Active cursor hint for the current active or hovered element.
@@ -197,14 +204,17 @@ impl<S> InteractionState<S> {
         CursorHint::Default
     }
 
-    pub fn on_cursor_moved(&mut self, pos: (f32, f32), modifiers: Modifiers, state: &mut S) {
+    /// Returns `true` when hover or active drag state changed and warrants a redraw.
+    pub fn on_cursor_moved(&mut self, pos: (f32, f32), modifiers: Modifiers, state: &mut S) -> bool {
         let prev = self.cursor.unwrap_or(pos);
+        let prev_hovered = self.hovered;
         self.cursor = Some(pos);
         self.hovered = self.hit_test(pos.0, pos.1).map(|hb| hb.id);
 
         let dx = pos.0 - prev.0;
         let dy = pos.1 - prev.1;
         let moved = dx.abs() > 1e-4 || dy.abs() > 1e-4;
+        let mut dirty = self.hovered != prev_hovered;
 
         if let Some(id) = self.active {
             if !self.dragging {
@@ -229,29 +239,34 @@ impl<S> InteractionState<S> {
                         },
                         state,
                     );
+                    dirty = true;
                 }
             }
         }
         if let Some(id) = self.middle_active {
-            let bounds = self.bounds_for(id);
-            if let Some(cb) = self
-                .handlers
-                .get_mut(&id)
-                .and_then(|h| h.on_middle_drag.as_mut())
-            {
-                cb(
-                    PointerEvent {
-                        x: pos.0,
-                        y: pos.1,
-                        dx,
-                        dy,
-                        modifiers,
-                        bounds,
-                    },
-                    state,
-                );
+            if moved {
+                let bounds = self.bounds_for(id);
+                if let Some(cb) = self
+                    .handlers
+                    .get_mut(&id)
+                    .and_then(|h| h.on_middle_drag.as_mut())
+                {
+                    cb(
+                        PointerEvent {
+                            x: pos.0,
+                            y: pos.1,
+                            dx,
+                            dy,
+                            modifiers,
+                            bounds,
+                        },
+                        state,
+                    );
+                    dirty = true;
+                }
             }
         }
+        dirty
     }
 
     pub fn on_cursor_left(&mut self) {
@@ -294,8 +309,9 @@ impl<S> InteractionState<S> {
         let hit = self.cursor.and_then(|(x, y)| self.hit_test(x, y)).map(|hb| hb.id);
         self.hovered = hit;
         let prev_active = self.active;
+        let was_dragging = self.dragging;
         let clicked = match (prev_active, hit) {
-            (Some(a), Some(h)) if a == h => Some(a),
+            (Some(a), Some(h)) if a == h && !was_dragging => Some(a),
             _ => None,
         };
         self.active = None;
@@ -427,6 +443,7 @@ impl<S> PrepaintCx<S> {
         self.handlers.entry(id).or_default().on_middle_drag = Some(Box::new(f));
     }
 
+    #[allow(dead_code)]
     pub fn on_click(&mut self, id: ElementId, f: impl FnMut(&mut S) + 'static) {
         self.handlers.entry(id).or_default().on_click = Some(Box::new(f));
     }
@@ -462,11 +479,9 @@ pub struct MeasureCx<'a> {
     pub scale_factor: f32,
 }
 
-/// Context passed into `paint` to emit quads, waveforms, and glyphs under the active clip stack.
+/// Context passed into `paint` to emit painter's-order quads, waveforms, and glyphs under the active clip stack.
 pub struct PaintCx<'a> {
-    pub quads: &'a mut QuadBatch,
-    pub waveforms: &'a mut WaveformBatch,
-    pub glyphs: &'a mut GlyphBatch,
+    scene: &'a mut SceneBatch,
     pub fonts: &'a mut FontSystem,
     pub scale_factor: f32,
     hovered: Option<ElementId>,
@@ -476,18 +491,14 @@ pub struct PaintCx<'a> {
 
 impl<'a> PaintCx<'a> {
     pub fn new(
-        quads: &'a mut QuadBatch,
-        waveforms: &'a mut WaveformBatch,
-        glyphs: &'a mut GlyphBatch,
+        scene: &'a mut SceneBatch,
         fonts: &'a mut FontSystem,
         hovered: Option<ElementId>,
         active: Option<ElementId>,
         scale_factor: f32,
     ) -> Self {
         Self {
-            quads,
-            waveforms,
-            glyphs,
+            scene,
             fonts,
             scale_factor,
             hovered,
@@ -519,10 +530,93 @@ impl<'a> PaintCx<'a> {
         self.active == Some(id)
     }
 
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color) {
+        let clip = self.current_clip();
+        self.scene.rect(x, y, w, h, fill, clip);
+    }
+
+    #[allow(dead_code)]
+    pub fn rect_clipped(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, clip: ClipRect) {
+        self.scene.rect(x, y, w, h, fill, clip);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill: Color,
+        border_width: f32,
+        border_color: Color,
+    ) {
+        let clip = self.current_clip();
+        self.scene
+            .rounded_rect(x, y, w, h, radius, fill, border_width, border_color, clip);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rounded_rect_clipped(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill: Color,
+        border_width: f32,
+        border_color: Color,
+        clip: ClipRect,
+    ) {
+        self.scene
+            .rounded_rect(x, y, w, h, radius, fill, border_width, border_color, clip);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_waveform(
+        &mut self,
+        asset_id: AudioAssetId,
+        asset: Arc<AudioData>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: Color,
+        clip: ClipRect,
+        start_sample: f64,
+        samples_per_logical_px: f32,
+        gain: f32,
+    ) {
+        self.scene.waveform(
+            asset_id,
+            asset,
+            x,
+            y,
+            w,
+            h,
+            color,
+            clip,
+            start_sample,
+            samples_per_logical_px,
+            gain,
+        );
+    }
+
     pub fn draw_text(&mut self, x: f32, y: f32, text: &str, size: f32, color: Color) {
         let clip = self.current_clip();
-        self.fonts
-            .push_text(x, y, text, size, self.scale_factor, color, clip, self.glyphs);
+        let range = self.fonts.push_text(
+            x,
+            y,
+            text,
+            size,
+            self.scale_factor,
+            color,
+            clip,
+            &mut self.scene.glyphs,
+        );
+        self.scene.record_glyph_range(range);
     }
 
     pub fn draw_text_clipped(
@@ -534,8 +628,17 @@ impl<'a> PaintCx<'a> {
         color: Color,
         clip: ClipRect,
     ) {
-        self.fonts
-            .push_text(x, y, text, size, self.scale_factor, color, clip, self.glyphs);
+        let range = self.fonts.push_text(
+            x,
+            y,
+            text,
+            size,
+            self.scale_factor,
+            color,
+            clip,
+            &mut self.scene.glyphs,
+        );
+        self.scene.record_glyph_range(range);
     }
 }
 

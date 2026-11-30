@@ -3,31 +3,38 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tempo_engine::{AudioHost, MeterReading};
-use tempo_model::{
-    AudioData, ClipId, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Tick,
-};
+use tempo_model::{AudioData, ClipId, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Tick};
 
-use crate::transport::{MeterBallistics, TRANSPORT_BAR_HEIGHT};
-use crate::ui::Modifiers;
-use crate::viewport::{GridLevels, Viewport};
+use crate::transport::MeterBallistics;
+use crate::ui::{Modifiers, Rect};
+use crate::viewport::Viewport;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DragKind {
-    Move { orig_start: Tick },
-    TrimLeft { orig_start: Tick },
-    TrimRight { orig_start: Tick, orig_length: Tick },
+    Move {
+        orig_start: Tick,
+        alt_duplicate_pending: bool,
+    },
+    TrimLeft {
+        orig_start: Tick,
+        orig_source_offset: u64,
+    },
+    TrimRight {
+        orig_start: Tick,
+        orig_length: Tick,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClipDrag {
     pub(crate) clip_id: ClipId,
-    pub(crate) start_cursor_x: f32,
+    pub(crate) grab_beat: f64,
     pub(crate) kind: DragKind,
 }
 
 /// Application state passed mutably into element event handlers.
 pub struct AppState {
-    pub project: Project,
+    project: Project,
     pub viewport: Viewport,
     pub selected_clip: Option<ClipId>,
     pub track_meters: Vec<MeterBallistics>,
@@ -41,9 +48,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn demo() -> Self {
-        let mut project = Project::demo();
-        // Start playhead at bar 1 so pressing Space immediately plays the 808 clips.
-        project.playhead = Tick::ZERO;
+        let project = Project::demo();
         let track_count = project.tracks.len();
         let audio = match AudioHost::start(&project) {
             Ok(host) => Some(host),
@@ -66,6 +71,11 @@ impl AppState {
         }
     }
 
+    /// Read-only view of the project; all mutations flow through `apply(Command)`.
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
     /// Apply a `Command` to the project and schedule lock-free audio engine synchronization.
     pub fn apply(&mut self, cmd: Command) -> CommandOutcome {
         let is_seek = matches!(cmd, Command::SetPlayhead(_));
@@ -79,7 +89,6 @@ impl AppState {
             } else {
                 self.audio_dirty = true;
                 if is_tempo {
-                    // Keep the audio playhead anchored to the same musical beat when tempo changes.
                     if let Some(audio) = self.audio.as_mut() {
                         audio.seek_tick(self.project.playhead, &self.project.tempo);
                     }
@@ -105,6 +114,10 @@ impl AppState {
         self.master_clipped = false;
     }
 
+    pub fn end_drag(&mut self) {
+        self.drag = None;
+    }
+
     pub fn toggle_playback(&mut self) -> bool {
         self.flush_audio_sync();
         if let Some(audio) = self.audio.as_mut() {
@@ -125,8 +138,9 @@ impl AppState {
             return;
         };
         if self.audio_dirty {
-            audio.sync_project(&self.project);
-            self.audio_dirty = false;
+            if audio.sync_project(&self.project) {
+                self.audio_dirty = false;
+            }
         } else {
             audio.drain_drops();
         }
@@ -173,11 +187,9 @@ impl AppState {
         changed || self.meters_active()
     }
 
-    pub fn on_resize(&mut self, logical_h: f32, scale: f32) {
-        let top_chrome = TRANSPORT_BAR_HEIGHT + self.viewport.ruler_height + 2.0 / scale;
-        let timeline_h = (logical_h - top_chrome).max(0.0);
+    pub fn on_resize(&mut self, timeline_h: f32) {
         self.viewport
-            .clamp_scroll(self.project.tracks.len(), timeline_h);
+            .clamp_scroll(self.project.tracks.len(), timeline_h.max(0.0));
     }
 
     pub fn delete_selected_clip(&mut self) -> bool {
@@ -215,7 +227,12 @@ impl AppState {
         had
     }
 
-    pub fn drop_audio_file(&mut self, path: &Path, cursor: Option<(f32, f32)>, scale: f32) -> bool {
+    pub fn drop_audio_file(
+        &mut self,
+        path: &Path,
+        cursor: Option<(f32, f32)>,
+        timeline_bounds: Option<Rect>,
+    ) -> bool {
         let audio = match AudioData::decode_file(path) {
             Ok(data) => Arc::new(data),
             Err(err) => {
@@ -240,25 +257,16 @@ impl AppState {
             .max(MIN_CLIP_LENGTH);
         let asset_id = self.project.register_asset(audio);
 
-        let timeline_x = self.viewport.header_width + 1.0 / scale;
-        let timeline_y = TRANSPORT_BAR_HEIGHT + self.viewport.ruler_height + 2.0 / scale;
-
-        let (track_idx, start_tick) = if let Some((cx, cy)) = cursor {
-            if cx >= timeline_x && cy >= timeline_y {
-                let row = (((cy - timeline_y + self.viewport.scroll_y_px)
-                    / self.viewport.track_height)
-                    .floor() as isize)
-                    .clamp(0, (self.project.tracks.len() - 1) as isize)
-                    as usize;
-                let beat = self.viewport.x_to_beat(cx, timeline_x).max(0.0);
-                let snap =
-                    Tick::from_beats(GridLevels::for_zoom(self.viewport.px_per_beat).snap_beats());
-                (row, Tick::from_beats(beat).snap_to(snap))
-            } else {
-                (0, self.project.playhead)
+        let (track_idx, start_tick) = match (cursor, timeline_bounds) {
+            (Some((cx, cy)), Some(tb)) if tb.contains(cx, cy) => {
+                let row = self
+                    .viewport
+                    .track_row_at_y(cy, tb.y, self.project.tracks.len())
+                    .unwrap_or(0);
+                let beat = self.viewport.x_to_beat(cx, tb.x);
+                (row, self.viewport.snap_tick(beat, false))
             }
-        } else {
-            (0, self.project.playhead)
+            _ => (0, self.project.playhead),
         };
 
         let track_id = self.project.tracks[track_idx].id;
@@ -281,17 +289,19 @@ impl AppState {
         key: &str,
         modifiers: Modifiers,
         cursor: Option<(f32, f32)>,
+        timeline_bounds: Option<Rect>,
         logical_w: f32,
-        scale: f32,
     ) -> bool {
         if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("d") {
             return self.duplicate_selected_clip();
         }
 
-        let timeline_x = self.viewport.header_width + 1.0 / scale;
+        let (timeline_x, timeline_w) = timeline_bounds
+            .map(|r| (r.x, r.w))
+            .unwrap_or((self.viewport.header_width, (logical_w - self.viewport.header_width).max(1.0)));
         let cursor_x = cursor
             .map(|(x, _)| x)
-            .unwrap_or(timeline_x + (logical_w - timeline_x) * 0.5);
+            .unwrap_or(timeline_x + timeline_w * 0.5);
 
         match key {
             "=" | "+" => {

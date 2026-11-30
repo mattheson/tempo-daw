@@ -45,6 +45,17 @@ pub struct Track {
     pub soloed: bool,
 }
 
+impl Track {
+    #[inline]
+    pub fn is_audible(&self, any_solo: bool) -> bool {
+        if any_solo {
+            self.soloed
+        } else {
+            !self.muted
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AudioClip {
     pub id: ClipId,
@@ -100,7 +111,6 @@ impl Project {
 
     pub fn demo() -> Self {
         let mut p = Self::empty(120.0);
-        p.playhead = Tick::from_beats(4.0);
 
         let track_defs = [
             ("Kick",       ColorRgb::new(235, 97, 82),  false, 0.78),
@@ -199,14 +209,41 @@ impl Project {
 
     pub fn add_track(&mut self, name: impl Into<String>, color: ColorRgb, gain: f32, muted: bool) -> TrackId {
         let id = TrackId(self.alloc_id());
+        let gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self.tracks.push(Track {
             id,
             name: name.into(),
             color,
-            gain: gain.clamp(0.0, 1.0),
+            gain,
             pan: 0.0,
             muted,
             soloed: false,
+        });
+        id
+    }
+
+    fn insert_clip(
+        &mut self,
+        track_id: TrackId,
+        name: impl Into<String>,
+        asset_id: Option<AudioAssetId>,
+        start: Tick,
+        length: Tick,
+    ) -> ClipId {
+        let id = ClipId(self.alloc_id());
+        self.clips.push(AudioClip {
+            id,
+            track_id,
+            asset_id,
+            name: name.into(),
+            start: start.max(Tick::ZERO),
+            length: length.max(MIN_CLIP_LENGTH),
+            source_offset_samples: 0,
+            gain: 1.0,
         });
         id
     }
@@ -218,18 +255,7 @@ impl Project {
         start: Tick,
         length: Tick,
     ) -> ClipId {
-        let id = ClipId(self.alloc_id());
-        self.clips.push(AudioClip {
-            id,
-            track_id,
-            asset_id: None,
-            name: name.into(),
-            start: start.max(Tick::ZERO),
-            length: length.max(MIN_CLIP_LENGTH),
-            source_offset_samples: 0,
-            gain: 1.0,
-        });
-        id
+        self.insert_clip(track_id, name, None, start, length)
     }
 
     pub fn add_audio_clip(
@@ -240,18 +266,7 @@ impl Project {
         start: Tick,
         length: Tick,
     ) -> ClipId {
-        let id = ClipId(self.alloc_id());
-        self.clips.push(AudioClip {
-            id,
-            track_id,
-            asset_id: Some(asset_id),
-            name: name.into(),
-            start: start.max(Tick::ZERO),
-            length: length.max(MIN_CLIP_LENGTH),
-            source_offset_samples: 0,
-            gain: 1.0,
-        });
-        id
+        self.insert_clip(track_id, name, Some(asset_id), start, length)
     }
 
     pub fn track(&self, id: TrackId) -> Option<&Track> {
@@ -274,15 +289,12 @@ impl Project {
         self.clips.iter_mut().find(|c| c.id == id)
     }
 
+    pub fn any_solo(&self) -> bool {
+        self.tracks.iter().any(|t| t.soloed)
+    }
+
     pub fn is_track_audible(&self, id: TrackId) -> bool {
-        let any_solo = self.tracks.iter().any(|t| t.soloed);
-        let Some(track) = self.track(id) else {
-            return false;
-        };
-        if any_solo {
-            track.soloed
-        } else {
-            !track.muted
-        }
+        let any_solo = self.any_solo();
+        self.track(id).is_some_and(|t| t.is_audible(any_solo))
     }
 }

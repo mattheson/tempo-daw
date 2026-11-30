@@ -3,6 +3,13 @@ use crate::project::{
 };
 use crate::time::Tick;
 
+/// Immutable drag-origin anchor used by left-edge trim so repeated drag frames never drift.
+#[derive(Clone, Copy, Debug)]
+pub struct TrimAnchor {
+    pub start: Tick,
+    pub source_offset_samples: u64,
+}
+
 /// Typed project mutations forming the control-plane boundary for UI edits, undo/redo, and audio sync.
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -29,6 +36,7 @@ pub enum Command {
     TrimClipLeft {
         clip_id: ClipId,
         new_start: Tick,
+        anchor: Option<TrimAnchor>,
     },
     TrimClipRight {
         clip_id: ClipId,
@@ -70,18 +78,32 @@ impl Project {
                 }
             }
             Command::SetTrackGain { track_id, gain } => {
+                if !gain.is_finite() {
+                    return CommandOutcome::NoOp;
+                }
+                let clamped = gain.clamp(0.0, 1.0);
                 if let Some(track) = self.track_mut(track_id) {
-                    track.gain = gain.clamp(0.0, 1.0);
+                    if (track.gain - clamped).abs() < 1e-6 {
+                        return CommandOutcome::NoOp;
+                    }
+                    track.gain = clamped;
                     CommandOutcome::Applied
                 } else {
                     CommandOutcome::NoOp
                 }
             }
             Command::SetPlayhead(tick) => {
-                self.playhead = tick.max(Tick::ZERO);
+                let clamped = tick.max(Tick::ZERO);
+                if clamped == self.playhead {
+                    return CommandOutcome::NoOp;
+                }
+                self.playhead = clamped;
                 CommandOutcome::Applied
             }
             Command::SetTempo(bpm) => {
+                if !bpm.is_finite() {
+                    return CommandOutcome::NoOp;
+                }
                 let clamped = bpm.clamp(20.0, 400.0);
                 if (self.tempo.bpm - clamped).abs() < 1e-6 {
                     CommandOutcome::NoOp
@@ -111,46 +133,77 @@ impl Project {
                 if self.track(track_id).is_none() {
                     return CommandOutcome::NoOp;
                 }
+                let clamped = start.max(Tick::ZERO);
                 if let Some(clip) = self.clip_mut(clip_id) {
+                    if clip.track_id == track_id && clip.start == clamped {
+                        return CommandOutcome::NoOp;
+                    }
                     clip.track_id = track_id;
-                    clip.start = start.max(Tick::ZERO);
+                    clip.start = clamped;
                     CommandOutcome::Applied
                 } else {
                     CommandOutcome::NoOp
                 }
             }
-            Command::TrimClipLeft { clip_id, new_start } => {
+            Command::TrimClipLeft {
+                clip_id,
+                new_start,
+                anchor,
+            } => {
                 let tempo = self.tempo.clone();
-                let asset_sr = self
+                let asset_info = self
                     .clip(clip_id)
                     .and_then(|c| c.asset_id)
                     .and_then(|aid| self.asset(aid))
-                    .map(|a| a.sample_rate);
-                let sample_rate = asset_sr.unwrap_or(DEFAULT_SAMPLE_RATE);
+                    .map(|a| (a.sample_rate, a.frame_count() as u64));
+                let sample_rate = asset_info
+                    .map(|(sr, _)| sr)
+                    .unwrap_or(DEFAULT_SAMPLE_RATE);
 
                 let Some(clip) = self.clip_mut(clip_id) else {
                     return CommandOutcome::NoOp;
                 };
                 let end = clip.end();
+                let base_start = anchor.map(|a| a.start).unwrap_or(clip.start);
+                let base_offset = anchor
+                    .map(|a| a.source_offset_samples)
+                    .unwrap_or(clip.source_offset_samples);
+
                 let max_start = end - MIN_CLIP_LENGTH;
-                // Asset-backed clips cannot extend earlier than sample 0 of the source file.
-                let min_start = if asset_sr.is_some() {
-                    let available_left = tempo.samples_to_tick(clip.source_offset_samples, sample_rate);
-                    (clip.start - available_left).max(Tick::ZERO)
+                // Asset-backed clips cannot extend earlier than sample 0 or past asset EOF.
+                let min_start = if asset_info.is_some() {
+                    let available_left = tempo.samples_to_tick(base_offset, sample_rate);
+                    (base_start - available_left).max(Tick::ZERO)
                 } else {
                     Tick::ZERO
                 };
-                let clamped_start = new_start.max(min_start).min(max_start);
-                let delta = clamped_start - clip.start;
-                if delta == Tick::ZERO {
+                let max_start = if let Some((_, total_frames)) = asset_info {
+                    let remaining_from_anchor = total_frames.saturating_sub(base_offset);
+                    let max_right = base_start + tempo.samples_to_tick(remaining_from_anchor, sample_rate);
+                    max_start.min(max_right)
+                } else {
+                    max_start
+                };
+                let clamped_start = new_start.max(min_start).min(max_start.max(min_start));
+                let delta_from_anchor = clamped_start - base_start;
+                let delta_samples = tempo.tick_delta_to_samples(delta_from_anchor, sample_rate);
+                let next_offset = (base_offset as i64 + delta_samples).max(0) as u64;
+                let next_offset = if let Some((_, total_frames)) = asset_info {
+                    next_offset.min(total_frames)
+                } else {
+                    next_offset
+                };
+                let next_length = end - clamped_start;
+
+                if clamped_start == clip.start
+                    && next_length == clip.length
+                    && next_offset == clip.source_offset_samples
+                {
                     return CommandOutcome::NoOp;
                 }
 
-                let delta_samples = tempo.tick_delta_to_samples(delta, sample_rate);
-                let next_offset = (clip.source_offset_samples as i64 + delta_samples).max(0) as u64;
-
                 clip.start = clamped_start;
-                clip.length = end - clamped_start;
+                clip.length = next_length;
                 clip.source_offset_samples = next_offset;
                 CommandOutcome::Applied
             }
@@ -164,19 +217,21 @@ impl Project {
                     let remaining = asset
                         .frame_count()
                         .saturating_sub(c.source_offset_samples as usize);
-                    Some(
-                        tempo
-                            .samples_to_tick(remaining as u64, asset.sample_rate)
-                            .max(MIN_CLIP_LENGTH),
-                    )
+                    Some(tempo.samples_to_tick(remaining as u64, asset.sample_rate).max(Tick(1)))
                 });
                 let Some(clip) = self.clip_mut(clip_id) else {
                     return CommandOutcome::NoOp;
                 };
                 let clamped = match max_length {
-                    Some(max_len) => new_length.clamp(MIN_CLIP_LENGTH, max_len),
+                    Some(max_len) => {
+                        let min_len = MIN_CLIP_LENGTH.min(max_len);
+                        new_length.clamp(min_len, max_len)
+                    }
                     None => new_length.max(MIN_CLIP_LENGTH),
                 };
+                if clamped == clip.length {
+                    return CommandOutcome::NoOp;
+                }
                 clip.length = clamped;
                 CommandOutcome::Applied
             }
@@ -238,11 +293,32 @@ mod tests {
         p.apply(Command::TrimClipLeft {
             clip_id: c0,
             new_start: Tick::from_beats(2.0),
+            anchor: None,
         });
         let c = p.clip(c0).unwrap();
         assert_eq!(c.start, Tick::from_beats(2.0));
         assert_eq!(c.length, Tick::from_beats(6.0));
         assert_eq!(c.source_offset_samples, 48_000);
+
+        // No-op move returns NoOp (prevents redundant audio snapshot swaps).
+        assert_eq!(
+            p.apply(Command::MoveClip {
+                clip_id: c0,
+                track_id: t1,
+                start: Tick::from_beats(2.0),
+            }),
+            CommandOutcome::NoOp
+        );
+
+        // NaN gain and tempo are rejected cleanly.
+        assert_eq!(
+            p.apply(Command::SetTrackGain {
+                track_id: t1,
+                gain: f32::NAN,
+            }),
+            CommandOutcome::NoOp
+        );
+        assert_eq!(p.apply(Command::SetTempo(f64::NAN)), CommandOutcome::NoOp);
 
         // Trim right edge clamps to MIN_CLIP_LENGTH.
         p.apply(Command::TrimClipRight {

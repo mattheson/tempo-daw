@@ -79,9 +79,12 @@ pub struct TempoMap {
 
 impl TempoMap {
     pub fn constant(bpm: f64) -> Self {
-        Self {
-            bpm: bpm.clamp(20.0, 400.0),
-        }
+        let bpm = if bpm.is_finite() {
+            bpm.clamp(20.0, 400.0)
+        } else {
+            120.0
+        };
+        Self { bpm }
     }
 
     pub fn tick_to_seconds(&self, tick: Tick) -> f64 {

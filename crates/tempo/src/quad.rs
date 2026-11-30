@@ -1,4 +1,7 @@
 use std::borrow::Cow;
+use std::ops::Range;
+
+use bytemuck::{Pod, Zeroable};
 
 const QUAD_SHADER_SRC: &str = include_str!("shaders/quad.wgsl");
 
@@ -92,7 +95,7 @@ impl ClipRect {
 
 /// GPU quad instance matching `QuadInstance` in `shaders/quad.wgsl` (80 bytes, 16-byte aligned).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct QuadInstance {
     pub bounds: [f32; 4],
     pub fill_color: [f32; 4],
@@ -101,29 +104,10 @@ pub struct QuadInstance {
     pub style: [f32; 4],
 }
 
-impl QuadInstance {
-    pub const SIZE_BYTES: usize = 80;
-
-    fn write_bytes(&self, out: &mut Vec<u8>) {
-        for lane in [
-            self.bounds,
-            self.fill_color,
-            self.border_color,
-            self.clip_rect,
-            self.style,
-        ] {
-            for f in lane {
-                out.extend_from_slice(&f.to_ne_bytes());
-            }
-        }
-    }
-}
-
 /// CPU-side batch of quads accumulated per frame and uploaded in one `write_buffer`.
 #[derive(Default)]
 pub struct QuadBatch {
     quads: Vec<QuadInstance>,
-    bytes: Vec<u8>,
 }
 
 impl QuadBatch {
@@ -135,80 +119,20 @@ impl QuadBatch {
         self.quads.len()
     }
 
-    pub fn push(&mut self, quad: QuadInstance) {
+    pub fn push(&mut self, quad: QuadInstance) -> u32 {
+        let idx = self.quads.len() as u32;
         self.quads.push(quad);
+        idx
     }
 
-    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, clip: ClipRect) {
-        if w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        self.push(QuadInstance {
-            bounds: [x, y, w, h],
-            fill_color: fill.to_array(),
-            border_color: Color::TRANSPARENT.to_array(),
-            clip_rect: clip.to_array(),
-            style: [0.0, 0.0, 0.0, 0.0],
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn rounded_rect(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        radius: f32,
-        fill: Color,
-        border_width: f32,
-        border_color: Color,
-        clip: ClipRect,
-    ) {
-        if w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        self.push(QuadInstance {
-            bounds: [x, y, w, h],
-            fill_color: fill.to_array(),
-            border_color: border_color.to_array(),
-            clip_rect: clip.to_array(),
-            style: [radius, border_width, 0.0, 0.0],
-        });
-    }
-
-    fn serialize_bytes(&mut self) -> &[u8] {
-        self.bytes.clear();
-        self.bytes.reserve(self.quads.len() * QuadInstance::SIZE_BYTES);
-        for q in &self.quads {
-            q.write_bytes(&mut self.bytes);
-        }
-        &self.bytes
-    }
-}
-
-#[repr(C)]
-struct Uniforms {
-    logical_size: [f32; 2],
-    scale_factor: f32,
-    _pad: f32,
-}
-
-impl Uniforms {
-    fn to_bytes(&self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&self.logical_size[0].to_ne_bytes());
-        out[4..8].copy_from_slice(&self.logical_size[1].to_ne_bytes());
-        out[8..12].copy_from_slice(&self.scale_factor.to_ne_bytes());
-        out[12..16].copy_from_slice(&self._pad.to_ne_bytes());
-        out
+    pub fn as_slice(&self) -> &[QuadInstance] {
+        &self.quads
     }
 }
 
 pub struct QuadPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
     bind_group: wgpu::BindGroup,
@@ -217,14 +141,11 @@ pub struct QuadPipeline {
 impl QuadPipeline {
     const INITIAL_CAPACITY: usize = 2048;
 
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("quad_uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        uniform_buf: &wgpu::Buffer,
+    ) -> Self {
         let instance_capacity = Self::INITIAL_CAPACITY;
         let instance_buf = Self::create_instance_buffer(device, instance_capacity);
 
@@ -255,7 +176,7 @@ impl QuadPipeline {
         });
 
         let bind_group =
-            Self::create_bind_group(device, &bind_group_layout, &uniform_buf, &instance_buf);
+            Self::create_bind_group(device, &bind_group_layout, uniform_buf, &instance_buf);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("quad_sdf_shader"),
@@ -301,7 +222,6 @@ impl QuadPipeline {
         Self {
             pipeline,
             bind_group_layout,
-            uniform_buf,
             instance_buf,
             instance_capacity,
             bind_group,
@@ -311,7 +231,7 @@ impl QuadPipeline {
     fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("quad_instances"),
-            size: (capacity * QuadInstance::SIZE_BYTES) as u64,
+            size: (capacity * std::mem::size_of::<QuadInstance>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -339,24 +259,16 @@ impl QuadPipeline {
         })
     }
 
-    pub fn upload_uniforms(&self, queue: &wgpu::Queue, logical_w: f32, logical_h: f32, scale: f32) {
-        let uniforms = Uniforms {
-            logical_size: [logical_w.max(1.0), logical_h.max(1.0)],
-            scale_factor: scale.max(1.0),
-            _pad: 0.0,
-        };
-        queue.write_buffer(&self.uniform_buf, 0, &uniforms.to_bytes());
-    }
-
     pub fn upload_batch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        batch: &mut QuadBatch,
-    ) -> u32 {
+        uniform_buf: &wgpu::Buffer,
+        batch: &QuadBatch,
+    ) {
         let count = batch.len();
         if count == 0 {
-            return 0;
+            return;
         }
 
         if count > self.instance_capacity {
@@ -367,22 +279,20 @@ impl QuadPipeline {
             self.bind_group = Self::create_bind_group(
                 device,
                 &self.bind_group_layout,
-                &self.uniform_buf,
+                uniform_buf,
                 &self.instance_buf,
             );
         }
 
-        let bytes = batch.serialize_bytes();
-        queue.write_buffer(&self.instance_buf, 0, bytes);
-        count as u32
+        queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(batch.as_slice()));
     }
 
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, quad_count: u32) {
-        if quad_count == 0 {
+    pub fn draw_range<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, range: Range<u32>) {
+        if range.is_empty() {
             return;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.draw(0..6, 0..quad_count);
+        pass.draw(0..6, range);
     }
 }

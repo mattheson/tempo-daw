@@ -16,8 +16,11 @@ var<storage, read_write> mip: array<vec2<f32>>;
 
 // Reduce 16 raw Level-0 PCM samples into one (min, max) peak entry in mip level 0.
 @compute @workgroup_size(64)
-fn reduce_pcm_to_mip0(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn reduce_pcm_to_mip0(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let idx = gid.y * (num_wg.x * 64u) + gid.x;
     if (idx >= params.dst_len) {
         return;
     }
@@ -37,8 +40,11 @@ fn reduce_pcm_to_mip0(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Reduce 4 (min, max) entries from the previous mip level into 1 coarser entry.
 @compute @workgroup_size(64)
-fn reduce_mip_to_mip(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn reduce_mip_to_mip(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let idx = gid.y * (num_wg.x * 64u) + gid.x;
     if (idx >= params.dst_len) {
         return;
     }

@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 
+use bytemuck::{Pod, Zeroable};
 use fontdue::{Font, FontSettings};
 
 use crate::quad::{ClipRect, Color};
@@ -43,6 +45,7 @@ pub struct FontSystem {
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
+    atlas_reset: bool,
     pending_uploads: Vec<PendingUpload>,
 }
 
@@ -56,6 +59,7 @@ impl FontSystem {
             shelf_x: ATLAS_GUTTER,
             shelf_y: ATLAS_GUTTER,
             shelf_h: 0,
+            atlas_reset: false,
             pending_uploads: Vec::new(),
         }
     }
@@ -81,6 +85,7 @@ impl FontSystem {
     }
 
     /// Rasterize missing glyphs into the shelf atlas and emit `GlyphInstance`s into `batch`.
+    /// Returns the index range of newly pushed glyphs.
     #[allow(clippy::too_many_arguments)]
     pub fn push_text(
         &mut self,
@@ -92,7 +97,8 @@ impl FontSystem {
         color: Color,
         clip: ClipRect,
         batch: &mut GlyphBatch,
-    ) {
+    ) -> Range<u32> {
+        let start = batch.len() as u32;
         let size_phys_f = (size_logical * scale).round().max(1.0);
         let size_phys = size_phys_f.min(u16::MAX as f32) as u16;
         let (ascent_phys, _) = self.line_metrics_phys(size_phys_f);
@@ -129,6 +135,12 @@ impl FontSystem {
             pen_x_phys += glyph.advance_width;
             prev = Some(ch);
         }
+
+        start..batch.len() as u32
+    }
+
+    pub fn take_atlas_reset(&mut self) -> bool {
+        std::mem::replace(&mut self.atlas_reset, false)
     }
 
     pub fn take_pending_uploads(&mut self) -> Vec<PendingUpload> {
@@ -143,6 +155,15 @@ impl FontSystem {
         }
     }
 
+    fn reset_atlas(&mut self) {
+        self.cache.clear();
+        self.pending_uploads.clear();
+        self.shelf_x = ATLAS_GUTTER;
+        self.shelf_y = ATLAS_GUTTER;
+        self.shelf_h = 0;
+        self.atlas_reset = true;
+    }
+
     fn get_or_rasterize(&mut self, ch: char, size_phys: u16) -> CachedGlyph {
         let key = GlyphKey { ch, size_phys };
         if let Some(&cached) = self.cache.get(&key) {
@@ -154,7 +175,12 @@ impl FontSystem {
         let h = metrics.height as u32;
 
         let uv_rect = if w > 0 && h > 0 {
-            if let Some((ax, ay)) = self.alloc_atlas_rect(w, h) {
+            let pos = self.alloc_atlas_rect(w, h).or_else(|| {
+                // Recover from a full atlas by clearing the shelf cache and repacking cleanly.
+                self.reset_atlas();
+                self.alloc_atlas_rect(w, h)
+            });
+            if let Some((ax, ay)) = pos {
                 self.pending_uploads.push(PendingUpload {
                     x: ax,
                     y: ay,
@@ -184,7 +210,9 @@ impl FontSystem {
             ymin: metrics.ymin,
             advance_width: metrics.advance_width,
         };
-        self.cache.insert(key, cached);
+        if w == 0 || h == 0 || uv_rect != [0.0; 4] {
+            self.cache.insert(key, cached);
+        }
         cached
     }
 
@@ -206,7 +234,7 @@ impl FontSystem {
 
 /// GPU glyph instance matching `GlyphInstance` in `shaders/text.wgsl` (64 bytes, 16-byte aligned).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GlyphInstance {
     pub bounds: [f32; 4],
     pub uv_rect: [f32; 4],
@@ -214,22 +242,9 @@ pub struct GlyphInstance {
     pub clip_rect: [f32; 4],
 }
 
-impl GlyphInstance {
-    pub const SIZE_BYTES: usize = 64;
-
-    fn write_bytes(&self, out: &mut Vec<u8>) {
-        for lane in [self.bounds, self.uv_rect, self.color, self.clip_rect] {
-            for f in lane {
-                out.extend_from_slice(&f.to_ne_bytes());
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct GlyphBatch {
     glyphs: Vec<GlyphInstance>,
-    bytes: Vec<u8>,
 }
 
 impl GlyphBatch {
@@ -245,39 +260,14 @@ impl GlyphBatch {
         self.glyphs.push(glyph);
     }
 
-    fn serialize_bytes(&mut self) -> &[u8] {
-        self.bytes.clear();
-        self.bytes
-            .reserve(self.glyphs.len() * GlyphInstance::SIZE_BYTES);
-        for g in &self.glyphs {
-            g.write_bytes(&mut self.bytes);
-        }
-        &self.bytes
-    }
-}
-
-#[repr(C)]
-struct Uniforms {
-    logical_size: [f32; 2],
-    scale_factor: f32,
-    _pad: f32,
-}
-
-impl Uniforms {
-    fn to_bytes(&self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&self.logical_size[0].to_ne_bytes());
-        out[4..8].copy_from_slice(&self.logical_size[1].to_ne_bytes());
-        out[8..12].copy_from_slice(&self.scale_factor.to_ne_bytes());
-        out[12..16].copy_from_slice(&self._pad.to_ne_bytes());
-        out
+    pub fn as_slice(&self) -> &[GlyphInstance] {
+        &self.glyphs
     }
 }
 
 pub struct TextPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
     atlas_tex: wgpu::Texture,
@@ -289,14 +279,11 @@ pub struct TextPipeline {
 impl TextPipeline {
     const INITIAL_CAPACITY: usize = 2048;
 
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("text_uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        uniform_buf: &wgpu::Buffer,
+    ) -> Self {
         let instance_capacity = Self::INITIAL_CAPACITY;
         let instance_buf = Self::create_instance_buffer(device, instance_capacity);
 
@@ -367,7 +354,7 @@ impl TextPipeline {
         let bind_group = Self::create_bind_group(
             device,
             &bind_group_layout,
-            &uniform_buf,
+            uniform_buf,
             &instance_buf,
             &atlas_view,
             &atlas_sampler,
@@ -417,7 +404,6 @@ impl TextPipeline {
         Self {
             pipeline,
             bind_group_layout,
-            uniform_buf,
             instance_buf,
             instance_capacity,
             atlas_tex,
@@ -430,7 +416,7 @@ impl TextPipeline {
     fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("glyph_instances"),
-            size: (capacity * GlyphInstance::SIZE_BYTES) as u64,
+            size: (capacity * std::mem::size_of::<GlyphInstance>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -468,16 +454,30 @@ impl TextPipeline {
         })
     }
 
-    pub fn upload_uniforms(&self, queue: &wgpu::Queue, logical_w: f32, logical_h: f32, scale: f32) {
-        let uniforms = Uniforms {
-            logical_size: [logical_w.max(1.0), logical_h.max(1.0)],
-            scale_factor: scale.max(1.0),
-            _pad: 0.0,
-        };
-        queue.write_buffer(&self.uniform_buf, 0, &uniforms.to_bytes());
-    }
-
     pub fn upload_atlas_updates(&self, queue: &wgpu::Queue, fonts: &mut FontSystem) {
+        if fonts.take_atlas_reset() {
+            let zeros = vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize];
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &zeros,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ATLAS_SIZE),
+                    rows_per_image: Some(ATLAS_SIZE),
+                },
+                wgpu::Extent3d {
+                    width: ATLAS_SIZE,
+                    height: ATLAS_SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
         for upload in fonts.take_pending_uploads() {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -509,11 +509,12 @@ impl TextPipeline {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        batch: &mut GlyphBatch,
-    ) -> u32 {
+        uniform_buf: &wgpu::Buffer,
+        batch: &GlyphBatch,
+    ) {
         let count = batch.len();
         if count == 0 {
-            return 0;
+            return;
         }
 
         if count > self.instance_capacity {
@@ -524,24 +525,22 @@ impl TextPipeline {
             self.bind_group = Self::create_bind_group(
                 device,
                 &self.bind_group_layout,
-                &self.uniform_buf,
+                uniform_buf,
                 &self.instance_buf,
                 &self.atlas_view,
                 &self.atlas_sampler,
             );
         }
 
-        let bytes = batch.serialize_bytes();
-        queue.write_buffer(&self.instance_buf, 0, bytes);
-        count as u32
+        queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(batch.as_slice()));
     }
 
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, glyph_count: u32) {
-        if glyph_count == 0 {
+    pub fn draw_range<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, range: Range<u32>) {
+        if range.is_empty() {
             return;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.draw(0..6, 0..glyph_count);
+        pass.draw(0..6, range);
     }
 }

@@ -8,6 +8,7 @@ pub struct Smoother {
 
 impl Smoother {
     pub fn new(sample_rate: f32, time_ms: f32, initial: f32) -> Self {
+        let initial = if initial.is_finite() { initial } else { 0.0 };
         let samples = (time_ms.max(0.1) * 0.001 * sample_rate.max(1.0)).max(1.0);
         let alpha = 1.0 - (-1.0 / samples).exp();
         Self {
@@ -18,12 +19,15 @@ impl Smoother {
     }
 
     pub fn set_target(&mut self, target: f32) {
-        self.target = target;
+        if target.is_finite() {
+            self.target = target;
+        }
     }
 
     pub fn reset(&mut self, value: f32) {
-        self.current = value;
-        self.target = value;
+        let v = if value.is_finite() { value } else { 0.0 };
+        self.current = v;
+        self.target = v;
     }
 
     pub fn current(&self) -> f32 {
@@ -45,7 +49,7 @@ impl Smoother {
 /// Linear micro-fade envelope at clip start and end boundaries to prevent clicks on trimmed audio.
 #[inline]
 pub fn clip_edge_fade(frame_in_clip: u64, clip_len_frames: u64, fade_frames: u64) -> f32 {
-    if fade_frames == 0 || clip_len_frames == 0 {
+    if fade_frames == 0 || clip_len_frames <= 1 {
         return 1.0;
     }
     let effective_fade = fade_frames.min(clip_len_frames / 2).max(1);
@@ -54,7 +58,7 @@ pub fn clip_edge_fade(frame_in_clip: u64, clip_len_frames: u64, fade_frames: u64
     } else {
         1.0
     };
-    let remaining = clip_len_frames.saturating_sub(frame_in_clip);
+    let remaining = (clip_len_frames - 1).saturating_sub(frame_in_clip);
     let fade_out = if remaining < effective_fade {
         remaining as f32 / effective_fade as f32
     } else {
@@ -78,6 +82,10 @@ mod tests {
             prev = v;
         }
         assert!((prev - 1.0).abs() < 1e-3);
+
+        // Non-finite targets must be ignored without poisoning state.
+        s.set_target(f32::NAN);
+        assert!(s.next().is_finite());
     }
 
     #[test]
@@ -85,6 +93,7 @@ mod tests {
         assert_eq!(clip_edge_fade(0, 1000, 100), 0.0);
         assert!((clip_edge_fade(50, 1000, 100) - 0.5).abs() < 1e-5);
         assert_eq!(clip_edge_fade(500, 1000, 100), 1.0);
-        assert!((clip_edge_fade(950, 1000, 100) - 0.5).abs() < 1e-5);
+        assert!((clip_edge_fade(949, 1000, 100) - 0.5).abs() < 1e-5);
+        assert_eq!(clip_edge_fade(999, 1000, 100), 0.0);
     }
 }

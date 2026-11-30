@@ -59,7 +59,7 @@ impl AudioData {
             .ok_or_else(|| format!("no supported audio track in {}", path.display()))?;
 
         let track_id = track.id;
-        let sample_rate = track.codec_params.sample_rate.unwrap_or(48_000);
+        let mut sample_rate = track.codec_params.sample_rate;
         let mut decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| format!("failed to initialize decoder: {e}"))?;
@@ -67,6 +67,7 @@ impl AudioData {
         let mut channels: Vec<Vec<f32>> = Vec::new();
         let mut mono_mix: Vec<f32> = Vec::new();
         let mut sample_buf: Option<SampleBuffer<f32>> = None;
+        let mut sample_buf_frames: usize = 0;
 
         loop {
             let packet = match format.next_packet() {
@@ -94,6 +95,9 @@ impl AudioData {
             };
 
             let spec = *decoded.spec();
+            if sample_rate.is_none() && spec.rate > 0 {
+                sample_rate = Some(spec.rate);
+            }
             let ch_count = spec.channels.count();
             if ch_count == 0 {
                 continue;
@@ -103,9 +107,13 @@ impl AudioData {
                 channels.resize_with(ch_count, Vec::new);
             }
 
-            let buf = sample_buf.get_or_insert_with(|| {
-                SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
-            });
+            // Reallocate when variable-block-size codecs emit a larger packet than earlier frames.
+            let needed_frames = decoded.capacity();
+            if sample_buf.is_none() || needed_frames > sample_buf_frames {
+                sample_buf = Some(SampleBuffer::<f32>::new(needed_frames as u64, spec));
+                sample_buf_frames = needed_frames;
+            }
+            let buf = sample_buf.as_mut().expect("sample buffer initialized");
             buf.copy_interleaved_ref(decoded);
             let interleaved = buf.samples();
             let inv_ch = 1.0 / ch_count as f32;
@@ -127,7 +135,7 @@ impl AudioData {
         }
 
         Ok(Self {
-            sample_rate,
+            sample_rate: sample_rate.unwrap_or(48_000),
             channels,
             mono_mix,
         })

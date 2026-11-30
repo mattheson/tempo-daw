@@ -4,7 +4,7 @@ pub mod project;
 pub mod time;
 
 pub use audio::AudioData;
-pub use command::{Command, CommandOutcome};
+pub use command::{Command, CommandOutcome, TrimAnchor};
 pub use project::{
     AudioAssetId, AudioClip, ClipId, ColorRgb, DEFAULT_SAMPLE_RATE, LoopRegion, MIN_CLIP_LENGTH,
     Project, Track, TrackId,

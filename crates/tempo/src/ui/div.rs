@@ -64,6 +64,7 @@ impl<'a, S> Div<'a, S> {
         self
     }
 
+    #[allow(dead_code)]
     pub fn justify(mut self, justify: Justify) -> Self {
         self.style.justify = justify;
         self
@@ -113,6 +114,7 @@ impl<'a, S> Div<'a, S> {
         self
     }
 
+    #[allow(dead_code)]
     pub fn p(mut self, px: f32) -> Self {
         self.style.padding = Edges::all(px);
         self
@@ -272,6 +274,13 @@ impl<S> Element<S> for Div<'_, S> {
     }
 
     fn prepaint(&mut self, cx: &mut PrepaintCx<S>) {
+        debug_assert!(
+            self.id.is_some()
+                || (self.on_click.is_none()
+                    && self.on_scroll.is_none()
+                    && self.on_middle_drag.is_none()),
+            "interactive Div requires .id(...) before attaching handlers"
+        );
         if let Some(id) = self.id {
             cx.insert_hitbox(id, self.bounds);
             if let Some(cb) = self.on_click.take() {
@@ -309,8 +318,7 @@ impl<S> Element<S> for Div<'_, S> {
         };
 
         if fill.is_some() || self.border_width > 0.0 {
-            let clip = cx.current_clip();
-            cx.quads.rounded_rect(
+            cx.rounded_rect(
                 self.bounds.x,
                 self.bounds.y,
                 self.bounds.w,
@@ -319,7 +327,6 @@ impl<S> Element<S> for Div<'_, S> {
                 fill.unwrap_or(Color::TRANSPARENT),
                 self.border_width,
                 self.border_color,
-                clip,
             );
         }
 
@@ -368,11 +375,13 @@ where
 }
 
 impl<S, Prepaint, Paint> Canvas<S, Prepaint, Paint> {
+    #[allow(dead_code)]
     pub fn w(mut self, px: f32) -> Self {
         self.style.width = Size::Px(px);
         self
     }
 
+    #[allow(dead_code)]
     pub fn h(mut self, px: f32) -> Self {
         self.style.height = Size::Px(px);
         self

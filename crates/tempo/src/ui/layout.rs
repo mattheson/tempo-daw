@@ -55,6 +55,7 @@ pub struct Edges {
 }
 
 impl Edges {
+    #[allow(dead_code)]
     pub const ZERO: Self = Self {
         top: 0.0,
         right: 0.0,
@@ -62,6 +63,7 @@ impl Edges {
         left: 0.0,
     };
 
+    #[allow(dead_code)]
     pub fn all(v: f32) -> Self {
         Self {
             top: v,
@@ -99,6 +101,7 @@ pub enum Axis {
 
 /// Cross-axis alignment of children inside a container.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Align {
     #[default]
     Stretch,
@@ -109,6 +112,7 @@ pub enum Align {
 
 /// Main-axis distribution of children when there are no `Grow` items.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Justify {
     #[default]
     Start,
