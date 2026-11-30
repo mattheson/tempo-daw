@@ -11,19 +11,20 @@ use winit::{
     application::ApplicationHandler,
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
-    keyboard::{Key, ModifiersState},
-    window::{WindowAttributes, WindowId},
+    keyboard::{Key, ModifiersState, NamedKey},
+    window::{CursorIcon, WindowAttributes, WindowId},
 };
 
 use arrangement::{AppState, build_arrangement_ui};
 use gpu::GpuState;
-use ui::{InteractionState, PinchEvent, Rect, ScrollEvent};
+use ui::{CursorHint, InteractionState, Modifiers, PinchEvent, Rect, ScrollEvent};
 
 struct App {
     gpu: Option<GpuState>,
     interaction: InteractionState<AppState>,
     state: AppState,
     modifiers: ModifiersState,
+    last_cursor: CursorHint,
 }
 
 impl App {
@@ -33,6 +34,32 @@ impl App {
             interaction: InteractionState::default(),
             state: AppState::demo(),
             modifiers: ModifiersState::empty(),
+            last_cursor: CursorHint::Default,
+        }
+    }
+
+    fn current_modifiers(&self) -> Modifiers {
+        Modifiers {
+            shift: self.modifiers.shift_key(),
+            alt: self.modifiers.alt_key(),
+            super_key: self.modifiers.super_key(),
+            ctrl: self.modifiers.control_key(),
+        }
+    }
+
+    fn sync_cursor(&mut self) {
+        let hint = self.interaction.cursor_hint();
+        if hint == self.last_cursor {
+            return;
+        }
+        self.last_cursor = hint;
+        if let Some(gpu) = &self.gpu {
+            let icon = match hint {
+                CursorHint::Default => CursorIcon::Default,
+                CursorHint::Pointer => CursorIcon::Pointer,
+                CursorHint::EwResize => CursorIcon::EwResize,
+            };
+            gpu.window().set_cursor(icon);
         }
     }
 
@@ -43,12 +70,15 @@ impl App {
     }
 
     fn render_frame(&mut self) {
-        let Some(gpu) = self.gpu.as_mut() else {
-            return;
-        };
-        let scale = gpu.scale_factor();
-        let mut root = build_arrangement_ui(&self.state, scale);
-        gpu.render(&mut root, &mut self.interaction);
+        {
+            let Some(gpu) = self.gpu.as_mut() else {
+                return;
+            };
+            let scale = gpu.scale_factor();
+            let mut root = build_arrangement_ui(&self.state, scale);
+            gpu.render(&mut root, &mut self.interaction);
+        }
+        self.sync_cursor();
     }
 }
 
@@ -100,22 +130,28 @@ impl ApplicationHandler for App {
 
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32 / scale, position.y as f32 / scale);
-                self.interaction.on_cursor_moved(pos, &mut self.state);
+                let mods = self.current_modifiers();
+                self.interaction.on_cursor_moved(pos, mods, &mut self.state);
+                self.sync_cursor();
                 self.request_redraw();
             }
 
             WindowEvent::CursorLeft { .. } => {
                 self.interaction.on_cursor_left();
+                self.sync_cursor();
                 self.request_redraw();
             }
 
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => {
-                    self.interaction.on_left_press(&mut self.state);
+                    let mods = self.current_modifiers();
+                    self.interaction.on_left_press(mods, &mut self.state);
+                    self.sync_cursor();
                     self.request_redraw();
                 }
                 (MouseButton::Left, ElementState::Released) => {
                     self.interaction.on_left_release(&mut self.state);
+                    self.sync_cursor();
                     self.request_redraw();
                 }
                 (MouseButton::Middle, ElementState::Pressed) => {
@@ -175,13 +211,23 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if let Key::Character(ref ch) = event.logical_key {
-                    if self
-                        .state
-                        .handle_key(ch.as_str(), self.interaction.cursor, logical_w, scale)
-                    {
-                        self.request_redraw();
+                let mods = self.current_modifiers();
+                let changed = match &event.logical_key {
+                    Key::Named(NamedKey::Backspace | NamedKey::Delete) => {
+                        self.state.delete_selected_clip()
                     }
+                    Key::Named(NamedKey::Escape) => self.state.clear_selection(),
+                    Key::Character(ch) => self.state.handle_char_key(
+                        ch.as_str(),
+                        mods,
+                        self.interaction.cursor,
+                        logical_w,
+                        scale,
+                    ),
+                    _ => false,
+                };
+                if changed {
+                    self.request_redraw();
                 }
             }
 

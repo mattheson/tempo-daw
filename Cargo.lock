@@ -1655,9 +1655,14 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "pollster",
+ "tempo-model",
  "wgpu",
  "winit",
 ]
+
+[[package]]
+name = "tempo-model"
+version = "0.1.0"
 
 [[package]]
 name = "termcolor"

@@ -34,13 +34,32 @@ impl Hitbox {
     }
 }
 
-/// Pointer position, per-event delta, and target element bounds in logical pixels.
+/// Keyboard modifier flags decoupled from platform windowing types.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub super_key: bool,
+    pub ctrl: bool,
+}
+
+/// Cursor icon hint requested by an interactive element.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorHint {
+    #[default]
+    Default,
+    Pointer,
+    EwResize,
+}
+
+/// Pointer position, per-event delta, active modifiers, and target element bounds in logical pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct PointerEvent {
     pub x: f32,
     pub y: f32,
     pub dx: f32,
     pub dy: f32,
+    pub modifiers: Modifiers,
     pub bounds: Rect,
 }
 
@@ -72,22 +91,26 @@ type PinchHandler<S> = Box<dyn FnMut(PinchEvent, &mut S)>;
 
 pub struct ElementHandlers<S> {
     pub on_mouse_down: Option<PointerHandler<S>>,
+    pub on_mouse_up: Option<ClickHandler<S>>,
     pub on_drag: Option<PointerHandler<S>>,
     pub on_middle_drag: Option<PointerHandler<S>>,
     pub on_click: Option<ClickHandler<S>>,
     pub on_scroll: Option<ScrollHandler<S>>,
     pub on_pinch: Option<PinchHandler<S>>,
+    pub cursor: CursorHint,
 }
 
 impl<S> Default for ElementHandlers<S> {
     fn default() -> Self {
         Self {
             on_mouse_down: None,
+            on_mouse_up: None,
             on_drag: None,
             on_middle_drag: None,
             on_click: None,
             on_scroll: None,
             on_pinch: None,
+            cursor: CursorHint::Default,
         }
     }
 }
@@ -152,7 +175,22 @@ impl<S> InteractionState<S> {
             .unwrap_or_default()
     }
 
-    pub fn on_cursor_moved(&mut self, pos: (f32, f32), state: &mut S) {
+    /// Active cursor hint for the current active or hovered element.
+    pub fn cursor_hint(&self) -> CursorHint {
+        if let Some(id) = self.active {
+            if let Some(h) = self.handlers.get(&id) {
+                return h.cursor;
+            }
+        }
+        if let Some(id) = self.hovered {
+            if let Some(h) = self.handlers.get(&id) {
+                return h.cursor;
+            }
+        }
+        CursorHint::Default
+    }
+
+    pub fn on_cursor_moved(&mut self, pos: (f32, f32), modifiers: Modifiers, state: &mut S) {
         let prev = self.cursor.unwrap_or(pos);
         self.cursor = Some(pos);
         self.hovered = self.hit_test(pos.0, pos.1).map(|hb| hb.id);
@@ -169,6 +207,7 @@ impl<S> InteractionState<S> {
                         y: pos.1,
                         dx,
                         dy,
+                        modifiers,
                         bounds,
                     },
                     state,
@@ -188,6 +227,7 @@ impl<S> InteractionState<S> {
                         y: pos.1,
                         dx,
                         dy,
+                        modifiers,
                         bounds,
                     },
                     state,
@@ -201,7 +241,7 @@ impl<S> InteractionState<S> {
         self.hovered = None;
     }
 
-    pub fn on_left_press(&mut self, state: &mut S) {
+    pub fn on_left_press(&mut self, modifiers: Modifiers, state: &mut S) {
         let Some((x, y)) = self.cursor else {
             return;
         };
@@ -222,6 +262,7 @@ impl<S> InteractionState<S> {
                         y,
                         dx: 0.0,
                         dy: 0.0,
+                        modifiers,
                         bounds: hb.bounds,
                     },
                     state,
@@ -233,13 +274,23 @@ impl<S> InteractionState<S> {
     pub fn on_left_release(&mut self, state: &mut S) {
         let hit = self.cursor.and_then(|(x, y)| self.hit_test(x, y)).map(|hb| hb.id);
         self.hovered = hit;
-        let clicked = match (self.active, hit) {
+        let prev_active = self.active;
+        let clicked = match (prev_active, hit) {
             (Some(a), Some(h)) if a == h => Some(a),
             _ => None,
         };
         self.active = None;
         self.drag_origin = None;
 
+        if let Some(id) = prev_active {
+            if let Some(cb) = self
+                .handlers
+                .get_mut(&id)
+                .and_then(|h| h.on_mouse_up.as_mut())
+            {
+                cb(state);
+            }
+        }
         if let Some(id) = clicked {
             if let Some(cb) = self.handlers.get_mut(&id).and_then(|h| h.on_click.as_mut()) {
                 cb(state);
@@ -338,6 +389,14 @@ impl<S> PrepaintCx<S> {
 
     pub fn on_mouse_down(&mut self, id: ElementId, f: impl FnMut(PointerEvent, &mut S) + 'static) {
         self.handlers.entry(id).or_default().on_mouse_down = Some(Box::new(f));
+    }
+
+    pub fn on_mouse_up(&mut self, id: ElementId, f: impl FnMut(&mut S) + 'static) {
+        self.handlers.entry(id).or_default().on_mouse_up = Some(Box::new(f));
+    }
+
+    pub fn set_cursor(&mut self, id: ElementId, cursor: CursorHint) {
+        self.handlers.entry(id).or_default().cursor = cursor;
     }
 
     pub fn on_drag(&mut self, id: ElementId, f: impl FnMut(PointerEvent, &mut S) + 'static) {

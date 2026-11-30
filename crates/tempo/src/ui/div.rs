@@ -276,6 +276,7 @@ impl<S> Element<S> for Div<'_, S> {
             cx.insert_hitbox(id, self.bounds);
             if let Some(cb) = self.on_click.take() {
                 cx.insert_click_boxed(id, cb);
+                cx.set_cursor(id, crate::ui::element::CursorHint::Pointer);
             }
             if let Some(cb) = self.on_scroll.take() {
                 cx.insert_scroll_boxed(id, cb);

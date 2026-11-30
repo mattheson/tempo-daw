@@ -1,117 +1,98 @@
+use tempo_model::{
+    ClipId, ColorRgb, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Tick, Track, TrackId,
+};
+
 use crate::quad::{ClipRect, Color};
-use crate::ui::{Align, Div, Edges, Element, ElementId, Rect, canvas, div, text};
+use crate::ui::{
+    Align, CursorHint, Div, Edges, Element, ElementId, Modifiers, Rect, canvas, div, text,
+};
 use crate::viewport::{GridLevels, Viewport};
 
-pub struct DemoTrack {
-    pub name: &'static str,
-    pub color: Color,
-    pub muted: bool,
-    pub soloed: bool,
-    pub gain: f32,
+#[derive(Clone, Copy, Debug)]
+enum DragKind {
+    Move { orig_start: Tick },
+    TrimLeft { orig_start: Tick },
+    TrimRight { orig_start: Tick, orig_length: Tick },
 }
 
-pub struct DemoClip {
-    pub name: &'static str,
-    pub track_idx: usize,
-    pub start_beat: f64,
-    pub length_beats: f64,
-}
-
-pub struct ArrangementState {
-    pub tracks: Vec<DemoTrack>,
-    pub clips: Vec<DemoClip>,
-    pub playhead_beat: f64,
-    pub bpm: f32,
-}
-
-impl ArrangementState {
-    pub fn demo() -> Self {
-        let tracks = vec![
-            DemoTrack { name: "Kick",       color: Color::srgb(235, 97, 82, 1.0),  muted: false, soloed: false, gain: 0.78 },
-            DemoTrack { name: "Snare",      color: Color::srgb(242, 158, 68, 1.0), muted: false, soloed: false, gain: 0.70 },
-            DemoTrack { name: "Hi-Hats",    color: Color::srgb(236, 204, 78, 1.0), muted: false, soloed: false, gain: 0.56 },
-            DemoTrack { name: "808 Bass",   color: Color::srgb(198, 92, 232, 1.0), muted: false, soloed: false, gain: 0.84 },
-            DemoTrack { name: "Rhodes",     color: Color::srgb(74, 178, 238, 1.0), muted: false, soloed: false, gain: 0.64 },
-            DemoTrack { name: "Lead",       color: Color::srgb(76, 206, 152, 1.0), muted: false, soloed: false, gain: 0.62 },
-            DemoTrack { name: "Vocal Chop", color: Color::srgb(232, 114, 168, 1.0), muted: false, soloed: false, gain: 0.58 },
-            DemoTrack { name: "Texture",    color: Color::srgb(138, 152, 174, 1.0), muted: true,  soloed: false, gain: 0.45 },
-            DemoTrack { name: "Pad",        color: Color::srgb(108, 140, 235, 1.0), muted: false, soloed: false, gain: 0.60 },
-            DemoTrack { name: "Perc",       color: Color::srgb(164, 204, 88, 1.0),  muted: false, soloed: false, gain: 0.66 },
-        ];
-
-        let clips = vec![
-            DemoClip { name: "kick_a.wav",      track_idx: 0, start_beat: 0.0,  length_beats: 8.0 },
-            DemoClip { name: "kick_b.wav",      track_idx: 0, start_beat: 8.0,  length_beats: 8.0 },
-            DemoClip { name: "kick_drop.wav",   track_idx: 0, start_beat: 16.0, length_beats: 8.0 },
-            DemoClip { name: "snare_loop.wav",  track_idx: 1, start_beat: 0.0,  length_beats: 16.0 },
-            DemoClip { name: "snare_fill.wav",  track_idx: 1, start_beat: 16.0, length_beats: 8.0 },
-            DemoClip { name: "hat_16th.wav",    track_idx: 2, start_beat: 4.0,  length_beats: 12.0 },
-            DemoClip { name: "hat_open.wav",    track_idx: 2, start_beat: 18.0, length_beats: 6.0 },
-            DemoClip { name: "808.wav",         track_idx: 3, start_beat: 0.0,  length_beats: 4.0 },
-            DemoClip { name: "808.wav",         track_idx: 3, start_beat: 4.0,  length_beats: 4.0 },
-            DemoClip { name: "808_slide.wav",   track_idx: 3, start_beat: 8.0,  length_beats: 8.0 },
-            DemoClip { name: "808_drop.wav",    track_idx: 3, start_beat: 16.0, length_beats: 8.0 },
-            DemoClip { name: "rhodes_A.wav",    track_idx: 4, start_beat: 0.0,  length_beats: 16.0 },
-            DemoClip { name: "rhodes_B.wav",    track_idx: 4, start_beat: 16.0, length_beats: 16.0 },
-            DemoClip { name: "lead_hook.wav",   track_idx: 5, start_beat: 8.0,  length_beats: 8.0 },
-            DemoClip { name: "lead_var.wav",    track_idx: 5, start_beat: 20.0, length_beats: 8.0 },
-            DemoClip { name: "vox_01.wav",      track_idx: 6, start_beat: 6.0,  length_beats: 2.0 },
-            DemoClip { name: "vox_02.wav",      track_idx: 6, start_beat: 14.0, length_beats: 2.0 },
-            DemoClip { name: "vox_tail.wav",    track_idx: 6, start_beat: 22.0, length_beats: 4.0 },
-            DemoClip { name: "vinyl_noise.wav", track_idx: 7, start_beat: 0.0,  length_beats: 24.0 },
-            DemoClip { name: "pad_swell.wav",   track_idx: 8, start_beat: 16.0, length_beats: 16.0 },
-            DemoClip { name: "shaker.wav",      track_idx: 9, start_beat: 4.0,  length_beats: 8.0 },
-            DemoClip { name: "rim_loop.wav",    track_idx: 9, start_beat: 16.0, length_beats: 12.0 },
-        ];
-
-        Self {
-            tracks,
-            clips,
-            playhead_beat: 4.0,
-            bpm: 120.0,
-        }
-    }
-
-    pub fn is_track_audible(&self, idx: usize) -> bool {
-        let any_solo = self.tracks.iter().any(|t| t.soloed);
-        let Some(track) = self.tracks.get(idx) else {
-            return false;
-        };
-        if any_solo {
-            track.soloed
-        } else {
-            !track.muted
-        }
-    }
+#[derive(Clone, Copy, Debug)]
+struct ClipDrag {
+    clip_id: ClipId,
+    start_cursor_x: f32,
+    kind: DragKind,
 }
 
 /// Application state passed mutably into element event handlers.
 pub struct AppState {
-    pub arrangement: ArrangementState,
+    pub project: Project,
     pub viewport: Viewport,
+    pub selected_clip: Option<ClipId>,
+    drag: Option<ClipDrag>,
 }
 
 impl AppState {
     pub fn demo() -> Self {
         Self {
-            arrangement: ArrangementState::demo(),
+            project: Project::demo(),
             viewport: Viewport::new(),
+            selected_clip: None,
+            drag: None,
         }
     }
 
     pub fn on_resize(&mut self, logical_h: f32, scale: f32) {
         let timeline_h = (logical_h - self.viewport.ruler_height - 1.0 / scale).max(0.0);
         self.viewport
-            .clamp_scroll(self.arrangement.tracks.len(), timeline_h);
+            .clamp_scroll(self.project.tracks.len(), timeline_h);
     }
 
-    pub fn handle_key(
+    pub fn delete_selected_clip(&mut self) -> bool {
+        let Some(clip_id) = self.selected_clip.take() else {
+            return false;
+        };
+        self.drag = None;
+        self.project.apply(Command::DeleteClip(clip_id)) != CommandOutcome::NoOp
+    }
+
+    pub fn duplicate_selected_clip(&mut self) -> bool {
+        let Some(clip_id) = self.selected_clip else {
+            return false;
+        };
+        let Some(clip) = self.project.clip(clip_id) else {
+            return false;
+        };
+        let track_id = clip.track_id;
+        let next_start = clip.end();
+        if let CommandOutcome::CreatedClip(new_id) = self.project.apply(Command::DuplicateClip {
+            clip_id,
+            track_id,
+            start: next_start,
+        }) {
+            self.selected_clip = Some(new_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        let had = self.selected_clip.is_some();
+        self.selected_clip = None;
+        had
+    }
+
+    pub fn handle_char_key(
         &mut self,
         key: &str,
+        modifiers: Modifiers,
         cursor: Option<(f32, f32)>,
         logical_w: f32,
         scale: f32,
     ) -> bool {
+        if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("d") {
+            return self.duplicate_selected_clip();
+        }
+
         let timeline_x = self.viewport.header_width + 1.0 / scale;
         let cursor_x = cursor
             .map(|(x, _)| x)
@@ -135,6 +116,10 @@ impl AppState {
     }
 }
 
+fn color_from_rgb(rgb: ColorRgb, alpha: f32) -> Color {
+    Color::srgb(rgb.r, rgb.g, rgb.b, alpha)
+}
+
 fn ruler_id() -> ElementId {
     ElementId::new("arrangement_ruler")
 }
@@ -143,8 +128,20 @@ fn timeline_id() -> ElementId {
     ElementId::new("arrangement_timeline")
 }
 
-fn clip_id(clip_idx: usize) -> ElementId {
-    ElementId::new(("arrangement_clip", clip_idx))
+fn track_gain_id(track_id: TrackId) -> ElementId {
+    ElementId::new(("track_gain", track_id))
+}
+
+fn clip_body_id(clip_id: ClipId) -> ElementId {
+    ElementId::new(("clip_body", clip_id))
+}
+
+fn clip_trim_left_id(clip_id: ClipId) -> ElementId {
+    ElementId::new(("clip_trim_left", clip_id))
+}
+
+fn clip_trim_right_id(clip_id: ClipId) -> ElementId {
+    ElementId::new(("clip_trim_right", clip_id))
 }
 
 /// Snap a logical coordinate to the nearest physical pixel edge so 1px hairlines stay crisp.
@@ -157,7 +154,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
     let px1 = 1.0 / scale;
     let header_bg = Color::srgb(26, 29, 36, 1.0);
     let panel_divider = Color::srgb(52, 58, 70, 1.0);
-    let state = &app.arrangement;
+    let project = &app.project;
     let vp = &app.viewport;
 
     div()
@@ -184,13 +181,13 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                         )
                         .child(div().grow())
                         .child(
-                            text(format!("{:.0} BPM", state.bpm))
+                            text(format!("{:.0} BPM", project.tempo.bpm))
                                 .size(11.0)
                                 .color(Color::srgb(132, 142, 162, 1.0)),
                         ),
                 )
                 .child(div().w(px1).fill_h().bg(panel_divider))
-                .child(ruler_canvas(state, vp)),
+                .child(ruler_canvas(project, vp)),
         )
         // Horizontal separator below the ruler.
         .child(div().h(px1).fill_w().bg(panel_divider))
@@ -199,14 +196,14 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
             div()
                 .row()
                 .grow()
-                .child(track_header_column(state, vp))
+                .child(track_header_column(project, vp))
                 .child(div().w(px1).fill_h().bg(panel_divider))
-                .child(timeline_canvas(state, vp)),
+                .child(timeline_canvas(project, vp, app.selected_clip)),
         )
 }
 
 /// Scrollable, clipped column of track header cards.
-fn track_header_column<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> Div<'a, AppState> {
+fn track_header_column<'a>(project: &'a Project, vp: &'a Viewport) -> Div<'a, AppState> {
     let header_bg = Color::srgb(26, 29, 36, 1.0);
 
     div()
@@ -219,26 +216,21 @@ fn track_header_column<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> Div
         .id("track_header_column")
         .on_scroll(|ev, app: &mut AppState| {
             app.viewport
-                .pan(0.0, ev.dy, app.arrangement.tracks.len(), ev.bounds.h);
+                .pan(0.0, ev.dy, app.project.tracks.len(), ev.bounds.h);
         })
         .on_middle_drag(|ev, app: &mut AppState| {
             app.viewport
-                .pan(0.0, ev.dy, app.arrangement.tracks.len(), ev.bounds.h);
+                .pan(0.0, ev.dy, app.project.tracks.len(), ev.bounds.h);
         })
-        .children(
-            state.tracks.iter().enumerate().map(|(idx, track)| {
-                track_header_card(idx, track, state.is_track_audible(idx), vp.track_height)
-            }),
-        )
+        .children(project.tracks.iter().map(|track| {
+            track_header_card(track, project.is_track_audible(track.id), vp.track_height)
+        }))
 }
 
-/// Single track header row with color accent bar, track name, mute/solo buttons, and gain indicator.
-fn track_header_card<'a>(
-    idx: usize,
-    track: &'a DemoTrack,
-    audible: bool,
-    height: f32,
-) -> Div<'a, AppState> {
+/// Single track header row with color accent bar, track name, mute/solo buttons, and draggable gain bar.
+fn track_header_card<'a>(track: &'a Track, audible: bool, height: f32) -> Div<'a, AppState> {
+    let track_id = track.id;
+    let track_color = color_from_rgb(track.color, 1.0);
     let card_bg = Color::srgb(32, 36, 44, 1.0);
     let card_border = Color::srgb(44, 49, 60, 1.0);
     let pill_idle = Color::srgb(44, 49, 60, 1.0);
@@ -283,7 +275,7 @@ fn track_header_card<'a>(
         Color::srgb(112, 120, 136, 1.0)
     };
     let accent_alpha = if audible { 0.95 } else { 0.30 };
-    let meter_alpha = if audible { 0.68 } else { 0.22 };
+    let meter_alpha: f32 = if audible { 0.68 } else { 0.22 };
 
     div()
         .row()
@@ -302,7 +294,7 @@ fn track_header_card<'a>(
                         .w(5.0)
                         .fill_h()
                         .rounded(3.0)
-                        .bg(track.color.with_alpha(accent_alpha)),
+                        .bg(track_color.with_alpha(accent_alpha)),
                 )
                 .child(
                     div()
@@ -328,7 +320,11 @@ fn track_header_card<'a>(
                                         .grow()
                                         .align_items(Align::Center)
                                         .clip()
-                                        .child(text(track.name).size(12.0).color(name_color)),
+                                        .child(
+                                            text(track.name.as_str())
+                                                .size(12.0)
+                                                .color(name_color),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -339,9 +335,9 @@ fn track_header_card<'a>(
                                         .bg(mute_bg)
                                         .hover_bg(mute_hover)
                                         .active_bg(pill_active)
-                                        .id(("track_mute", idx))
+                                        .id(("track_mute", track_id))
                                         .on_click(move |app: &mut AppState| {
-                                            app.arrangement.tracks[idx].muted ^= true;
+                                            app.project.apply(Command::ToggleTrackMute(track_id));
                                         })
                                         .child(text("M").size(10.0).color(mute_fg)),
                                 )
@@ -354,9 +350,9 @@ fn track_header_card<'a>(
                                         .bg(solo_bg)
                                         .hover_bg(solo_hover)
                                         .active_bg(pill_active)
-                                        .id(("track_solo", idx))
+                                        .id(("track_solo", track_id))
                                         .on_click(move |app: &mut AppState| {
-                                            app.arrangement.tracks[idx].soloed ^= true;
+                                            app.project.apply(Command::ToggleTrackSolo(track_id));
                                         })
                                         .child(text("S").size(10.0).color(solo_fg)),
                                 ),
@@ -365,21 +361,47 @@ fn track_header_card<'a>(
                         .child(
                             div()
                                 .row()
-                                .h(6.0)
+                                .h(8.0)
                                 .fill_w()
-                                .rounded(3.0)
+                                .rounded(4.0)
                                 .bg(Color::srgb(20, 22, 27, 1.0))
                                 .child(canvas(
-                                    |_bounds, _cx| {},
                                     move |bounds, cx| {
+                                        let id = track_gain_id(track_id);
+                                        cx.insert_hitbox(id, bounds);
+                                        cx.set_cursor(id, CursorHint::Pointer);
+                                        cx.on_mouse_down(id, move |ev, app: &mut AppState| {
+                                            let gain = ((ev.x - ev.bounds.x) / ev.bounds.w.max(1.0))
+                                                .clamp(0.0, 1.0);
+                                            app.project.apply(Command::SetTrackGain {
+                                                track_id,
+                                                gain,
+                                            });
+                                        });
+                                        cx.on_drag(id, move |ev, app: &mut AppState| {
+                                            let gain = ((ev.x - ev.bounds.x) / ev.bounds.w.max(1.0))
+                                                .clamp(0.0, 1.0);
+                                            app.project.apply(Command::SetTrackGain {
+                                                track_id,
+                                                gain,
+                                            });
+                                        });
+                                    },
+                                    move |bounds, cx| {
+                                        let id = track_gain_id(track_id);
                                         let fill_w = bounds.w * track.gain;
+                                        let alpha = if cx.is_active(id) || cx.is_hovered(id) {
+                                            (meter_alpha + 0.22).min(1.0)
+                                        } else {
+                                            meter_alpha
+                                        };
                                         cx.quads.rounded_rect(
                                             bounds.x,
                                             bounds.y,
                                             fill_w,
                                             bounds.h,
-                                            3.0,
-                                            track.color.with_alpha(meter_alpha),
+                                            4.0,
+                                            track_color.with_alpha(alpha),
                                             0.0,
                                             Color::TRANSPARENT,
                                             cx.current_clip(),
@@ -392,18 +414,21 @@ fn track_header_card<'a>(
 }
 
 /// Top beat/bar ruler with local playhead press and drag scrubbing.
-fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Element<AppState> + 'a {
+fn ruler_canvas<'a>(project: &'a Project, vp: &'a Viewport) -> impl Element<AppState> + 'a {
     canvas(
         move |bounds, cx| {
             let id = ruler_id();
             cx.insert_hitbox(id, bounds);
+            cx.set_cursor(id, CursorHint::Pointer);
             cx.on_mouse_down(id, |ev, app: &mut AppState| {
-                app.arrangement.playhead_beat =
-                    app.viewport.x_to_beat(ev.x, ev.bounds.x).max(0.0);
+                let beat = app.viewport.x_to_beat(ev.x, ev.bounds.x).max(0.0);
+                app.project
+                    .apply(Command::SetPlayhead(Tick::from_beats(beat)));
             });
             cx.on_drag(id, |ev, app: &mut AppState| {
-                app.arrangement.playhead_beat =
-                    app.viewport.x_to_beat(ev.x, ev.bounds.x).max(0.0);
+                let beat = app.viewport.x_to_beat(ev.x, ev.bounds.x).max(0.0);
+                app.project
+                    .apply(Command::SetPlayhead(Tick::from_beats(beat)));
             });
             cx.on_scroll(id, |ev, app: &mut AppState| {
                 if ev.zoom_mod {
@@ -415,8 +440,7 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
                     } else {
                         ev.dx
                     };
-                    app.viewport
-                        .pan(dx, 0.0, app.arrangement.tracks.len(), 0.0);
+                    app.viewport.pan(dx, 0.0, app.project.tracks.len(), 0.0);
                 }
             });
             cx.on_pinch(id, |ev, app: &mut AppState| {
@@ -473,7 +497,10 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
             }
 
             // Playhead cap.
-            let playhead_x = snap_px(bounds.x + vp.beat_to_local_x(state.playhead_beat), scale);
+            let playhead_x = snap_px(
+                bounds.x + vp.beat_to_local_x(project.playhead.to_beats()),
+                scale,
+            );
             let cap_color = if cx.is_active(ruler_id()) || cx.is_hovered(ruler_id()) {
                 Color::srgb(255, 142, 108, 1.0)
             } else {
@@ -494,29 +521,35 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
     )
 }
 
-/// Timeline canvas: track lanes, adaptive beat grid, interactive clips, playhead, and pan/zoom.
+/// Timeline canvas: track lanes, adaptive beat grid, interactive clip editing, and pan/zoom.
 fn timeline_canvas<'a>(
-    state: &'a ArrangementState,
+    project: &'a Project,
     vp: &'a Viewport,
+    selected_clip: Option<ClipId>,
 ) -> impl Element<AppState> + 'a {
     let clip_pad_y = 4.0;
+    let trim_handle_w = 7.0;
 
     canvas(
         move |bounds, cx| {
-            // Register timeline background hitbox first so clip hitboxes sit on top for hover/click,
+            // Register timeline background hitbox first so clip hitboxes sit on top for click/drag,
             // while scroll, pinch, and middle-drag bubble cleanly to the timeline.
             let bg_id = timeline_id();
             cx.insert_hitbox(bg_id, bounds);
+            cx.on_mouse_down(bg_id, |_ev, app: &mut AppState| {
+                app.selected_clip = None;
+                app.drag = None;
+            });
             cx.on_scroll(bg_id, |ev, app: &mut AppState| {
                 if ev.zoom_mod {
                     let factor = (1.0 + ev.dy * 0.004).clamp(0.75, 1.35);
                     app.viewport.zoom_at(ev.x, ev.bounds.x, factor);
                 } else if ev.shift && ev.dx.abs() < 0.01 {
                     app.viewport
-                        .pan(ev.dy, 0.0, app.arrangement.tracks.len(), ev.bounds.h);
+                        .pan(ev.dy, 0.0, app.project.tracks.len(), ev.bounds.h);
                 } else {
                     app.viewport
-                        .pan(ev.dx, ev.dy, app.arrangement.tracks.len(), ev.bounds.h);
+                        .pan(ev.dx, ev.dy, app.project.tracks.len(), ev.bounds.h);
                 }
             });
             cx.on_pinch(bg_id, |ev, app: &mut AppState| {
@@ -525,20 +558,194 @@ fn timeline_canvas<'a>(
             });
             cx.on_middle_drag(bg_id, |ev, app: &mut AppState| {
                 app.viewport
-                    .pan(ev.dx, ev.dy, app.arrangement.tracks.len(), ev.bounds.h);
+                    .pan(ev.dx, ev.dy, app.project.tracks.len(), ev.bounds.h);
             });
 
-            for (idx, clip) in state.clips.iter().enumerate() {
-                let x0 = bounds.x + vp.beat_to_local_x(clip.start_beat);
-                let x1 = bounds.x + vp.beat_to_local_x(clip.start_beat + clip.length_beats);
-                let y = bounds.y + vp.track_local_y(clip.track_idx) + clip_pad_y;
+            let timeline_y = bounds.y;
+            for item in &project.clips {
+                let Some(track_idx) = project.track_index(item.track_id) else {
+                    continue;
+                };
+                let x0 = bounds.x + vp.beat_to_local_x(item.start.to_beats());
+                let x1 = bounds.x + vp.beat_to_local_x(item.end().to_beats());
+                let y = bounds.y + vp.track_local_y(track_idx) + clip_pad_y;
                 let w = (x1 - x0).max(2.0);
                 let h = vp.track_height - clip_pad_y * 2.0;
 
                 if x1 < bounds.x || x0 > bounds.right() || y + h < bounds.y || y > bounds.bottom() {
                     continue;
                 }
-                cx.insert_hitbox(clip_id(idx), Rect::new(x0, y, w, h));
+
+                let cid = item.id;
+                let body_id = clip_body_id(cid);
+                cx.insert_hitbox(body_id, Rect::new(x0, y, w, h));
+                cx.on_mouse_down(body_id, move |ev, app: &mut AppState| {
+                    let Some(clip) = app.project.clip(cid) else {
+                        return;
+                    };
+                    let orig_start = clip.start;
+                    let orig_track = clip.track_id;
+
+                    // Option/Alt-drag duplicates the clip in place and drags the copy.
+                    let target_id = if ev.modifiers.alt {
+                        if let CommandOutcome::CreatedClip(new_id) =
+                            app.project.apply(Command::DuplicateClip {
+                                clip_id: cid,
+                                track_id: orig_track,
+                                start: orig_start,
+                            })
+                        {
+                            new_id
+                        } else {
+                            cid
+                        }
+                    } else {
+                        cid
+                    };
+
+                    app.selected_clip = Some(target_id);
+                    app.drag = Some(ClipDrag {
+                        clip_id: target_id,
+                        start_cursor_x: ev.x,
+                        kind: DragKind::Move { orig_start },
+                    });
+                });
+                cx.on_drag(body_id, move |ev, app: &mut AppState| {
+                    let Some(drag) = app.drag else {
+                        return;
+                    };
+                    let DragKind::Move { orig_start } = drag.kind else {
+                        return;
+                    };
+                    let delta_beats =
+                        (ev.x - drag.start_cursor_x) as f64 / app.viewport.px_per_beat as f64;
+                    let raw_start = orig_start + Tick::from_beats(delta_beats);
+                    let target_start = if ev.modifiers.super_key {
+                        raw_start
+                    } else {
+                        let snap = Tick::from_beats(
+                            GridLevels::for_zoom(app.viewport.px_per_beat).snap_beats(),
+                        );
+                        raw_start.snap_to(snap)
+                    };
+
+                    let track_count = app.project.tracks.len();
+                    if track_count == 0 {
+                        return;
+                    }
+                    let row = (((ev.y - timeline_y + app.viewport.scroll_y_px)
+                        / app.viewport.track_height)
+                        .floor() as isize)
+                        .clamp(0, (track_count - 1) as isize) as usize;
+                    let target_track = app.project.tracks[row].id;
+
+                    app.project.apply(Command::MoveClip {
+                        clip_id: drag.clip_id,
+                        track_id: target_track,
+                        start: target_start,
+                    });
+                });
+                cx.on_mouse_up(body_id, |app: &mut AppState| {
+                    app.drag = None;
+                });
+
+                // Only expose edge trim handles when the clip is wide enough to leave a center grab zone.
+                if w >= trim_handle_w * 3.0 {
+                    let left_id = clip_trim_left_id(cid);
+                    cx.insert_hitbox(left_id, Rect::new(x0, y, trim_handle_w, h));
+                    cx.set_cursor(left_id, CursorHint::EwResize);
+                    cx.on_mouse_down(left_id, move |ev, app: &mut AppState| {
+                        let Some(clip) = app.project.clip(cid) else {
+                            return;
+                        };
+                        app.selected_clip = Some(cid);
+                        app.drag = Some(ClipDrag {
+                            clip_id: cid,
+                            start_cursor_x: ev.x,
+                            kind: DragKind::TrimLeft {
+                                orig_start: clip.start,
+                            },
+                        });
+                    });
+                    cx.on_drag(left_id, move |ev, app: &mut AppState| {
+                        let Some(drag) = app.drag else {
+                            return;
+                        };
+                        let DragKind::TrimLeft { orig_start } = drag.kind else {
+                            return;
+                        };
+                        let delta_beats =
+                            (ev.x - drag.start_cursor_x) as f64 / app.viewport.px_per_beat as f64;
+                        let raw_start = orig_start + Tick::from_beats(delta_beats);
+                        let new_start = if ev.modifiers.super_key {
+                            raw_start
+                        } else {
+                            let snap = Tick::from_beats(
+                                GridLevels::for_zoom(app.viewport.px_per_beat).snap_beats(),
+                            );
+                            raw_start.snap_to(snap)
+                        };
+                        app.project.apply(Command::TrimClipLeft {
+                            clip_id: drag.clip_id,
+                            new_start,
+                        });
+                    });
+                    cx.on_mouse_up(left_id, |app: &mut AppState| {
+                        app.drag = None;
+                    });
+
+                    let right_id = clip_trim_right_id(cid);
+                    cx.insert_hitbox(
+                        right_id,
+                        Rect::new(x0 + w - trim_handle_w, y, trim_handle_w, h),
+                    );
+                    cx.set_cursor(right_id, CursorHint::EwResize);
+                    cx.on_mouse_down(right_id, move |ev, app: &mut AppState| {
+                        let Some(clip) = app.project.clip(cid) else {
+                            return;
+                        };
+                        app.selected_clip = Some(cid);
+                        app.drag = Some(ClipDrag {
+                            clip_id: cid,
+                            start_cursor_x: ev.x,
+                            kind: DragKind::TrimRight {
+                                orig_start: clip.start,
+                                orig_length: clip.length,
+                            },
+                        });
+                    });
+                    cx.on_drag(right_id, move |ev, app: &mut AppState| {
+                        let Some(drag) = app.drag else {
+                            return;
+                        };
+                        let DragKind::TrimRight {
+                            orig_start,
+                            orig_length,
+                        } = drag.kind
+                        else {
+                            return;
+                        };
+                        let delta_beats =
+                            (ev.x - drag.start_cursor_x) as f64 / app.viewport.px_per_beat as f64;
+                        let raw_end = orig_start + orig_length + Tick::from_beats(delta_beats);
+                        let target_end = if ev.modifiers.super_key {
+                            raw_end
+                        } else {
+                            let snap = Tick::from_beats(
+                                GridLevels::for_zoom(app.viewport.px_per_beat).snap_beats(),
+                            );
+                            raw_end.snap_to(snap)
+                        };
+                        let new_length = (target_end - orig_start).max(MIN_CLIP_LENGTH);
+                        app.project.apply(Command::TrimClipRight {
+                            clip_id: drag.clip_id,
+                            new_length,
+                        });
+                    });
+                    cx.on_mouse_up(right_id, |app: &mut AppState| {
+                        app.drag = None;
+                    });
+                }
             }
         },
         move |bounds, cx| {
@@ -556,7 +763,7 @@ fn timeline_canvas<'a>(
             let playhead_color = Color::srgb(245, 118, 86, 1.0);
 
             // 1. Track lanes.
-            for idx in 0..state.tracks.len() {
+            for idx in 0..project.tracks.len() {
                 let y = bounds.y + vp.track_local_y(idx);
                 if y + vp.track_height < bounds.y || y > bounds.bottom() {
                     continue;
@@ -622,13 +829,15 @@ fn timeline_canvas<'a>(
 
             // 4. Clips.
             let clip_header_h = 16.0;
-            for (idx, item) in state.clips.iter().enumerate() {
-                let Some(track) = state.tracks.get(item.track_idx) else {
+            for item in &project.clips {
+                let Some(track_idx) = project.track_index(item.track_id) else {
                     continue;
                 };
-                let x0 = bounds.x + vp.beat_to_local_x(item.start_beat);
-                let x1 = bounds.x + vp.beat_to_local_x(item.start_beat + item.length_beats);
-                let y = bounds.y + vp.track_local_y(item.track_idx) + clip_pad_y;
+                let track = &project.tracks[track_idx];
+                let track_color = color_from_rgb(track.color, 1.0);
+                let x0 = bounds.x + vp.beat_to_local_x(item.start.to_beats());
+                let x1 = bounds.x + vp.beat_to_local_x(item.end().to_beats());
+                let y = bounds.y + vp.track_local_y(track_idx) + clip_pad_y;
                 let w = (x1 - x0).max(2.0);
                 let h = vp.track_height - clip_pad_y * 2.0;
 
@@ -636,30 +845,42 @@ fn timeline_canvas<'a>(
                     continue;
                 }
 
-                let id = clip_id(idx);
-                let hovered = cx.is_hovered(id);
-                let audible = state.is_track_audible(item.track_idx);
+                let cid = item.id;
+                let body_id = clip_body_id(cid);
+                let left_id = clip_trim_left_id(cid);
+                let right_id = clip_trim_right_id(cid);
+
+                let selected = selected_clip == Some(cid);
+                let trim_left_hot = cx.is_hovered(left_id) || cx.is_active(left_id);
+                let trim_right_hot = cx.is_hovered(right_id) || cx.is_active(right_id);
+                let hovered =
+                    cx.is_hovered(body_id) || cx.is_active(body_id) || trim_left_hot || trim_right_hot;
+                let audible = project.is_track_audible(item.track_id);
 
                 let body_alpha = if !audible {
                     0.12
+                } else if selected {
+                    0.38
                 } else if hovered {
-                    0.34
+                    0.32
                 } else {
-                    0.25
+                    0.24
                 };
                 let header_alpha = if !audible {
                     0.26
-                } else if hovered {
-                    0.95
+                } else if selected || hovered {
+                    0.96
                 } else {
                     0.80
                 };
-                let border_alpha = if hovered {
-                    0.95
+                let (border_width, border_color) = if selected {
+                    (1.5, Color::srgb(245, 248, 255, 0.95))
+                } else if hovered {
+                    (1.0, track_color.with_alpha(0.95))
                 } else if !audible {
-                    0.28
+                    (1.0, track_color.with_alpha(0.28))
                 } else {
-                    0.55
+                    (1.0, track_color.with_alpha(0.55))
                 };
 
                 cx.quads.rounded_rect(
@@ -668,9 +889,9 @@ fn timeline_canvas<'a>(
                     (w - 1.0).max(1.0),
                     h,
                     5.0,
-                    track.color.with_alpha(body_alpha),
-                    1.0,
-                    track.color.with_alpha(border_alpha),
+                    track_color.with_alpha(body_alpha),
+                    border_width,
+                    border_color,
                     clip,
                 );
 
@@ -683,7 +904,7 @@ fn timeline_canvas<'a>(
                         (w - 3.0).max(0.0),
                         clip_header_h + 4.0,
                         4.0,
-                        track.color.with_alpha(header_alpha),
+                        track_color.with_alpha(header_alpha),
                         0.0,
                         Color::TRANSPARENT,
                         header_clip_inner,
@@ -702,7 +923,7 @@ fn timeline_canvas<'a>(
                             cx.draw_text_clipped(
                                 x0 + 5.0,
                                 y + 1.5,
-                                item.name,
+                                &item.name,
                                 10.5,
                                 title_color,
                                 text_clip,
@@ -718,13 +939,44 @@ fn timeline_canvas<'a>(
                     center_y,
                     (w - 4.0).max(0.0),
                     px1,
-                    track.color.with_alpha(if audible { 0.22 } else { 0.10 }),
+                    track_color.with_alpha(if audible { 0.22 } else { 0.10 }),
                     clip,
                 );
+
+                // Visual edge trim handle highlights.
+                if trim_left_hot {
+                    cx.quads.rounded_rect(
+                        x0 + 1.5,
+                        y + 4.0,
+                        2.5,
+                        h - 8.0,
+                        1.5,
+                        Color::srgb(245, 248, 255, 0.95),
+                        0.0,
+                        Color::TRANSPARENT,
+                        clip,
+                    );
+                }
+                if trim_right_hot {
+                    cx.quads.rounded_rect(
+                        x0 + w - 4.0,
+                        y + 4.0,
+                        2.5,
+                        h - 8.0,
+                        1.5,
+                        Color::srgb(245, 248, 255, 0.95),
+                        0.0,
+                        Color::TRANSPARENT,
+                        clip,
+                    );
+                }
             }
 
             // 5. Playhead vertical line.
-            let playhead_x = snap_px(bounds.x + vp.beat_to_local_x(state.playhead_beat), scale);
+            let playhead_x = snap_px(
+                bounds.x + vp.beat_to_local_x(project.playhead.to_beats()),
+                scale,
+            );
             cx.quads.rect(
                 playhead_x,
                 bounds.y,

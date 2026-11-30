@@ -142,4 +142,19 @@ impl GridLevels {
             sub_step,
         }
     }
+
+    /// Finest visible grid division in beats used for snapping clip moves and trims.
+    pub fn snap_beats(&self) -> f64 {
+        if let Some((step, alpha)) = self.sub_step {
+            if alpha >= 0.25 {
+                return step;
+            }
+        }
+        if let Some((step, alpha)) = self.beat_step {
+            if alpha >= 0.25 {
+                return step;
+            }
+        }
+        self.major_step
+    }
 }

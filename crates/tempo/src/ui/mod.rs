@@ -8,8 +8,8 @@ pub mod text;
 
 pub use div::{Div, canvas, div};
 pub use element::{
-    Element, ElementId, InteractionState, MeasureCx, PaintCx, PinchEvent, PointerEvent,
-    PrepaintCx, ScrollEvent,
+    CursorHint, Element, ElementId, InteractionState, MeasureCx, Modifiers, PaintCx, PinchEvent,
+    PointerEvent, PrepaintCx, ScrollEvent,
 };
 pub use layout::{Align, Edges, Justify, Rect};
 pub use text::{Text, text};
