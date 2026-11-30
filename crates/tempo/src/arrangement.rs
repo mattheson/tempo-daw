@@ -79,53 +79,82 @@ impl ArrangementState {
             !track.muted
         }
     }
+}
 
-    /// Dispatch a completed click on an `ElementId`. Returns `true` if state changed.
-    pub fn handle_click(&mut self, id: ElementId) -> bool {
-        for (idx, track) in self.tracks.iter_mut().enumerate() {
-            if id == mute_button_id(idx) {
-                track.muted = !track.muted;
-                return true;
-            }
-            if id == solo_button_id(idx) {
-                track.soloed = !track.soloed;
-                return true;
-            }
+/// Application state passed mutably into element event handlers.
+pub struct AppState {
+    pub arrangement: ArrangementState,
+    pub viewport: Viewport,
+}
+
+impl AppState {
+    pub fn demo() -> Self {
+        Self {
+            arrangement: ArrangementState::demo(),
+            viewport: Viewport::new(),
         }
-        false
+    }
+
+    pub fn on_resize(&mut self, logical_h: f32, scale: f32) {
+        let timeline_h = (logical_h - self.viewport.ruler_height - 1.0 / scale).max(0.0);
+        self.viewport
+            .clamp_scroll(self.arrangement.tracks.len(), timeline_h);
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: &str,
+        cursor: Option<(f32, f32)>,
+        logical_w: f32,
+        scale: f32,
+    ) -> bool {
+        let timeline_x = self.viewport.header_width + 1.0 / scale;
+        let cursor_x = cursor
+            .map(|(x, _)| x)
+            .unwrap_or(timeline_x + (logical_w - timeline_x) * 0.5);
+
+        match key {
+            "=" | "+" => {
+                self.viewport.zoom_at(cursor_x, timeline_x, 1.2);
+                true
+            }
+            "-" => {
+                self.viewport.zoom_at(cursor_x, timeline_x, 1.0 / 1.2);
+                true
+            }
+            "0" => {
+                self.viewport.reset();
+                true
+            }
+            _ => false,
+        }
     }
 }
 
-pub fn ruler_id() -> ElementId {
+fn ruler_id() -> ElementId {
     ElementId::new("arrangement_ruler")
 }
 
-fn mute_button_id(track_idx: usize) -> ElementId {
-    ElementId::new(("track_mute", track_idx))
-}
-
-fn solo_button_id(track_idx: usize) -> ElementId {
-    ElementId::new(("track_solo", track_idx))
+fn timeline_id() -> ElementId {
+    ElementId::new("arrangement_timeline")
 }
 
 fn clip_id(clip_idx: usize) -> ElementId {
     ElementId::new(("arrangement_clip", clip_idx))
 }
 
-/// Snap a logical coordinate to the nearest physical pixel edge so 1px hairlines stay razor sharp.
+/// Snap a logical coordinate to the nearest physical pixel edge so 1px hairlines stay crisp.
 fn snap_px(val_logical: f32, scale: f32) -> f32 {
     (val_logical * scale).floor() / scale
 }
 
 /// Declarative root view for the Arrangement window.
-pub fn build_arrangement_ui<'a>(
-    state: &'a ArrangementState,
-    vp: &'a Viewport,
-    scale: f32,
-) -> Div<'a> {
+pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppState> {
     let px1 = 1.0 / scale;
     let header_bg = Color::srgb(26, 29, 36, 1.0);
     let panel_divider = Color::srgb(52, 58, 70, 1.0);
+    let state = &app.arrangement;
+    let vp = &app.viewport;
 
     div()
         .col()
@@ -153,8 +182,8 @@ pub fn build_arrangement_ui<'a>(
         )
 }
 
-/// Scrollable, clipped column of declarative track header cards.
-fn track_header_column<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> Div<'a> {
+/// Scrollable, clipped column of track header cards.
+fn track_header_column<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> Div<'a, AppState> {
     let header_bg = Color::srgb(26, 29, 36, 1.0);
 
     div()
@@ -164,12 +193,19 @@ fn track_header_column<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> Div
         .clip()
         .scroll_y(vp.scroll_y_px)
         .bg(header_bg)
+        .id("track_header_column")
+        .on_scroll(|ev, app: &mut AppState| {
+            app.viewport
+                .pan(0.0, ev.dy, app.arrangement.tracks.len(), ev.bounds.h);
+        })
+        .on_middle_drag(|ev, app: &mut AppState| {
+            app.viewport
+                .pan(0.0, ev.dy, app.arrangement.tracks.len(), ev.bounds.h);
+        })
         .children(
-            state
-                .tracks
-                .iter()
-                .enumerate()
-                .map(|(idx, track)| track_header_card(idx, track, state.is_track_audible(idx), vp.track_height)),
+            state.tracks.iter().enumerate().map(|(idx, track)| {
+                track_header_card(idx, track, state.is_track_audible(idx), vp.track_height)
+            }),
         )
 }
 
@@ -179,7 +215,7 @@ fn track_header_card<'a>(
     track: &'a DemoTrack,
     audible: bool,
     height: f32,
-) -> Div<'a> {
+) -> Div<'a, AppState> {
     let card_bg = Color::srgb(32, 36, 44, 1.0);
     let card_border = Color::srgb(44, 49, 60, 1.0);
     let pill_idle = Color::srgb(44, 49, 60, 1.0);
@@ -256,7 +292,10 @@ fn track_header_card<'a>(
                                         .bg(mute_bg)
                                         .hover_bg(mute_hover)
                                         .active_bg(pill_active)
-                                        .id(("track_mute", idx)),
+                                        .id(("track_mute", idx))
+                                        .on_click(move |app: &mut AppState| {
+                                            app.arrangement.tracks[idx].muted ^= true;
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -265,7 +304,10 @@ fn track_header_card<'a>(
                                         .bg(solo_bg)
                                         .hover_bg(solo_hover)
                                         .active_bg(pill_active)
-                                        .id(("track_solo", idx)),
+                                        .id(("track_solo", idx))
+                                        .on_click(move |app: &mut AppState| {
+                                            app.arrangement.tracks[idx].soloed ^= true;
+                                        }),
                                 ),
                         )
                         .child(div().grow())
@@ -276,35 +318,56 @@ fn track_header_card<'a>(
                                 .fill_w()
                                 .rounded(3.0)
                                 .bg(Color::srgb(20, 22, 27, 1.0))
-                                .child(
-                                    canvas(
-                                        |_bounds, _cx| {},
-                                        move |bounds, cx| {
-                                            let fill_w = bounds.w * track.gain;
-                                            cx.quads.rounded_rect(
-                                                bounds.x,
-                                                bounds.y,
-                                                fill_w,
-                                                bounds.h,
-                                                3.0,
-                                                track.color.with_alpha(meter_alpha),
-                                                0.0,
-                                                Color::TRANSPARENT,
-                                                cx.current_clip(),
-                                            );
-                                        },
-                                    ),
-                                ),
+                                .child(canvas(
+                                    |_bounds, _cx| {},
+                                    move |bounds, cx| {
+                                        let fill_w = bounds.w * track.gain;
+                                        cx.quads.rounded_rect(
+                                            bounds.x,
+                                            bounds.y,
+                                            fill_w,
+                                            bounds.h,
+                                            3.0,
+                                            track.color.with_alpha(meter_alpha),
+                                            0.0,
+                                            Color::TRANSPARENT,
+                                            cx.current_clip(),
+                                        );
+                                    },
+                                )),
                         ),
                 ),
         )
 }
 
-/// Custom-painted top beat/bar ruler + interactive playhead scrubbing hitbox.
-fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Element + 'a {
+/// Top beat/bar ruler with local playhead press and drag scrubbing.
+fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Element<AppState> + 'a {
     canvas(
         move |bounds, cx| {
-            cx.insert_hitbox(ruler_id(), bounds);
+            let id = ruler_id();
+            cx.insert_hitbox(id, bounds);
+            cx.on_mouse_down(id, |ev, app: &mut AppState| {
+                app.arrangement.playhead_beat =
+                    app.viewport.x_to_beat(ev.x, ev.bounds.x).max(0.0);
+            });
+            cx.on_drag(id, |ev, app: &mut AppState| {
+                app.arrangement.playhead_beat =
+                    app.viewport.x_to_beat(ev.x, ev.bounds.x).max(0.0);
+            });
+            cx.on_scroll(id, |ev, app: &mut AppState| {
+                if ev.zoom_mod {
+                    let factor = (1.0 + ev.dy * 0.004).clamp(0.75, 1.35);
+                    app.viewport.zoom_at(ev.x, ev.bounds.x, factor);
+                } else {
+                    let dx = if ev.shift && ev.dx.abs() < 0.01 { ev.dy } else { ev.dx };
+                    app.viewport
+                        .pan(dx, 0.0, app.arrangement.tracks.len(), 0.0);
+                }
+            });
+            cx.on_pinch(id, |ev, app: &mut AppState| {
+                let factor = (1.0 + ev.delta * 1.4).clamp(0.7, 1.4);
+                app.viewport.zoom_at(ev.x, ev.bounds.x, factor);
+            });
         },
         move |bounds, cx| {
             let scale = cx.scale_factor;
@@ -314,7 +377,8 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
             let ruler_bg = Color::srgb(28, 31, 38, 1.0);
             let playhead_color = Color::srgb(245, 118, 86, 1.0);
 
-            cx.quads.rect(bounds.x, bounds.y, bounds.w, bounds.h, ruler_bg, clip);
+            cx.quads
+                .rect(bounds.x, bounds.y, bounds.w, bounds.h, ruler_bg, clip);
 
             let (vis_start, vis_end) = vp.visible_beats(bounds.w);
             let grid = GridLevels::for_zoom(vp.px_per_beat);
@@ -334,7 +398,10 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
             let start_bar = (vis_start / grid.major_step).floor() as i64;
             let end_bar = (vis_end / grid.major_step).ceil() as i64;
             for i in start_bar..=end_bar {
-                let x = snap_px(bounds.x + vp.beat_to_local_x(i as f64 * grid.major_step), scale);
+                let x = snap_px(
+                    bounds.x + vp.beat_to_local_x(i as f64 * grid.major_step),
+                    scale,
+                );
                 cx.quads.rect(
                     x,
                     bounds.bottom() - 15.0,
@@ -367,12 +434,40 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
     )
 }
 
-/// Custom-painted timeline canvas: track lanes, adaptive beat grid, interactive clips, playhead.
-fn timeline_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Element + 'a {
+/// Timeline canvas: track lanes, adaptive beat grid, interactive clips, playhead, and pan/zoom.
+fn timeline_canvas<'a>(
+    state: &'a ArrangementState,
+    vp: &'a Viewport,
+) -> impl Element<AppState> + 'a {
     let clip_pad_y = 4.0;
 
     canvas(
         move |bounds, cx| {
+            // Register timeline background hitbox first so clip hitboxes sit on top for hover/click,
+            // while scroll, pinch, and middle-drag bubble cleanly to the timeline.
+            let bg_id = timeline_id();
+            cx.insert_hitbox(bg_id, bounds);
+            cx.on_scroll(bg_id, |ev, app: &mut AppState| {
+                if ev.zoom_mod {
+                    let factor = (1.0 + ev.dy * 0.004).clamp(0.75, 1.35);
+                    app.viewport.zoom_at(ev.x, ev.bounds.x, factor);
+                } else if ev.shift && ev.dx.abs() < 0.01 {
+                    app.viewport
+                        .pan(ev.dy, 0.0, app.arrangement.tracks.len(), ev.bounds.h);
+                } else {
+                    app.viewport
+                        .pan(ev.dx, ev.dy, app.arrangement.tracks.len(), ev.bounds.h);
+                }
+            });
+            cx.on_pinch(bg_id, |ev, app: &mut AppState| {
+                let factor = (1.0 + ev.delta * 1.4).clamp(0.7, 1.4);
+                app.viewport.zoom_at(ev.x, ev.bounds.x, factor);
+            });
+            cx.on_middle_drag(bg_id, |ev, app: &mut AppState| {
+                app.viewport
+                    .pan(ev.dx, ev.dy, app.arrangement.tracks.len(), ev.bounds.h);
+            });
+
             for (idx, clip) in state.clips.iter().enumerate() {
                 let x0 = bounds.x + vp.beat_to_local_x(clip.start_beat);
                 let x1 = bounds.x + vp.beat_to_local_x(clip.start_beat + clip.length_beats);
@@ -407,7 +502,8 @@ fn timeline_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl El
                     continue;
                 }
                 let bg = if idx % 2 == 0 { lane_even } else { lane_odd };
-                cx.quads.rect(bounds.x, y, bounds.w, vp.track_height, bg, clip);
+                cx.quads
+                    .rect(bounds.x, y, bounds.w, vp.track_height, bg, clip);
                 cx.quads.rect(
                     bounds.x,
                     snap_px(y + vp.track_height - px1, scale),
@@ -457,7 +553,10 @@ fn timeline_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl El
             let start_bar = (vis_start / grid.major_step).floor() as i64;
             let end_bar = (vis_end / grid.major_step).ceil() as i64;
             for i in start_bar..=end_bar {
-                let x = snap_px(bounds.x + vp.beat_to_local_x(i as f64 * grid.major_step), scale);
+                let x = snap_px(
+                    bounds.x + vp.beat_to_local_x(i as f64 * grid.major_step),
+                    scale,
+                );
                 cx.quads.rect(x, bounds.y, px1, bounds.h, grid_major, clip);
             }
 

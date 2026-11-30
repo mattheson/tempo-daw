@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::hash::Hash;
 
 use crate::quad::{ClipRect, QuadBatch};
 use crate::ui::fnv::FnvHasher;
 use crate::ui::layout::{LayoutStyle, Rect};
 
-/// Stable lightweight identifier for interactive UI elements (buttons, clips, ruler, etc.).
+/// Stable lightweight identifier for interactive UI elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ElementId(pub u64);
 
@@ -32,37 +33,166 @@ impl Hitbox {
     }
 }
 
-/// Pointer hover and active mouse-capture state across frames.
-#[derive(Default, Debug)]
-pub struct InteractionState {
+/// Pointer position, per-event delta, and target element bounds in logical pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerEvent {
+    pub x: f32,
+    pub y: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub bounds: Rect,
+}
+
+/// Scroll event at logical cursor position `(x, y)` with logical pixel deltas `(dx, dy)`.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollEvent {
+    pub x: f32,
+    pub y: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub zoom_mod: bool,
+    pub shift: bool,
+    pub bounds: Rect,
+}
+
+/// Trackpad pinch gesture at logical cursor position `(x, y)`.
+#[derive(Clone, Copy, Debug)]
+pub struct PinchEvent {
+    pub x: f32,
+    pub y: f32,
+    pub delta: f32,
+    pub bounds: Rect,
+}
+
+type PointerHandler<S> = Box<dyn FnMut(PointerEvent, &mut S)>;
+type ClickHandler<S> = Box<dyn FnMut(&mut S)>;
+type ScrollHandler<S> = Box<dyn FnMut(ScrollEvent, &mut S)>;
+type PinchHandler<S> = Box<dyn FnMut(PinchEvent, &mut S)>;
+
+pub struct ElementHandlers<S> {
+    pub on_mouse_down: Option<PointerHandler<S>>,
+    pub on_drag: Option<PointerHandler<S>>,
+    pub on_middle_drag: Option<PointerHandler<S>>,
+    pub on_click: Option<ClickHandler<S>>,
+    pub on_scroll: Option<ScrollHandler<S>>,
+    pub on_pinch: Option<PinchHandler<S>>,
+}
+
+impl<S> Default for ElementHandlers<S> {
+    fn default() -> Self {
+        Self {
+            on_mouse_down: None,
+            on_drag: None,
+            on_middle_drag: None,
+            on_click: None,
+            on_scroll: None,
+            on_pinch: None,
+        }
+    }
+}
+
+/// Pointer hover, capture, and element-local event dispatch state across frames.
+pub struct InteractionState<S> {
     pub cursor: Option<(f32, f32)>,
     pub hovered: Option<ElementId>,
     pub active: Option<ElementId>,
+    pub middle_active: Option<ElementId>,
     pub drag_origin: Option<(f32, f32)>,
     hitboxes: Vec<Hitbox>,
+    handlers: HashMap<ElementId, ElementHandlers<S>>,
 }
 
-impl InteractionState {
-    /// Find the top-most hitbox under `(x, y)` (walked back-to-front in paint order).
-    pub fn hit_test(&self, x: f32, y: f32) -> Option<ElementId> {
+impl<S> Default for InteractionState<S> {
+    fn default() -> Self {
+        Self {
+            cursor: None,
+            hovered: None,
+            active: None,
+            middle_active: None,
+            drag_origin: None,
+            hitboxes: Vec::new(),
+            handlers: HashMap::new(),
+        }
+    }
+}
+
+impl<S> InteractionState<S> {
+    /// Find the top-most hitbox under `(x, y)` in reverse paint order.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<Hitbox> {
         self.hitboxes
             .iter()
             .rev()
+            .copied()
             .find(|hb| hb.contains(x, y))
-            .map(|hb| hb.id)
     }
 
-    pub fn is_hovered(&self, id: ElementId) -> bool {
-        self.hovered == Some(id)
+    /// Find the top-most hitbox under `(x, y)` whose handler satisfies `pred`.
+    fn hit_test_matching(
+        &self,
+        x: f32,
+        y: f32,
+        pred: impl Fn(&ElementHandlers<S>) -> bool,
+    ) -> Option<Hitbox> {
+        self.hitboxes
+            .iter()
+            .rev()
+            .copied()
+            .find(|hb| {
+                hb.contains(x, y) && self.handlers.get(&hb.id).is_some_and(&pred)
+            })
     }
 
-    pub fn is_active(&self, id: ElementId) -> bool {
-        self.active == Some(id)
+    fn bounds_for(&self, id: ElementId) -> Rect {
+        self.hitboxes
+            .iter()
+            .rev()
+            .find(|hb| hb.id == id)
+            .map(|hb| hb.bounds)
+            .unwrap_or_default()
     }
 
-    pub fn on_cursor_moved(&mut self, pos: (f32, f32)) {
+    pub fn on_cursor_moved(&mut self, pos: (f32, f32), state: &mut S) {
+        let prev = self.cursor.unwrap_or(pos);
         self.cursor = Some(pos);
-        self.hovered = self.hit_test(pos.0, pos.1);
+        self.hovered = self.hit_test(pos.0, pos.1).map(|hb| hb.id);
+
+        let dx = pos.0 - prev.0;
+        let dy = pos.1 - prev.1;
+
+        if let Some(id) = self.active {
+            let bounds = self.bounds_for(id);
+            if let Some(cb) = self.handlers.get_mut(&id).and_then(|h| h.on_drag.as_mut()) {
+                cb(
+                    PointerEvent {
+                        x: pos.0,
+                        y: pos.1,
+                        dx,
+                        dy,
+                        bounds,
+                    },
+                    state,
+                );
+            }
+        }
+        if let Some(id) = self.middle_active {
+            let bounds = self.bounds_for(id);
+            if let Some(cb) = self
+                .handlers
+                .get_mut(&id)
+                .and_then(|h| h.on_middle_drag.as_mut())
+            {
+                cb(
+                    PointerEvent {
+                        x: pos.0,
+                        y: pos.1,
+                        dx,
+                        dy,
+                        bounds,
+                    },
+                    state,
+                );
+            }
+        }
     }
 
     pub fn on_cursor_left(&mut self) {
@@ -70,19 +200,37 @@ impl InteractionState {
         self.hovered = None;
     }
 
-    /// Capture the top-most hitbox on left mouse press. Returns the captured `ElementId`.
-    pub fn on_left_press(&mut self) -> Option<ElementId> {
-        let pos = self.cursor?;
-        let hit = self.hit_test(pos.0, pos.1);
-        self.hovered = hit;
-        self.active = hit;
-        self.drag_origin = Some(pos);
-        hit
+    pub fn on_left_press(&mut self, state: &mut S) {
+        let Some((x, y)) = self.cursor else {
+            return;
+        };
+        let hit = self.hit_test(x, y);
+        self.hovered = hit.map(|hb| hb.id);
+        self.active = hit.map(|hb| hb.id);
+        self.drag_origin = Some((x, y));
+
+        if let Some(hb) = hit {
+            if let Some(cb) = self
+                .handlers
+                .get_mut(&hb.id)
+                .and_then(|h| h.on_mouse_down.as_mut())
+            {
+                cb(
+                    PointerEvent {
+                        x,
+                        y,
+                        dx: 0.0,
+                        dy: 0.0,
+                        bounds: hb.bounds,
+                    },
+                    state,
+                );
+            }
+        }
     }
 
-    /// Finish a left mouse press. Returns `Some(id)` if a full click occurred (pressed & released on same ID).
-    pub fn on_left_release(&mut self) -> Option<ElementId> {
-        let hit = self.cursor.and_then(|(x, y)| self.hit_test(x, y));
+    pub fn on_left_release(&mut self, state: &mut S) {
+        let hit = self.cursor.and_then(|(x, y)| self.hit_test(x, y)).map(|hb| hb.id);
         self.hovered = hit;
         let clicked = match (self.active, hit) {
             (Some(a), Some(h)) if a == h => Some(a),
@@ -90,26 +238,77 @@ impl InteractionState {
         };
         self.active = None;
         self.drag_origin = None;
-        clicked
+
+        if let Some(id) = clicked {
+            if let Some(cb) = self.handlers.get_mut(&id).and_then(|h| h.on_click.as_mut()) {
+                cb(state);
+            }
+        }
     }
 
-    pub(crate) fn replace_hitboxes(&mut self, hitboxes: Vec<Hitbox>) {
+    pub fn on_middle_press(&mut self) {
+        let Some((x, y)) = self.cursor else {
+            return;
+        };
+        self.middle_active = self
+            .hit_test_matching(x, y, |h| h.on_middle_drag.is_some())
+            .map(|hb| hb.id);
+    }
+
+    pub fn on_middle_release(&mut self) {
+        self.middle_active = None;
+    }
+
+    pub fn on_scroll(&mut self, mut ev: ScrollEvent, state: &mut S) {
+        if let Some(hb) = self.hit_test_matching(ev.x, ev.y, |h| h.on_scroll.is_some()) {
+            ev.bounds = hb.bounds;
+            if let Some(cb) = self
+                .handlers
+                .get_mut(&hb.id)
+                .and_then(|h| h.on_scroll.as_mut())
+            {
+                cb(ev, state);
+            }
+        }
+    }
+
+    pub fn on_pinch(&mut self, mut ev: PinchEvent, state: &mut S) {
+        if let Some(hb) = self.hit_test_matching(ev.x, ev.y, |h| h.on_pinch.is_some()) {
+            ev.bounds = hb.bounds;
+            if let Some(cb) = self
+                .handlers
+                .get_mut(&hb.id)
+                .and_then(|h| h.on_pinch.as_mut())
+            {
+                cb(ev, state);
+            }
+        }
+    }
+
+    pub(crate) fn replace_frame_data(
+        &mut self,
+        hitboxes: Vec<Hitbox>,
+        handlers: HashMap<ElementId, ElementHandlers<S>>,
+    ) {
         self.hitboxes = hitboxes;
+        self.handlers = handlers;
         // Re-evaluate hover against this frame's hitboxes so scroll updates hover immediately.
-        self.hovered = self.cursor.and_then(|(x, y)| self.hit_test(x, y));
+        self.hovered = self.cursor.and_then(|(x, y)| self.hit_test(x, y)).map(|hb| hb.id);
     }
 }
 
-/// Context passed into `prepaint` to register hitboxes under the active clip stack.
-pub struct PrepaintCx {
+/// Context passed into `prepaint` to register hitboxes and local event handlers under the active clip stack.
+pub struct PrepaintCx<S> {
     hitboxes: Vec<Hitbox>,
+    handlers: HashMap<ElementId, ElementHandlers<S>>,
     clip_stack: Vec<ClipRect>,
 }
 
-impl PrepaintCx {
+impl<S> PrepaintCx<S> {
     pub fn new() -> Self {
         Self {
             hitboxes: Vec::with_capacity(64),
+            handlers: HashMap::with_capacity(32),
             clip_stack: vec![ClipRect::UNCLIPPED],
         }
     }
@@ -136,29 +335,68 @@ impl PrepaintCx {
         }
     }
 
-    pub fn finish(self) -> Vec<Hitbox> {
-        self.hitboxes
+    pub fn on_mouse_down(&mut self, id: ElementId, f: impl FnMut(PointerEvent, &mut S) + 'static) {
+        self.handlers.entry(id).or_default().on_mouse_down = Some(Box::new(f));
+    }
+
+    pub fn on_drag(&mut self, id: ElementId, f: impl FnMut(PointerEvent, &mut S) + 'static) {
+        self.handlers.entry(id).or_default().on_drag = Some(Box::new(f));
+    }
+
+    pub fn on_middle_drag(&mut self, id: ElementId, f: impl FnMut(PointerEvent, &mut S) + 'static) {
+        self.handlers.entry(id).or_default().on_middle_drag = Some(Box::new(f));
+    }
+
+    pub fn on_click(&mut self, id: ElementId, f: impl FnMut(&mut S) + 'static) {
+        self.handlers.entry(id).or_default().on_click = Some(Box::new(f));
+    }
+
+    pub fn on_scroll(&mut self, id: ElementId, f: impl FnMut(ScrollEvent, &mut S) + 'static) {
+        self.handlers.entry(id).or_default().on_scroll = Some(Box::new(f));
+    }
+
+    pub fn on_pinch(&mut self, id: ElementId, f: impl FnMut(PinchEvent, &mut S) + 'static) {
+        self.handlers.entry(id).or_default().on_pinch = Some(Box::new(f));
+    }
+
+    pub(crate) fn insert_click_boxed(&mut self, id: ElementId, f: ClickHandler<S>) {
+        self.handlers.entry(id).or_default().on_click = Some(f);
+    }
+
+    pub(crate) fn insert_scroll_boxed(&mut self, id: ElementId, f: ScrollHandler<S>) {
+        self.handlers.entry(id).or_default().on_scroll = Some(f);
+    }
+
+    pub(crate) fn insert_middle_drag_boxed(&mut self, id: ElementId, f: PointerHandler<S>) {
+        self.handlers.entry(id).or_default().on_middle_drag = Some(f);
+    }
+
+    pub fn finish(self) -> (Vec<Hitbox>, HashMap<ElementId, ElementHandlers<S>>) {
+        (self.hitboxes, self.handlers)
     }
 }
 
 /// Context passed into `paint` to emit quads under the active clip stack.
 pub struct PaintCx<'a> {
     pub quads: &'a mut QuadBatch,
-    pub interaction: &'a InteractionState,
     pub scale_factor: f32,
+    hovered: Option<ElementId>,
+    active: Option<ElementId>,
     clip_stack: Vec<ClipRect>,
 }
 
 impl<'a> PaintCx<'a> {
     pub fn new(
         quads: &'a mut QuadBatch,
-        interaction: &'a InteractionState,
+        hovered: Option<ElementId>,
+        active: Option<ElementId>,
         scale_factor: f32,
     ) -> Self {
         Self {
             quads,
-            interaction,
             scale_factor,
+            hovered,
+            active,
             clip_stack: vec![ClipRect::UNCLIPPED],
         }
     }
@@ -179,21 +417,21 @@ impl<'a> PaintCx<'a> {
     }
 
     pub fn is_hovered(&self, id: ElementId) -> bool {
-        self.interaction.is_hovered(id)
+        self.hovered == Some(id)
     }
 
     pub fn is_active(&self, id: ElementId) -> bool {
-        self.interaction.is_active(id)
+        self.active == Some(id)
     }
 }
 
 /// Three-phase UI element lifecycle: layout (`measure`/`arrange`), `prepaint`, and `paint`.
-pub trait Element {
+pub trait Element<S> {
     fn layout_style(&self) -> LayoutStyle;
     fn measure(&mut self) -> (f32, f32);
     fn arrange(&mut self, bounds: Rect);
-    fn prepaint(&mut self, cx: &mut PrepaintCx);
+    fn prepaint(&mut self, cx: &mut PrepaintCx<S>);
     fn paint(&mut self, cx: &mut PaintCx);
 }
 
-pub type AnyElement<'a> = Box<dyn Element + 'a>;
+pub type AnyElement<'a, S> = Box<dyn Element<S> + 'a>;

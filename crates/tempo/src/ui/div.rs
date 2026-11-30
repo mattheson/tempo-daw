@@ -1,11 +1,14 @@
 use std::hash::Hash;
+use std::marker::PhantomData;
 
 use crate::quad::Color;
-use crate::ui::element::{AnyElement, Element, ElementId, PaintCx, PrepaintCx};
+use crate::ui::element::{
+    AnyElement, Element, ElementId, PaintCx, PointerEvent, PrepaintCx, ScrollEvent,
+};
 use crate::ui::layout::{Align, Axis, Edges, LayoutStyle, Rect, Size, arrange_children};
 
 /// Flex container and styled rounded-rectangle element.
-pub struct Div<'a> {
+pub struct Div<'a, S> {
     style: LayoutStyle,
     bg: Option<Color>,
     hover_bg: Option<Color>,
@@ -15,14 +18,17 @@ pub struct Div<'a> {
     corner_radius: f32,
     clip_children: bool,
     id: Option<ElementId>,
-    children: Vec<AnyElement<'a>>,
+    on_click: Option<Box<dyn FnMut(&mut S)>>,
+    on_scroll: Option<Box<dyn FnMut(ScrollEvent, &mut S)>>,
+    on_middle_drag: Option<Box<dyn FnMut(PointerEvent, &mut S)>>,
+    children: Vec<AnyElement<'a, S>>,
 
     // Populated during the layout phase.
     child_measured: Vec<(f32, f32)>,
     bounds: Rect,
 }
 
-pub fn div<'a>() -> Div<'a> {
+pub fn div<'a, S>() -> Div<'a, S> {
     Div {
         style: LayoutStyle::default(),
         bg: None,
@@ -33,13 +39,16 @@ pub fn div<'a>() -> Div<'a> {
         corner_radius: 0.0,
         clip_children: false,
         id: None,
+        on_click: None,
+        on_scroll: None,
+        on_middle_drag: None,
         children: Vec::new(),
         child_measured: Vec::new(),
         bounds: Rect::default(),
     }
 }
 
-impl<'a> Div<'a> {
+impl<'a, S> Div<'a, S> {
     pub fn row(mut self) -> Self {
         self.style.axis = Axis::Row;
         self
@@ -154,7 +163,22 @@ impl<'a> Div<'a> {
         self
     }
 
-    pub fn child(mut self, child: impl Element + 'a) -> Self {
+    pub fn on_click(mut self, f: impl FnMut(&mut S) + 'static) -> Self {
+        self.on_click = Some(Box::new(f));
+        self
+    }
+
+    pub fn on_scroll(mut self, f: impl FnMut(ScrollEvent, &mut S) + 'static) -> Self {
+        self.on_scroll = Some(Box::new(f));
+        self
+    }
+
+    pub fn on_middle_drag(mut self, f: impl FnMut(PointerEvent, &mut S) + 'static) -> Self {
+        self.on_middle_drag = Some(Box::new(f));
+        self
+    }
+
+    pub fn child(mut self, child: impl Element<S> + 'a) -> Self {
         self.children.push(Box::new(child));
         self
     }
@@ -162,7 +186,7 @@ impl<'a> Div<'a> {
     pub fn children<I, E>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = E>,
-        E: Element + 'a,
+        E: Element<S> + 'a,
     {
         for child in iter {
             self.children.push(Box::new(child));
@@ -171,7 +195,7 @@ impl<'a> Div<'a> {
     }
 }
 
-impl Element for Div<'_> {
+impl<S> Element<S> for Div<'_, S> {
     fn layout_style(&self) -> LayoutStyle {
         self.style
     }
@@ -236,9 +260,18 @@ impl Element for Div<'_> {
         }
     }
 
-    fn prepaint(&mut self, cx: &mut PrepaintCx) {
+    fn prepaint(&mut self, cx: &mut PrepaintCx<S>) {
         if let Some(id) = self.id {
             cx.insert_hitbox(id, self.bounds);
+            if let Some(cb) = self.on_click.take() {
+                cx.insert_click_boxed(id, cb);
+            }
+            if let Some(cb) = self.on_scroll.take() {
+                cx.insert_scroll_boxed(id, cb);
+            }
+            if let Some(cb) = self.on_middle_drag.take() {
+                cx.insert_middle_drag_boxed(id, cb);
+            }
         }
         if self.clip_children {
             cx.push_clip(self.bounds);
@@ -291,17 +324,21 @@ impl Element for Div<'_> {
 }
 
 /// Layout-participating element with custom `prepaint` and `paint` callbacks.
-pub struct Canvas<Prepaint, Paint> {
+pub struct Canvas<S, Prepaint, Paint> {
     style: LayoutStyle,
     clip: bool,
     bounds: Rect,
     prepaint_fn: Prepaint,
     paint_fn: Paint,
+    _state: PhantomData<fn(&mut S)>,
 }
 
-pub fn canvas<Prepaint, Paint>(prepaint_fn: Prepaint, paint_fn: Paint) -> Canvas<Prepaint, Paint>
+pub fn canvas<S, Prepaint, Paint>(
+    prepaint_fn: Prepaint,
+    paint_fn: Paint,
+) -> Canvas<S, Prepaint, Paint>
 where
-    Prepaint: FnMut(Rect, &mut PrepaintCx),
+    Prepaint: FnMut(Rect, &mut PrepaintCx<S>),
     Paint: FnMut(Rect, &mut PaintCx),
 {
     Canvas {
@@ -314,10 +351,11 @@ where
         bounds: Rect::default(),
         prepaint_fn,
         paint_fn,
+        _state: PhantomData,
     }
 }
 
-impl<Prepaint, Paint> Canvas<Prepaint, Paint> {
+impl<S, Prepaint, Paint> Canvas<S, Prepaint, Paint> {
     pub fn w(mut self, px: f32) -> Self {
         self.style.width = Size::Px(px);
         self
@@ -329,9 +367,9 @@ impl<Prepaint, Paint> Canvas<Prepaint, Paint> {
     }
 }
 
-impl<Prepaint, Paint> Element for Canvas<Prepaint, Paint>
+impl<S, Prepaint, Paint> Element<S> for Canvas<S, Prepaint, Paint>
 where
-    Prepaint: FnMut(Rect, &mut PrepaintCx),
+    Prepaint: FnMut(Rect, &mut PrepaintCx<S>),
     Paint: FnMut(Rect, &mut PaintCx),
 {
     fn layout_style(&self) -> LayoutStyle {
@@ -354,7 +392,7 @@ where
         self.bounds = bounds;
     }
 
-    fn prepaint(&mut self, cx: &mut PrepaintCx) {
+    fn prepaint(&mut self, cx: &mut PrepaintCx<S>) {
         if self.clip {
             cx.push_clip(self.bounds);
         }
