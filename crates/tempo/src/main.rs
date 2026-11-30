@@ -1,3 +1,4 @@
+mod app;
 mod arrangement;
 mod gpu;
 mod quad;
@@ -16,7 +17,8 @@ use winit::{
     window::{CursorIcon, WindowAttributes, WindowId},
 };
 
-use arrangement::{AppState, build_arrangement_ui};
+use app::AppState;
+use arrangement::build_arrangement_ui;
 use gpu::GpuState;
 use ui::{CursorHint, InteractionState, Modifiers, PinchEvent, Rect, ScrollEvent};
 
@@ -71,6 +73,8 @@ impl App {
     }
 
     fn render_frame(&mut self) {
+        self.state.flush_audio_sync();
+        self.state.sync_playhead_from_audio();
         {
             let Some(gpu) = self.gpu.as_mut() else {
                 return;
@@ -84,6 +88,12 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        self.state.flush_audio_sync();
+        if self.state.is_playing() {
+            self.request_redraw();
+        }
+    }
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = WindowAttributes::default()
@@ -214,6 +224,14 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let mods = self.current_modifiers();
                 let changed = match &event.logical_key {
+                    Key::Named(NamedKey::Space) => {
+                        self.state.toggle_playback();
+                        true
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        self.state.return_to_zero();
+                        true
+                    }
                     Key::Named(NamedKey::Backspace | NamedKey::Delete) => {
                         self.state.delete_selected_clip()
                     }

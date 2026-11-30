@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 fontdue = "0.9"
 pollster = "1.0.3"
+tempo-engine = { path = "../tempo-engine" }
 tempo-model = { path = "../tempo-model" }
 wgpu = "30.0.2"
 winit = "0.30.13"

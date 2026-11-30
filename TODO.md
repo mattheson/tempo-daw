@@ -31,16 +31,16 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 **Deliverable:** Hit `Space` to play back the arrangement in realtime with a smooth 120 Hz interpolated playhead, track mute/solo/gain/pan, live peak meters, and offline `.wav` bounce.
 
 ### `tempo-dsp` (Pure DSP, Zero Threads / I/O)
-- [ ] Planar `AudioBuffer` / `AudioBlock` views with fixed max internal block size (e.g., 64 or 128 frames).
-- [ ] Parameter `Smoother` (de-zippering for gain/pan) and clip micro-fades (2–5 ms edge ramps to prevent clicks when chopping).
-- [ ] Master `Sanitizer` (NaN/Inf guard, DC blocker, safety ceiling + clip indicator) and FTZ/DAZ denormal hygiene.
+- [x] Planar `AudioBuffer` / `AudioBlock` views with fixed max internal block size (e.g., 64 or 128 frames).
+- [x] Parameter `Smoother` (de-zippering for gain/pan) and clip micro-fades (2–5 ms edge ramps to prevent clicks when chopping).
+- [x] Master `Sanitizer` (NaN/Inf guard, DC blocker, safety ceiling + clip indicator) and FTZ/DAZ denormal hygiene.
 
 ### `tempo-engine` (Hard RT, Zero-Alloc / Zero-Lock / Zero-Drop)
-- [ ] Pull-based `Engine::process(&mut AudioBlock)` core shared by realtime playback, offline bounce, and deterministic unit tests.
+- [x] Pull-based `Engine::process(&mut AudioBlock)` core shared by realtime playback, offline bounce, and deterministic unit tests.
 - [ ] `Transport` clock with loop-boundary block splitting so downstream playback always sees monotonic time.
-- [ ] Lock-free communication (`spsc` command ring buffer, immutable `ArrangementSnapshot` swap, deferred `DropQueue` GC thread so audio thread never frees memory or drops last `Arc<AudioData>`).
-- [ ] Multi-track audio clip playback with sample-rate ratio interpolation (when clip SR ≠ output SR) and per-track gain/pan/mute/solo.
-- [ ] Thin `cpal` I/O adapter (interleave/deinterleave only at the boundary, `catch_unwind` fault guard).
+- [x] Lock-free communication (`spsc` command ring buffer, immutable `ArrangementSnapshot` swap, deferred `DropQueue` GC thread so audio thread never frees memory or drops last `Arc<AudioData>`).
+- [x] Multi-track audio clip playback with sample-rate ratio interpolation (when clip SR ≠ output SR) and per-track gain/pan/mute/solo.
+- [x] Thin `cpal` I/O adapter (interleave/deinterleave only at the boundary, `catch_unwind` fault guard).
 - [ ] Audio → UI telemetry: triple-buffered `TransportTelemetry` (with host timestamp for stutter-free 120 Hz playhead interpolation) + atomic peak-hold / RMS track meters wired into `tempo-gfx`.
 - [ ] Offline `.wav` bounce (`E`) using the exact same `Engine::process()` loop.
 

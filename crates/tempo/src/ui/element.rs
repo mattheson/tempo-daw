@@ -116,6 +116,9 @@ impl<S> Default for ElementHandlers<S> {
     }
 }
 
+/// Minimum pointer travel in logical pixels before a press transitions into a drag.
+const DRAG_THRESHOLD_PX: f32 = 3.0;
+
 /// Pointer hover, capture, and element-local event dispatch state across frames.
 pub struct InteractionState<S> {
     pub cursor: Option<(f32, f32)>,
@@ -123,6 +126,7 @@ pub struct InteractionState<S> {
     pub active: Option<ElementId>,
     pub middle_active: Option<ElementId>,
     pub drag_origin: Option<(f32, f32)>,
+    dragging: bool,
     hitboxes: Vec<Hitbox>,
     handlers: HashMap<ElementId, ElementHandlers<S>>,
 }
@@ -135,6 +139,7 @@ impl<S> Default for InteractionState<S> {
             active: None,
             middle_active: None,
             drag_origin: None,
+            dragging: false,
             hitboxes: Vec::new(),
             handlers: HashMap::new(),
         }
@@ -198,21 +203,32 @@ impl<S> InteractionState<S> {
 
         let dx = pos.0 - prev.0;
         let dy = pos.1 - prev.1;
+        let moved = dx.abs() > 1e-4 || dy.abs() > 1e-4;
 
         if let Some(id) = self.active {
-            let bounds = self.bounds_for(id);
-            if let Some(cb) = self.handlers.get_mut(&id).and_then(|h| h.on_drag.as_mut()) {
-                cb(
-                    PointerEvent {
-                        x: pos.0,
-                        y: pos.1,
-                        dx,
-                        dy,
-                        modifiers,
-                        bounds,
-                    },
-                    state,
-                );
+            if !self.dragging {
+                if let Some((ox, oy)) = self.drag_origin {
+                    let dist_sq = (pos.0 - ox) * (pos.0 - ox) + (pos.1 - oy) * (pos.1 - oy);
+                    if dist_sq >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
+                        self.dragging = true;
+                    }
+                }
+            }
+            if self.dragging && moved {
+                let bounds = self.bounds_for(id);
+                if let Some(cb) = self.handlers.get_mut(&id).and_then(|h| h.on_drag.as_mut()) {
+                    cb(
+                        PointerEvent {
+                            x: pos.0,
+                            y: pos.1,
+                            dx,
+                            dy,
+                            modifiers,
+                            bounds,
+                        },
+                        state,
+                    );
+                }
             }
         }
         if let Some(id) = self.middle_active {
@@ -250,6 +266,7 @@ impl<S> InteractionState<S> {
         self.hovered = hit.map(|hb| hb.id);
         self.active = hit.map(|hb| hb.id);
         self.drag_origin = Some((x, y));
+        self.dragging = false;
 
         if let Some(hb) = hit {
             if let Some(cb) = self
@@ -282,6 +299,7 @@ impl<S> InteractionState<S> {
         };
         self.active = None;
         self.drag_origin = None;
+        self.dragging = false;
 
         if let Some(id) = prev_active {
             if let Some(cb) = self

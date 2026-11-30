@@ -1,0 +1,90 @@
+/// One-pole exponential parameter smoother to eliminate zipper noise on gain/mute changes.
+#[derive(Clone, Copy, Debug)]
+pub struct Smoother {
+    current: f32,
+    target: f32,
+    alpha: f32,
+}
+
+impl Smoother {
+    pub fn new(sample_rate: f32, time_ms: f32, initial: f32) -> Self {
+        let samples = (time_ms.max(0.1) * 0.001 * sample_rate.max(1.0)).max(1.0);
+        let alpha = 1.0 - (-1.0 / samples).exp();
+        Self {
+            current: initial,
+            target: initial,
+            alpha,
+        }
+    }
+
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    pub fn reset(&mut self, value: f32) {
+        self.current = value;
+        self.target = value;
+    }
+
+    pub fn current(&self) -> f32 {
+        self.current
+    }
+
+    #[inline]
+    pub fn next(&mut self) -> f32 {
+        let diff = self.target - self.current;
+        if diff.abs() < 1e-6 {
+            self.current = self.target;
+        } else {
+            self.current += diff * self.alpha;
+        }
+        self.current
+    }
+}
+
+/// Linear micro-fade envelope at clip start and end boundaries to prevent clicks on trimmed audio.
+#[inline]
+pub fn clip_edge_fade(frame_in_clip: u64, clip_len_frames: u64, fade_frames: u64) -> f32 {
+    if fade_frames == 0 || clip_len_frames == 0 {
+        return 1.0;
+    }
+    let effective_fade = fade_frames.min(clip_len_frames / 2).max(1);
+    let fade_in = if frame_in_clip < effective_fade {
+        frame_in_clip as f32 / effective_fade as f32
+    } else {
+        1.0
+    };
+    let remaining = clip_len_frames.saturating_sub(frame_in_clip);
+    let fade_out = if remaining < effective_fade {
+        remaining as f32 / effective_fade as f32
+    } else {
+        1.0
+    };
+    fade_in.min(fade_out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoother_converges_without_overshoot() {
+        let mut s = Smoother::new(48_000.0, 5.0, 0.0);
+        s.set_target(1.0);
+        let mut prev = 0.0;
+        for _ in 0..2400 {
+            let v = s.next();
+            assert!(v >= prev && v <= 1.0);
+            prev = v;
+        }
+        assert!((prev - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn clip_edge_fade_ramps_ends_only() {
+        assert_eq!(clip_edge_fade(0, 1000, 100), 0.0);
+        assert!((clip_edge_fade(50, 1000, 100) - 0.5).abs() < 1e-5);
+        assert_eq!(clip_edge_fade(500, 1000, 100), 1.0);
+        assert!((clip_edge_fade(950, 1000, 100) - 0.5).abs() < 1e-5);
+    }
+}
