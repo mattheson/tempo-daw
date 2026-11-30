@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use crate::quad::{ClipRect, QuadBatch};
+use crate::quad::{ClipRect, Color, QuadBatch};
+use crate::text::{FontSystem, GlyphBatch};
 use crate::ui::fnv::FnvHasher;
 use crate::ui::layout::{LayoutStyle, Rect};
 
@@ -376,9 +377,17 @@ impl<S> PrepaintCx<S> {
     }
 }
 
-/// Context passed into `paint` to emit quads under the active clip stack.
+/// Read-only measurement context passed during the bottom-up `measure` pass.
+pub struct MeasureCx<'a> {
+    pub fonts: &'a FontSystem,
+    pub scale_factor: f32,
+}
+
+/// Context passed into `paint` to emit quads and glyphs under the active clip stack.
 pub struct PaintCx<'a> {
     pub quads: &'a mut QuadBatch,
+    pub glyphs: &'a mut GlyphBatch,
+    pub fonts: &'a mut FontSystem,
     pub scale_factor: f32,
     hovered: Option<ElementId>,
     active: Option<ElementId>,
@@ -388,12 +397,16 @@ pub struct PaintCx<'a> {
 impl<'a> PaintCx<'a> {
     pub fn new(
         quads: &'a mut QuadBatch,
+        glyphs: &'a mut GlyphBatch,
+        fonts: &'a mut FontSystem,
         hovered: Option<ElementId>,
         active: Option<ElementId>,
         scale_factor: f32,
     ) -> Self {
         Self {
             quads,
+            glyphs,
+            fonts,
             scale_factor,
             hovered,
             active,
@@ -423,12 +436,31 @@ impl<'a> PaintCx<'a> {
     pub fn is_active(&self, id: ElementId) -> bool {
         self.active == Some(id)
     }
+
+    pub fn draw_text(&mut self, x: f32, y: f32, text: &str, size: f32, color: Color) {
+        let clip = self.current_clip();
+        self.fonts
+            .push_text(x, y, text, size, self.scale_factor, color, clip, self.glyphs);
+    }
+
+    pub fn draw_text_clipped(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        size: f32,
+        color: Color,
+        clip: ClipRect,
+    ) {
+        self.fonts
+            .push_text(x, y, text, size, self.scale_factor, color, clip, self.glyphs);
+    }
 }
 
 /// Three-phase UI element lifecycle: layout (`measure`/`arrange`), `prepaint`, and `paint`.
 pub trait Element<S> {
     fn layout_style(&self) -> LayoutStyle;
-    fn measure(&mut self) -> (f32, f32);
+    fn measure(&mut self, cx: &MeasureCx) -> (f32, f32);
     fn arrange(&mut self, bounds: Rect);
     fn prepaint(&mut self, cx: &mut PrepaintCx<S>);
     fn paint(&mut self, cx: &mut PaintCx);

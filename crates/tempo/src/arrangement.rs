@@ -1,8 +1,9 @@
 use crate::quad::{ClipRect, Color};
-use crate::ui::{Align, Div, Edges, Element, ElementId, Rect, canvas, div};
+use crate::ui::{Align, Div, Edges, Element, ElementId, Rect, canvas, div, text};
 use crate::viewport::{GridLevels, Viewport};
 
 pub struct DemoTrack {
+    pub name: &'static str,
     pub color: Color,
     pub muted: bool,
     pub soloed: bool,
@@ -10,6 +11,7 @@ pub struct DemoTrack {
 }
 
 pub struct DemoClip {
+    pub name: &'static str,
     pub track_idx: usize,
     pub start_beat: f64,
     pub length_beats: f64,
@@ -19,52 +21,54 @@ pub struct ArrangementState {
     pub tracks: Vec<DemoTrack>,
     pub clips: Vec<DemoClip>,
     pub playhead_beat: f64,
+    pub bpm: f32,
 }
 
 impl ArrangementState {
     pub fn demo() -> Self {
         let tracks = vec![
-            DemoTrack { color: Color::srgb(235, 97, 82, 1.0),  muted: false, soloed: false, gain: 0.78 }, // Kick
-            DemoTrack { color: Color::srgb(242, 158, 68, 1.0), muted: false, soloed: false, gain: 0.70 }, // Snare
-            DemoTrack { color: Color::srgb(236, 204, 78, 1.0), muted: false, soloed: false, gain: 0.56 }, // Hi-Hats
-            DemoTrack { color: Color::srgb(198, 92, 232, 1.0), muted: false, soloed: false, gain: 0.84 }, // 808 Bass
-            DemoTrack { color: Color::srgb(74, 178, 238, 1.0), muted: false, soloed: false, gain: 0.64 }, // Rhodes
-            DemoTrack { color: Color::srgb(76, 206, 152, 1.0), muted: false, soloed: false, gain: 0.62 }, // Lead
-            DemoTrack { color: Color::srgb(232, 114, 168, 1.0), muted: false, soloed: false, gain: 0.58 }, // Vocal Chop
-            DemoTrack { color: Color::srgb(138, 152, 174, 1.0), muted: true,  soloed: false, gain: 0.45 }, // Texture
-            DemoTrack { color: Color::srgb(108, 140, 235, 1.0), muted: false, soloed: false, gain: 0.60 }, // Pad
-            DemoTrack { color: Color::srgb(164, 204, 88, 1.0),  muted: false, soloed: false, gain: 0.66 }, // Perc
+            DemoTrack { name: "Kick",       color: Color::srgb(235, 97, 82, 1.0),  muted: false, soloed: false, gain: 0.78 },
+            DemoTrack { name: "Snare",      color: Color::srgb(242, 158, 68, 1.0), muted: false, soloed: false, gain: 0.70 },
+            DemoTrack { name: "Hi-Hats",    color: Color::srgb(236, 204, 78, 1.0), muted: false, soloed: false, gain: 0.56 },
+            DemoTrack { name: "808 Bass",   color: Color::srgb(198, 92, 232, 1.0), muted: false, soloed: false, gain: 0.84 },
+            DemoTrack { name: "Rhodes",     color: Color::srgb(74, 178, 238, 1.0), muted: false, soloed: false, gain: 0.64 },
+            DemoTrack { name: "Lead",       color: Color::srgb(76, 206, 152, 1.0), muted: false, soloed: false, gain: 0.62 },
+            DemoTrack { name: "Vocal Chop", color: Color::srgb(232, 114, 168, 1.0), muted: false, soloed: false, gain: 0.58 },
+            DemoTrack { name: "Texture",    color: Color::srgb(138, 152, 174, 1.0), muted: true,  soloed: false, gain: 0.45 },
+            DemoTrack { name: "Pad",        color: Color::srgb(108, 140, 235, 1.0), muted: false, soloed: false, gain: 0.60 },
+            DemoTrack { name: "Perc",       color: Color::srgb(164, 204, 88, 1.0),  muted: false, soloed: false, gain: 0.66 },
         ];
 
         let clips = vec![
-            DemoClip { track_idx: 0, start_beat: 0.0,  length_beats: 8.0 },
-            DemoClip { track_idx: 0, start_beat: 8.0,  length_beats: 8.0 },
-            DemoClip { track_idx: 0, start_beat: 16.0, length_beats: 8.0 },
-            DemoClip { track_idx: 1, start_beat: 0.0,  length_beats: 16.0 },
-            DemoClip { track_idx: 1, start_beat: 16.0, length_beats: 8.0 },
-            DemoClip { track_idx: 2, start_beat: 4.0,  length_beats: 12.0 },
-            DemoClip { track_idx: 2, start_beat: 18.0, length_beats: 6.0 },
-            DemoClip { track_idx: 3, start_beat: 0.0,  length_beats: 4.0 },
-            DemoClip { track_idx: 3, start_beat: 4.0,  length_beats: 4.0 },
-            DemoClip { track_idx: 3, start_beat: 8.0,  length_beats: 8.0 },
-            DemoClip { track_idx: 3, start_beat: 16.0, length_beats: 8.0 },
-            DemoClip { track_idx: 4, start_beat: 0.0,  length_beats: 16.0 },
-            DemoClip { track_idx: 4, start_beat: 16.0, length_beats: 16.0 },
-            DemoClip { track_idx: 5, start_beat: 8.0,  length_beats: 8.0 },
-            DemoClip { track_idx: 5, start_beat: 20.0, length_beats: 8.0 },
-            DemoClip { track_idx: 6, start_beat: 6.0,  length_beats: 2.0 },
-            DemoClip { track_idx: 6, start_beat: 14.0, length_beats: 2.0 },
-            DemoClip { track_idx: 6, start_beat: 22.0, length_beats: 4.0 },
-            DemoClip { track_idx: 7, start_beat: 0.0,  length_beats: 24.0 },
-            DemoClip { track_idx: 8, start_beat: 16.0, length_beats: 16.0 },
-            DemoClip { track_idx: 9, start_beat: 4.0,  length_beats: 8.0 },
-            DemoClip { track_idx: 9, start_beat: 16.0, length_beats: 12.0 },
+            DemoClip { name: "kick_a.wav",      track_idx: 0, start_beat: 0.0,  length_beats: 8.0 },
+            DemoClip { name: "kick_b.wav",      track_idx: 0, start_beat: 8.0,  length_beats: 8.0 },
+            DemoClip { name: "kick_drop.wav",   track_idx: 0, start_beat: 16.0, length_beats: 8.0 },
+            DemoClip { name: "snare_loop.wav",  track_idx: 1, start_beat: 0.0,  length_beats: 16.0 },
+            DemoClip { name: "snare_fill.wav",  track_idx: 1, start_beat: 16.0, length_beats: 8.0 },
+            DemoClip { name: "hat_16th.wav",    track_idx: 2, start_beat: 4.0,  length_beats: 12.0 },
+            DemoClip { name: "hat_open.wav",    track_idx: 2, start_beat: 18.0, length_beats: 6.0 },
+            DemoClip { name: "808.wav",         track_idx: 3, start_beat: 0.0,  length_beats: 4.0 },
+            DemoClip { name: "808.wav",         track_idx: 3, start_beat: 4.0,  length_beats: 4.0 },
+            DemoClip { name: "808_slide.wav",   track_idx: 3, start_beat: 8.0,  length_beats: 8.0 },
+            DemoClip { name: "808_drop.wav",    track_idx: 3, start_beat: 16.0, length_beats: 8.0 },
+            DemoClip { name: "rhodes_A.wav",    track_idx: 4, start_beat: 0.0,  length_beats: 16.0 },
+            DemoClip { name: "rhodes_B.wav",    track_idx: 4, start_beat: 16.0, length_beats: 16.0 },
+            DemoClip { name: "lead_hook.wav",   track_idx: 5, start_beat: 8.0,  length_beats: 8.0 },
+            DemoClip { name: "lead_var.wav",    track_idx: 5, start_beat: 20.0, length_beats: 8.0 },
+            DemoClip { name: "vox_01.wav",      track_idx: 6, start_beat: 6.0,  length_beats: 2.0 },
+            DemoClip { name: "vox_02.wav",      track_idx: 6, start_beat: 14.0, length_beats: 2.0 },
+            DemoClip { name: "vox_tail.wav",    track_idx: 6, start_beat: 22.0, length_beats: 4.0 },
+            DemoClip { name: "vinyl_noise.wav", track_idx: 7, start_beat: 0.0,  length_beats: 24.0 },
+            DemoClip { name: "pad_swell.wav",   track_idx: 8, start_beat: 16.0, length_beats: 16.0 },
+            DemoClip { name: "shaker.wav",      track_idx: 9, start_beat: 4.0,  length_beats: 8.0 },
+            DemoClip { name: "rim_loop.wav",    track_idx: 9, start_beat: 16.0, length_beats: 12.0 },
         ];
 
         Self {
             tracks,
             clips,
             playhead_beat: 4.0,
+            bpm: 120.0,
         }
     }
 
@@ -165,7 +169,26 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                 .row()
                 .h(vp.ruler_height)
                 .fill_w()
-                .child(div().w(vp.header_width).fill_h().bg(header_bg))
+                .child(
+                    div()
+                        .row()
+                        .w(vp.header_width)
+                        .fill_h()
+                        .p_xy(12.0, 0.0)
+                        .align_items(Align::Center)
+                        .bg(header_bg)
+                        .child(
+                            text("TEMPO")
+                                .size(11.0)
+                                .color(Color::srgb(192, 200, 216, 1.0)),
+                        )
+                        .child(div().grow())
+                        .child(
+                            text(format!("{:.0} BPM", state.bpm))
+                                .size(11.0)
+                                .color(Color::srgb(132, 142, 162, 1.0)),
+                        ),
+                )
                 .child(div().w(px1).fill_h().bg(panel_divider))
                 .child(ruler_canvas(state, vp)),
         )
@@ -209,7 +232,7 @@ fn track_header_column<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> Div
         )
 }
 
-/// Single track header row with color accent bar, mute/solo buttons, and gain indicator.
+/// Single track header row with color accent bar, track name, mute/solo buttons, and gain indicator.
 fn track_header_card<'a>(
     idx: usize,
     track: &'a DemoTrack,
@@ -232,6 +255,11 @@ fn track_header_card<'a>(
     } else {
         pill_hover
     };
+    let mute_fg = if track.muted {
+        Color::srgb(20, 22, 27, 1.0)
+    } else {
+        Color::srgb(172, 180, 196, 1.0)
+    };
 
     let solo_bg = if track.soloed {
         Color::srgb(74, 178, 238, 0.92)
@@ -243,7 +271,17 @@ fn track_header_card<'a>(
     } else {
         pill_hover
     };
+    let solo_fg = if track.soloed {
+        Color::srgb(20, 22, 27, 1.0)
+    } else {
+        Color::srgb(172, 180, 196, 1.0)
+    };
 
+    let name_color = if audible {
+        Color::srgb(224, 230, 240, 1.0)
+    } else {
+        Color::srgb(112, 120, 136, 1.0)
+    };
     let accent_alpha = if audible { 0.95 } else { 0.30 };
     let meter_alpha = if audible { 0.68 } else { 0.22 };
 
@@ -284,10 +322,19 @@ fn track_header_card<'a>(
                                 .fill_w()
                                 .align_items(Align::Center)
                                 .gap(5.0)
-                                .child(div().grow())
                                 .child(
                                     div()
+                                        .row()
+                                        .grow()
+                                        .align_items(Align::Center)
+                                        .clip()
+                                        .child(text(track.name).size(12.0).color(name_color)),
+                                )
+                                .child(
+                                    div()
+                                        .row()
                                         .size(20.0, 18.0)
+                                        .center()
                                         .rounded(4.0)
                                         .bg(mute_bg)
                                         .hover_bg(mute_hover)
@@ -295,11 +342,14 @@ fn track_header_card<'a>(
                                         .id(("track_mute", idx))
                                         .on_click(move |app: &mut AppState| {
                                             app.arrangement.tracks[idx].muted ^= true;
-                                        }),
+                                        })
+                                        .child(text("M").size(10.0).color(mute_fg)),
                                 )
                                 .child(
                                     div()
+                                        .row()
                                         .size(20.0, 18.0)
+                                        .center()
                                         .rounded(4.0)
                                         .bg(solo_bg)
                                         .hover_bg(solo_hover)
@@ -307,7 +357,8 @@ fn track_header_card<'a>(
                                         .id(("track_solo", idx))
                                         .on_click(move |app: &mut AppState| {
                                             app.arrangement.tracks[idx].soloed ^= true;
-                                        }),
+                                        })
+                                        .child(text("S").size(10.0).color(solo_fg)),
                                 ),
                         )
                         .child(div().grow())
@@ -359,7 +410,11 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
                     let factor = (1.0 + ev.dy * 0.004).clamp(0.75, 1.35);
                     app.viewport.zoom_at(ev.x, ev.bounds.x, factor);
                 } else {
-                    let dx = if ev.shift && ev.dx.abs() < 0.01 { ev.dy } else { ev.dx };
+                    let dx = if ev.shift && ev.dx.abs() < 0.01 {
+                        ev.dy
+                    } else {
+                        ev.dx
+                    };
                     app.viewport
                         .pan(dx, 0.0, app.arrangement.tracks.len(), 0.0);
                 }
@@ -376,6 +431,7 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
 
             let ruler_bg = Color::srgb(28, 31, 38, 1.0);
             let playhead_color = Color::srgb(245, 118, 86, 1.0);
+            let label_color = Color::srgb(156, 166, 186, 0.90);
 
             cx.quads
                 .rect(bounds.x, bounds.y, bounds.w, bounds.h, ruler_bg, clip);
@@ -394,14 +450,12 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
                 }
             }
 
-            // Major bar ticks.
+            // Major bar ticks + bar numbers (1-indexed).
             let start_bar = (vis_start / grid.major_step).floor() as i64;
             let end_bar = (vis_end / grid.major_step).ceil() as i64;
             for i in start_bar..=end_bar {
-                let x = snap_px(
-                    bounds.x + vp.beat_to_local_x(i as f64 * grid.major_step),
-                    scale,
-                );
+                let beat = i as f64 * grid.major_step;
+                let x = snap_px(bounds.x + vp.beat_to_local_x(beat), scale);
                 cx.quads.rect(
                     x,
                     bounds.bottom() - 15.0,
@@ -410,6 +464,12 @@ fn ruler_canvas<'a>(state: &'a ArrangementState, vp: &'a Viewport) -> impl Eleme
                     Color::srgb(156, 166, 186, 0.85),
                     clip,
                 );
+
+                let bar_number = (beat / Viewport::BEATS_PER_BAR).round() as i64 + 1;
+                if bar_number >= 1 {
+                    let label = bar_number.to_string();
+                    cx.draw_text(x + 4.0, bounds.y + 4.0, &label, 10.5, label_color);
+                }
             }
 
             // Playhead cap.
@@ -561,7 +621,7 @@ fn timeline_canvas<'a>(
             }
 
             // 4. Clips.
-            let clip_header_h = 15.0;
+            let clip_header_h = 16.0;
             for (idx, item) in state.clips.iter().enumerate() {
                 let Some(track) = state.tracks.get(item.track_idx) else {
                     continue;
@@ -628,6 +688,27 @@ fn timeline_canvas<'a>(
                         Color::TRANSPARENT,
                         header_clip_inner,
                     );
+
+                    if w > 18.0 {
+                        let title_color = if audible {
+                            Color::srgb(16, 18, 24, 0.95)
+                        } else {
+                            Color::srgb(190, 198, 212, 0.65)
+                        };
+                        let text_clip =
+                            ClipRect::new(x0 + 5.0, y, (w - 9.0).max(0.0), clip_header_h)
+                                .intersect(clip);
+                        if !text_clip.is_empty() {
+                            cx.draw_text_clipped(
+                                x0 + 5.0,
+                                y + 1.5,
+                                item.name,
+                                10.5,
+                                title_color,
+                                text_clip,
+                            );
+                        }
+                    }
                 }
 
                 // Subtle waveform center baseline.

@@ -107,6 +107,15 @@ pub enum Align {
     End,
 }
 
+/// Main-axis distribution of children when there are no `Grow` items.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Justify {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
 /// Sizing rule along a single axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Size {
@@ -128,6 +137,7 @@ impl Size {
 pub struct LayoutStyle {
     pub axis: Axis,
     pub align: Align,
+    pub justify: Justify,
     pub width: Size,
     pub height: Size,
     pub padding: Edges,
@@ -182,7 +192,15 @@ pub fn arrange_children(
 
     // 2. Place each child sequentially along the main axis.
     let mut out = Vec::with_capacity(count);
-    let mut cursor = 0.0f32;
+    let mut cursor = if grow_sum == 0.0 {
+        match style.justify {
+            Justify::Start => 0.0,
+            Justify::Center => remaining * 0.5,
+            Justify::End => remaining,
+        }
+    } else {
+        0.0
+    };
 
     for (i, cs) in child_styles.iter().enumerate() {
         let (main_spec, cross_spec) = match style.axis {

@@ -3,9 +3,9 @@ use std::marker::PhantomData;
 
 use crate::quad::Color;
 use crate::ui::element::{
-    AnyElement, Element, ElementId, PaintCx, PointerEvent, PrepaintCx, ScrollEvent,
+    AnyElement, Element, ElementId, MeasureCx, PaintCx, PointerEvent, PrepaintCx, ScrollEvent,
 };
-use crate::ui::layout::{Align, Axis, Edges, LayoutStyle, Rect, Size, arrange_children};
+use crate::ui::layout::{Align, Axis, Edges, Justify, LayoutStyle, Rect, Size, arrange_children};
 
 /// Flex container and styled rounded-rectangle element.
 pub struct Div<'a, S> {
@@ -61,6 +61,17 @@ impl<'a, S> Div<'a, S> {
 
     pub fn align_items(mut self, align: Align) -> Self {
         self.style.align = align;
+        self
+    }
+
+    pub fn justify(mut self, justify: Justify) -> Self {
+        self.style.justify = justify;
+        self
+    }
+
+    pub fn center(mut self) -> Self {
+        self.style.align = Align::Center;
+        self.style.justify = Justify::Center;
         self
     }
 
@@ -200,7 +211,7 @@ impl<S> Element<S> for Div<'_, S> {
         self.style
     }
 
-    fn measure(&mut self) -> (f32, f32) {
+    fn measure(&mut self, cx: &MeasureCx) -> (f32, f32) {
         self.child_measured.clear();
         self.child_measured.reserve(self.children.len());
 
@@ -208,7 +219,7 @@ impl<S> Element<S> for Div<'_, S> {
         let mut cross_max = 0.0f32;
 
         for child in &mut self.children {
-            let (cw, ch) = child.measure();
+            let (cw, ch) = child.measure(cx);
             self.child_measured.push((cw, ch));
             match self.style.axis {
                 Axis::Row => {
@@ -376,7 +387,7 @@ where
         self.style
     }
 
-    fn measure(&mut self) -> (f32, f32) {
+    fn measure(&mut self, _cx: &MeasureCx) -> (f32, f32) {
         let w = match self.style.width {
             Size::Px(px) => px,
             _ => 0.0,

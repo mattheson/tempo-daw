@@ -3,6 +3,7 @@ use std::sync::Arc;
 use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop, window::Window};
 
 use crate::quad::{QuadBatch, QuadPipeline};
+use crate::text::{FontSystem, GlyphBatch, TextPipeline};
 use crate::ui::{Element, InteractionState, render_ui_frame};
 
 pub struct GpuState {
@@ -12,7 +13,10 @@ pub struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     quad_pipeline: QuadPipeline,
-    batch: QuadBatch,
+    text_pipeline: TextPipeline,
+    fonts: FontSystem,
+    quad_batch: QuadBatch,
+    glyph_batch: GlyphBatch,
 }
 
 impl GpuState {
@@ -59,6 +63,7 @@ impl GpuState {
         surface.configure(&device, &config);
 
         let quad_pipeline = QuadPipeline::new(&device, config.format);
+        let text_pipeline = TextPipeline::new(&device, config.format);
 
         Self {
             window,
@@ -67,7 +72,10 @@ impl GpuState {
             device,
             queue,
             quad_pipeline,
-            batch: QuadBatch::default(),
+            text_pipeline,
+            fonts: FontSystem::new(),
+            quad_batch: QuadBatch::default(),
+            glyph_batch: GlyphBatch::default(),
         }
     }
 
@@ -119,18 +127,27 @@ impl GpuState {
 
         self.quad_pipeline
             .upload_uniforms(&self.queue, logical_w, logical_h, scale);
+        self.text_pipeline
+            .upload_uniforms(&self.queue, logical_w, logical_h, scale);
 
         render_ui_frame(
             root,
             (logical_w, logical_h),
             scale,
             interaction,
-            &mut self.batch,
+            &mut self.fonts,
+            &mut self.quad_batch,
+            &mut self.glyph_batch,
         );
 
-        let quad_count = self
-            .quad_pipeline
-            .upload_batch(&self.device, &self.queue, &mut self.batch);
+        let quad_count =
+            self.quad_pipeline
+                .upload_batch(&self.device, &self.queue, &mut self.quad_batch);
+        self.text_pipeline
+            .upload_atlas_updates(&self.queue, &mut self.fonts);
+        let glyph_count =
+            self.text_pipeline
+                .upload_batch(&self.device, &self.queue, &mut self.glyph_batch);
 
         let view = frame
             .texture
@@ -163,6 +180,7 @@ impl GpuState {
             });
 
             self.quad_pipeline.draw(&mut pass, quad_count);
+            self.text_pipeline.draw(&mut pass, glyph_count);
         }
 
         self.queue.submit([encoder.finish()]);

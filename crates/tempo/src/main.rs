@@ -1,6 +1,7 @@
 mod arrangement;
 mod gpu;
 mod quad;
+mod text;
 mod ui;
 mod viewport;
 
