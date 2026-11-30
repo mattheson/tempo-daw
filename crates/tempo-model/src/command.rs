@@ -1,4 +1,6 @@
-use crate::project::{AudioClip, ClipId, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH, Project, TrackId};
+use crate::project::{
+    AudioAssetId, AudioClip, ClipId, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH, Project, TrackId,
+};
 use crate::time::Tick;
 
 /// Typed project mutations forming the control-plane boundary for UI edits, undo/redo, and audio sync.
@@ -11,6 +13,13 @@ pub enum Command {
         gain: f32,
     },
     SetPlayhead(Tick),
+    AddAudioClip {
+        track_id: TrackId,
+        name: String,
+        asset_id: AudioAssetId,
+        start: Tick,
+        length: Tick,
+    },
     MoveClip {
         clip_id: ClipId,
         track_id: TrackId,
@@ -71,6 +80,19 @@ impl Project {
                 self.playhead = tick.max(Tick::ZERO);
                 CommandOutcome::Applied
             }
+            Command::AddAudioClip {
+                track_id,
+                name,
+                asset_id,
+                start,
+                length,
+            } => {
+                if self.track(track_id).is_none() || self.asset(asset_id).is_none() {
+                    return CommandOutcome::NoOp;
+                }
+                let id = self.add_audio_clip(track_id, name, asset_id, start, length);
+                CommandOutcome::CreatedClip(id)
+            }
             Command::MoveClip {
                 clip_id,
                 track_id,
@@ -89,18 +111,32 @@ impl Project {
             }
             Command::TrimClipLeft { clip_id, new_start } => {
                 let tempo = self.tempo.clone();
+                let asset_sr = self
+                    .clip(clip_id)
+                    .and_then(|c| c.asset_id)
+                    .and_then(|aid| self.asset(aid))
+                    .map(|a| a.sample_rate);
+                let sample_rate = asset_sr.unwrap_or(DEFAULT_SAMPLE_RATE);
+
                 let Some(clip) = self.clip_mut(clip_id) else {
                     return CommandOutcome::NoOp;
                 };
                 let end = clip.end();
                 let max_start = end - MIN_CLIP_LENGTH;
-                let clamped_start = new_start.max(Tick::ZERO).min(max_start);
+                // Asset-backed clips cannot extend earlier than sample 0 of the source file.
+                let min_start = if asset_sr.is_some() {
+                    let available_left = tempo.samples_to_tick(clip.source_offset_samples, sample_rate);
+                    (clip.start - available_left).max(Tick::ZERO)
+                } else {
+                    Tick::ZERO
+                };
+                let clamped_start = new_start.max(min_start).min(max_start);
                 let delta = clamped_start - clip.start;
                 if delta == Tick::ZERO {
                     return CommandOutcome::NoOp;
                 }
 
-                let delta_samples = tempo.tick_delta_to_samples(delta, DEFAULT_SAMPLE_RATE);
+                let delta_samples = tempo.tick_delta_to_samples(delta, sample_rate);
                 let next_offset = (clip.source_offset_samples as i64 + delta_samples).max(0) as u64;
 
                 clip.start = clamped_start;
@@ -112,10 +148,26 @@ impl Project {
                 clip_id,
                 new_length,
             } => {
+                let tempo = self.tempo.clone();
+                let max_length = self.clip(clip_id).and_then(|c| {
+                    let asset = self.asset(c.asset_id?)?;
+                    let remaining = asset
+                        .frame_count()
+                        .saturating_sub(c.source_offset_samples as usize);
+                    Some(
+                        tempo
+                            .samples_to_tick(remaining as u64, asset.sample_rate)
+                            .max(MIN_CLIP_LENGTH),
+                    )
+                });
                 let Some(clip) = self.clip_mut(clip_id) else {
                     return CommandOutcome::NoOp;
                 };
-                clip.length = new_length.max(MIN_CLIP_LENGTH);
+                let clamped = match max_length {
+                    Some(max_len) => new_length.clamp(MIN_CLIP_LENGTH, max_len),
+                    None => new_length.max(MIN_CLIP_LENGTH),
+                };
+                clip.length = clamped;
                 CommandOutcome::Applied
             }
             Command::DuplicateClip {

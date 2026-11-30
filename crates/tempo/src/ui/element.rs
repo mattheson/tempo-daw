@@ -5,6 +5,7 @@ use crate::quad::{ClipRect, Color, QuadBatch};
 use crate::text::{FontSystem, GlyphBatch};
 use crate::ui::fnv::FnvHasher;
 use crate::ui::layout::{LayoutStyle, Rect};
+use crate::waveform::WaveformBatch;
 
 /// Stable lightweight identifier for interactive UI elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -442,9 +443,10 @@ pub struct MeasureCx<'a> {
     pub scale_factor: f32,
 }
 
-/// Context passed into `paint` to emit quads and glyphs under the active clip stack.
+/// Context passed into `paint` to emit quads, waveforms, and glyphs under the active clip stack.
 pub struct PaintCx<'a> {
     pub quads: &'a mut QuadBatch,
+    pub waveforms: &'a mut WaveformBatch,
     pub glyphs: &'a mut GlyphBatch,
     pub fonts: &'a mut FontSystem,
     pub scale_factor: f32,
@@ -456,6 +458,7 @@ pub struct PaintCx<'a> {
 impl<'a> PaintCx<'a> {
     pub fn new(
         quads: &'a mut QuadBatch,
+        waveforms: &'a mut WaveformBatch,
         glyphs: &'a mut GlyphBatch,
         fonts: &'a mut FontSystem,
         hovered: Option<ElementId>,
@@ -464,6 +467,7 @@ impl<'a> PaintCx<'a> {
     ) -> Self {
         Self {
             quads,
+            waveforms,
             glyphs,
             fonts,
             scale_factor,

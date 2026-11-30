@@ -11,18 +11,18 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 **Deliverable:** A 120 Hz, zoomable/pannable arrangement canvas with tracks, a beat/bar ruler, and draggable/trimmable/snappable audio clips showing real GPU waveforms.
 
 ### `tempo-model` (Pure Rust, UI- & Audio-Agnostic)
-- [ ] Define musical time representation (`Tick(i64)` / high-res PPQN) and `TempoMap` conversions (never store timeline positions in pixels).
-- [ ] Define core project model: `Project`, `Track` (id, name, color, gain, pan, mute, solo), `AudioAssetId`, `AudioClip` (`start_tick`, `length_ticks`, `source_offset_samples`, `gain`), `LoopRegion`.
-- [ ] Define typed `Command`s for clip/track edits (move, trim, duplicate, delete, mute/solo) with clean boundaries for future undo/redo.
-- [ ] Shared immutable audio asset decoding (`symphonia` → planar `Arc<AudioData>`) so `tempo-gfx` and `tempo-engine` share decoded PCM zero-copy.
+- [x] Define musical time representation (`Tick(i64)` / high-res PPQN) and `TempoMap` conversions (never store timeline positions in pixels).
+- [x] Define core project model: `Project`, `Track` (id, name, color, gain, pan, mute, solo), `AudioAssetId`, `AudioClip` (`start_tick`, `length_ticks`, `source_offset_samples`, `gain`), `LoopRegion`.
+- [x] Define typed `Command`s for clip/track edits (move, trim, duplicate, delete, mute/solo) with clean boundaries for future undo/redo.
+- [x] Shared immutable audio asset decoding (`symphonia` → planar `Arc<AudioData>`) so `tempo-gfx` and `tempo-engine` share decoded PCM zero-copy.
 
 ### `tempo-gfx` (`wgpu` + `winit`, 120 Hz)
-- [ ] Implement Shader 1: Instanced SDF `QuadInstance` pipeline (`STORAGE` buffer + `draw(0..6, 0..N)` + per-quad `clip_rect`).
-- [ ] Implement `Viewport` camera (`Tick ↔ logical px`, horizontal zoom around cursor, horizontal/vertical pan, adaptive beat/bar grid snapping).
-- [ ] Render arrangement layout: track lanes, track headers, top beat/bar ruler, playhead cursor, and clips.
-- [ ] Interaction: mouse hit-testing, clip selection, drag-to-move, edge drag-to-trim, duplicate, delete, drag-and-drop WAV files.
-- [ ] Implement Shader 4: Minimal `R8Unorm` glyph atlas (`fontdue`/`swash`) for bar numbers, BPM, and track names.
-- [ ] Implement Shader 2: Compute shader waveform `(min, max)` mipmap pyramid (`808.wav` + loaded clips) rendered inside arrangement clips.
+- [x] Implement Shader 1: Instanced SDF `QuadInstance` pipeline (`STORAGE` buffer + `draw(0..6, 0..N)` + per-quad `clip_rect`).
+- [x] Implement `Viewport` camera (`Tick ↔ logical px`, horizontal zoom around cursor, horizontal/vertical pan, adaptive beat/bar grid snapping).
+- [x] Render arrangement layout: track lanes, track headers, top beat/bar ruler, playhead cursor, and clips.
+- [x] Interaction: mouse hit-testing, clip selection, drag-to-move, edge drag-to-trim, duplicate, delete, draggable gain bars, drag-and-drop audio files.
+- [x] Implement Shader 4: Minimal `R8Unorm` glyph atlas (`fontdue`/`swash`) for bar numbers, BPM, and track names.
+- [x] Implement Shader 2: Compute shader waveform `(min, max)` mipmap pyramid (`808.wav` + loaded clips) rendered inside arrangement clips.
 
 ---
 

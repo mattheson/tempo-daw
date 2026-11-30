@@ -5,6 +5,7 @@ use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop, window::Window};
 use crate::quad::{QuadBatch, QuadPipeline};
 use crate::text::{FontSystem, GlyphBatch, TextPipeline};
 use crate::ui::{Element, InteractionState, render_ui_frame};
+use crate::waveform::{WaveformBatch, WaveformPipeline};
 
 pub struct GpuState {
     window: Arc<Window>,
@@ -13,9 +14,11 @@ pub struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     quad_pipeline: QuadPipeline,
+    waveform_pipeline: WaveformPipeline,
     text_pipeline: TextPipeline,
     fonts: FontSystem,
     quad_batch: QuadBatch,
+    waveform_batch: WaveformBatch,
     glyph_batch: GlyphBatch,
 }
 
@@ -63,6 +66,7 @@ impl GpuState {
         surface.configure(&device, &config);
 
         let quad_pipeline = QuadPipeline::new(&device, config.format);
+        let waveform_pipeline = WaveformPipeline::new(&device, config.format);
         let text_pipeline = TextPipeline::new(&device, config.format);
 
         Self {
@@ -72,9 +76,11 @@ impl GpuState {
             device,
             queue,
             quad_pipeline,
+            waveform_pipeline,
             text_pipeline,
             fonts: FontSystem::new(),
             quad_batch: QuadBatch::default(),
+            waveform_batch: WaveformBatch::default(),
             glyph_batch: GlyphBatch::default(),
         }
     }
@@ -127,6 +133,8 @@ impl GpuState {
 
         self.quad_pipeline
             .upload_uniforms(&self.queue, logical_w, logical_h, scale);
+        self.waveform_pipeline
+            .upload_uniforms(&self.queue, logical_w, logical_h, scale);
         self.text_pipeline
             .upload_uniforms(&self.queue, logical_w, logical_h, scale);
 
@@ -137,12 +145,16 @@ impl GpuState {
             interaction,
             &mut self.fonts,
             &mut self.quad_batch,
+            &mut self.waveform_batch,
             &mut self.glyph_batch,
         );
 
         let quad_count =
             self.quad_pipeline
                 .upload_batch(&self.device, &self.queue, &mut self.quad_batch);
+        let waveform_runs =
+            self.waveform_pipeline
+                .upload_batch(&self.device, &self.queue, &mut self.waveform_batch);
         self.text_pipeline
             .upload_atlas_updates(&self.queue, &mut self.fonts);
         let glyph_count =
@@ -180,6 +192,7 @@ impl GpuState {
             });
 
             self.quad_pipeline.draw(&mut pass, quad_count);
+            self.waveform_pipeline.draw(&mut pass, &waveform_runs);
             self.text_pipeline.draw(&mut pass, glyph_count);
         }
 

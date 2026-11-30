@@ -1,5 +1,9 @@
+use std::path::Path;
+use std::sync::Arc;
+
 use tempo_model::{
-    ClipId, ColorRgb, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Tick, Track, TrackId,
+    AudioData, ClipId, ColorRgb, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Tick, Track,
+    TrackId,
 };
 
 use crate::quad::{ClipRect, Color};
@@ -79,6 +83,67 @@ impl AppState {
         let had = self.selected_clip.is_some();
         self.selected_clip = None;
         had
+    }
+
+    pub fn drop_audio_file(&mut self, path: &Path, cursor: Option<(f32, f32)>, scale: f32) -> bool {
+        let audio = match AudioData::decode_file(path) {
+            Ok(data) => Arc::new(data),
+            Err(err) => {
+                eprintln!("failed to load audio file: {err}");
+                return false;
+            }
+        };
+
+        if self.project.tracks.is_empty() {
+            return false;
+        }
+
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("audio")
+            .to_string();
+        let duration_ticks = self
+            .project
+            .tempo
+            .seconds_to_tick(audio.duration_seconds())
+            .max(MIN_CLIP_LENGTH);
+        let asset_id = self.project.register_asset(audio);
+
+        let timeline_x = self.viewport.header_width + 1.0 / scale;
+        let timeline_y = self.viewport.ruler_height + 1.0 / scale;
+
+        let (track_idx, start_tick) = if let Some((cx, cy)) = cursor {
+            if cx >= timeline_x && cy >= timeline_y {
+                let row = (((cy - timeline_y + self.viewport.scroll_y_px)
+                    / self.viewport.track_height)
+                    .floor() as isize)
+                    .clamp(0, (self.project.tracks.len() - 1) as isize)
+                    as usize;
+                let beat = self.viewport.x_to_beat(cx, timeline_x).max(0.0);
+                let snap =
+                    Tick::from_beats(GridLevels::for_zoom(self.viewport.px_per_beat).snap_beats());
+                (row, Tick::from_beats(beat).snap_to(snap))
+            } else {
+                (0, self.project.playhead)
+            }
+        } else {
+            (0, self.project.playhead)
+        };
+
+        let track_id = self.project.tracks[track_idx].id;
+        if let CommandOutcome::CreatedClip(clip_id) = self.project.apply(Command::AddAudioClip {
+            track_id,
+            name,
+            asset_id,
+            start: start_tick,
+            length: duration_ticks,
+        }) {
+            self.selected_clip = Some(clip_id);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn handle_char_key(
@@ -932,8 +997,10 @@ fn timeline_canvas<'a>(
                     }
                 }
 
-                // Subtle waveform center baseline.
-                let center_y = snap_px(y + clip_header_h + (h - clip_header_h) * 0.5, scale);
+                // Subtle waveform center baseline + GPU mipmap waveform when an audio asset is attached.
+                let body_y = y + clip_header_h + 2.0;
+                let body_h = (h - clip_header_h - 4.0).max(0.0);
+                let center_y = snap_px(body_y + body_h * 0.5, scale);
                 cx.quads.rect(
                     x0 + 2.0,
                     center_y,
@@ -942,6 +1009,42 @@ fn timeline_canvas<'a>(
                     track_color.with_alpha(if audible { 0.22 } else { 0.10 }),
                     clip,
                 );
+
+                if let Some(asset_id) = item.asset_id {
+                    if let Some(asset) = project.asset(asset_id) {
+                        let wf_x = x0 + 2.0;
+                        let wf_w = (w - 4.0).max(0.0);
+                        let wf_clip = ClipRect::new(wf_x, body_y, wf_w, body_h).intersect(clip);
+                        if !wf_clip.is_empty() {
+                            let samples_per_beat =
+                                asset.sample_rate as f64 * (60.0 / project.tempo.bpm);
+                            let spp_logical = (samples_per_beat / vp.px_per_beat as f64) as f32;
+                            let wf_color = if audible {
+                                Color::srgb(
+                                    ((track.color.r as u16 + 255) / 2) as u8,
+                                    ((track.color.g as u16 + 255) / 2) as u8,
+                                    ((track.color.b as u16 + 255) / 2) as u8,
+                                    0.88,
+                                )
+                            } else {
+                                Color::srgb(160, 168, 184, 0.35)
+                            };
+                            cx.waveforms.push(
+                                asset_id,
+                                Arc::clone(asset),
+                                wf_x,
+                                body_y,
+                                wf_w,
+                                body_h,
+                                wf_color,
+                                wf_clip,
+                                item.source_offset_samples as f32,
+                                spp_logical,
+                                item.gain,
+                            );
+                        }
+                    }
+                }
 
                 // Visual edge trim handle highlights.
                 if trim_left_hot {

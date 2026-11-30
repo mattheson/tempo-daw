@@ -4,6 +4,7 @@ mod quad;
 mod text;
 mod ui;
 mod viewport;
+mod waveform;
 
 use std::sync::Arc;
 
@@ -227,6 +228,15 @@ impl ApplicationHandler for App {
                     _ => false,
                 };
                 if changed {
+                    self.request_redraw();
+                }
+            }
+
+            WindowEvent::DroppedFile(path) => {
+                if self
+                    .state
+                    .drop_audio_file(&path, self.interaction.cursor, scale)
+                {
                     self.request_redraw();
                 }
             }

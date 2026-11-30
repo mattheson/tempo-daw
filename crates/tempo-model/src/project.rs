@@ -1,3 +1,8 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::audio::AudioData;
 use crate::time::{TempoMap, Tick};
 
 /// Minimum allowed clip length (1/32nd note).
@@ -72,6 +77,7 @@ pub struct Project {
     pub loop_region: LoopRegion,
     pub tracks: Vec<Track>,
     pub clips: Vec<AudioClip>,
+    pub assets: HashMap<AudioAssetId, Arc<AudioData>>,
     next_id: u64,
 }
 
@@ -87,6 +93,7 @@ impl Project {
             },
             tracks: Vec::new(),
             clips: Vec::new(),
+            assets: HashMap::new(),
             next_id: 1,
         }
     }
@@ -114,6 +121,16 @@ impl Project {
             track_ids.push(id);
         }
 
+        // Load workspace `808.wav` if present so the 808 track displays real waveforms immediately.
+        let asset_808 = [Path::new("808.wav"), Path::new("../../808.wav")]
+            .into_iter()
+            .find_map(|path| AudioData::decode_file(path).ok())
+            .map(|data| {
+                let dur_ticks = p.tempo.seconds_to_tick(data.duration_seconds());
+                let id = p.register_asset(Arc::new(data));
+                (id, dur_ticks)
+            });
+
         let clip_defs = [
             ("kick_a.wav",      0, 0.0,  8.0),
             ("kick_b.wav",      0, 8.0,  8.0),
@@ -140,6 +157,19 @@ impl Project {
         ];
 
         for (name, track_idx, start_beats, len_beats) in clip_defs {
+            if name == "808.wav" {
+                if let Some((asset_id, dur_ticks)) = asset_808 {
+                    let len = dur_ticks.min(Tick::from_beats(len_beats)).max(MIN_CLIP_LENGTH);
+                    p.add_audio_clip(
+                        track_ids[track_idx],
+                        name,
+                        asset_id,
+                        Tick::from_beats(start_beats),
+                        len,
+                    );
+                    continue;
+                }
+            }
             p.add_clip(
                 track_ids[track_idx],
                 name,
@@ -155,6 +185,16 @@ impl Project {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    pub fn register_asset(&mut self, data: Arc<AudioData>) -> AudioAssetId {
+        let id = AudioAssetId(self.alloc_id());
+        self.assets.insert(id, data);
+        id
+    }
+
+    pub fn asset(&self, id: AudioAssetId) -> Option<&Arc<AudioData>> {
+        self.assets.get(&id)
     }
 
     pub fn add_track(&mut self, name: impl Into<String>, color: ColorRgb, gain: f32, muted: bool) -> TrackId {
@@ -183,6 +223,28 @@ impl Project {
             id,
             track_id,
             asset_id: None,
+            name: name.into(),
+            start: start.max(Tick::ZERO),
+            length: length.max(MIN_CLIP_LENGTH),
+            source_offset_samples: 0,
+            gain: 1.0,
+        });
+        id
+    }
+
+    pub fn add_audio_clip(
+        &mut self,
+        track_id: TrackId,
+        name: impl Into<String>,
+        asset_id: AudioAssetId,
+        start: Tick,
+        length: Tick,
+    ) -> ClipId {
+        let id = ClipId(self.alloc_id());
+        self.clips.push(AudioClip {
+            id,
+            track_id,
+            asset_id: Some(asset_id),
             name: name.into(),
             start: start.max(Tick::ZERO),
             length: length.max(MIN_CLIP_LENGTH),

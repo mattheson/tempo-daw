@@ -16,8 +16,10 @@ pub use text::{Text, text};
 
 use crate::quad::QuadBatch;
 use crate::text::{FontSystem, GlyphBatch};
+use crate::waveform::WaveformBatch;
 
 /// Run layout, hitbox/handler collection (`prepaint`), and primitive emission (`paint`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_ui_frame<S>(
     root: &mut impl Element<S>,
     viewport_size: (f32, f32),
@@ -25,6 +27,7 @@ pub fn render_ui_frame<S>(
     interaction: &mut InteractionState<S>,
     fonts: &mut FontSystem,
     quads: &mut QuadBatch,
+    waveforms: &mut WaveformBatch,
     glyphs: &mut GlyphBatch,
 ) {
     let window_rect = Rect::new(0.0, 0.0, viewport_size.0, viewport_size.1);
@@ -43,11 +46,13 @@ pub fn render_ui_frame<S>(
     let (hitboxes, handlers) = prepaint_cx.finish();
     interaction.replace_frame_data(hitboxes, handlers);
 
-    // 3. Paint: emit quads and glyphs using finalized bounds and updated hover/active state.
+    // 3. Paint: emit quads, waveforms, and glyphs using finalized bounds and updated hover/active state.
     quads.clear();
+    waveforms.clear();
     glyphs.clear();
     let mut paint_cx = PaintCx::new(
         quads,
+        waveforms,
         glyphs,
         fonts,
         interaction.hovered,
