@@ -1,12 +1,12 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer};
 use tempo_dsp::{AudioBuffer, MAX_BLOCK_SIZE, Sanitizer, Smoother, clip_edge_fade};
 
 use crate::snapshot::{ArrangementSnapshot, SnapshotClip};
+use crate::telemetry::{MAX_METER_TRACKS, Telemetry, TransportTelemetry, measure_stereo_block};
 
-const MAX_TRACK_SMOOTHERS: usize = 128;
+const MAX_TRACK_SMOOTHERS: usize = MAX_METER_TRACKS;
 const GAIN_SMOOTH_MS: f32 = 5.0;
 const PLAY_FADE_MS: f32 = 3.0;
 const SEEK_XFADE_MS: f32 = 5.0;
@@ -27,42 +27,6 @@ pub enum EngineCommand {
     SwapSnapshot(Box<ArrangementSnapshot>),
 }
 
-/// Lock-free atomic playback state published by the audio thread for the UI.
-#[derive(Default)]
-pub struct Telemetry {
-    playhead_samples: AtomicU64,
-    applied_seek_gen: AtomicU64,
-    is_playing: AtomicBool,
-    clipped: AtomicBool,
-    faulted: AtomicBool,
-}
-
-impl Telemetry {
-    pub fn playhead_samples(&self) -> u64 {
-        self.playhead_samples.load(Ordering::Relaxed)
-    }
-
-    pub fn applied_seek_gen(&self) -> u64 {
-        self.applied_seek_gen.load(Ordering::Acquire)
-    }
-
-    pub fn is_playing(&self) -> bool {
-        self.is_playing.load(Ordering::Relaxed)
-    }
-
-    pub fn take_clipped(&self) -> bool {
-        self.clipped.swap(false, Ordering::Relaxed)
-    }
-
-    pub fn faulted(&self) -> bool {
-        self.faulted.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn set_faulted(&self) {
-        self.faulted.store(true, Ordering::Relaxed);
-    }
-}
-
 /// Pure pull-based realtime audio engine.
 /// Never allocates, locks, or drops heap memory during `process()`.
 pub struct AudioEngine {
@@ -80,6 +44,7 @@ pub struct AudioEngine {
 
     track_gain_smoothers: Vec<Smoother>,
     track_gain_block: Vec<f32>,
+    track_buf: AudioBuffer,
     play_fade: Smoother,
     seek_xfade: Option<SeekCrossfade>,
     seek_xfade_frames: usize,
@@ -122,6 +87,7 @@ impl AudioEngine {
             telemetry,
             track_gain_smoothers,
             track_gain_block: vec![0.0; MAX_BLOCK_SIZE],
+            track_buf: AudioBuffer::stereo(MAX_BLOCK_SIZE),
             play_fade: Smoother::new(sr, PLAY_FADE_MS, 0.0),
             seek_xfade: None,
             seek_xfade_frames,
@@ -137,6 +103,16 @@ impl AudioEngine {
 
     pub fn playhead_samples(&self) -> u64 {
         self.playhead_samples
+    }
+
+    /// Publish a consistent transport snapshot into the triple buffer with the caller's monotonic clock.
+    pub fn publish_transport(&self, host_time_ns: u64) {
+        self.telemetry.publish_transport(TransportTelemetry {
+            playhead_samples: self.playhead_samples,
+            host_time_ns,
+            applied_seek_gen: self.applied_seek_gen,
+            is_playing: self.is_playing,
+        });
     }
 
     fn drain_commands(&mut self) {
@@ -194,13 +170,10 @@ impl AudioEngine {
         if should_render && frames > 0 {
             let block_start = self.render_pos;
             let block_end = block_start + frames as u64;
-            let xfade_frames = self
-                .seek_xfade
+            let xfade = self.seek_xfade;
+            let xfade_frames = xfade
                 .map(|xf| (xf.total - xf.elapsed).min(frames))
                 .unwrap_or(0);
-            if xfade_frames > 0 {
-                self.xfade_buf.clear(xfade_frames);
-            }
 
             let num_tracks = self
                 .snapshot
@@ -218,11 +191,18 @@ impl AudioEngine {
                 let track = &self.snapshot.tracks[track_idx];
                 let (pan_l, pan_r) = constant_power_pan(track.pan);
 
+                let mut track_has_new = false;
+                let mut track_has_old = false;
+
                 for clip in &self.snapshot.clips {
                     if clip.track_index != track_idx {
                         continue;
                     }
                     if clip.end_sample > block_start && clip.start_sample < block_end {
+                        if !track_has_new {
+                            self.track_buf.clear(frames);
+                            track_has_new = true;
+                        }
                         mix_clip_into_stereo(
                             clip,
                             block_start,
@@ -231,16 +211,20 @@ impl AudioEngine {
                             pan_l,
                             pan_r,
                             self.clip_fade_frames,
-                            out,
+                            &mut self.track_buf,
                         );
                     }
-                    if let Some(xf) = self.seek_xfade {
+                    if let Some(xf) = xfade {
                         let old_start = xf.old_pos;
                         let old_end = old_start + xfade_frames as u64;
                         if xfade_frames > 0
                             && clip.end_sample > old_start
                             && clip.start_sample < old_end
                         {
+                            if !track_has_old {
+                                self.xfade_buf.clear(xfade_frames);
+                                track_has_old = true;
+                            }
                             mix_clip_into_stereo(
                                 clip,
                                 old_start,
@@ -254,20 +238,58 @@ impl AudioEngine {
                         }
                     }
                 }
+
+                if !track_has_new && !track_has_old {
+                    continue;
+                }
+                if !track_has_new {
+                    self.track_buf.clear(frames);
+                }
+
+                if let Some(xf) = xfade {
+                    let (tr_l, tr_r) = self.track_buf.stereo_mut(xfade_frames);
+                    let inv_total = 1.0 / xf.total as f32;
+                    if track_has_old {
+                        let old_l = self.xfade_buf.channel(0);
+                        let old_r = self.xfade_buf.channel(1);
+                        for i in 0..xfade_frames {
+                            let t = (xf.elapsed + i) as f32 * inv_total;
+                            let fade_in = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                            let fade_out = 1.0 - fade_in;
+                            tr_l[i] = tr_l[i] * fade_in + old_l[i] * fade_out;
+                            tr_r[i] = tr_r[i] * fade_in + old_r[i] * fade_out;
+                        }
+                    } else {
+                        for i in 0..xfade_frames {
+                            let t = (xf.elapsed + i) as f32 * inv_total;
+                            let fade_in = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                            tr_l[i] *= fade_in;
+                            tr_r[i] *= fade_in;
+                        }
+                    }
+                }
+
+                // Meter post-fader, post-pan track output and sum into the master bus.
+                let tr_l = self.track_buf.channel(0);
+                let tr_r = self.track_buf.channel(1);
+                let fade_scale = self.play_fade.current();
+                let (pk_l, pk_r, rms_l, rms_r) = measure_stereo_block(tr_l, tr_r, frames);
+                self.telemetry.record_track_meter(
+                    track_idx,
+                    pk_l * fade_scale,
+                    pk_r * fade_scale,
+                    rms_l * fade_scale,
+                    rms_r * fade_scale,
+                );
+
+                let (out_l, out_r) = out.stereo_mut(frames);
+                for i in 0..frames {
+                    out_l[i] += tr_l[i];
+                    out_r[i] += tr_r[i];
+                }
             }
 
-            if let Some(mut xf) = self.seek_xfade {
-                let (out_l, out_r) = out.stereo_mut(xfade_frames);
-                let old_l = self.xfade_buf.channel(0);
-                let old_r = self.xfade_buf.channel(1);
-                let inv_total = 1.0 / xf.total as f32;
-                for i in 0..xfade_frames {
-                    let t = (xf.elapsed + i) as f32 * inv_total;
-                    let fade_in = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
-                    let fade_out = 1.0 - fade_in;
-                    out_l[i] = out_l[i] * fade_in + old_l[i] * fade_out;
-                    out_r[i] = out_r[i] * fade_in + old_r[i] * fade_out;
-                }
+            if let Some(mut xf) = xfade {
                 xf.old_pos += xfade_frames as u64;
                 xf.elapsed += xfade_frames;
                 self.seek_xfade = if xf.elapsed >= xf.total {
@@ -297,18 +319,10 @@ impl AudioEngine {
         let rep_l = self.sanitizer.process_channel(0, out_l);
         let rep_r = self.sanitizer.process_channel(1, out_r);
         if rep_l.clipped || rep_r.clipped {
-            self.telemetry.clipped.store(true, Ordering::Relaxed);
+            self.telemetry.set_clipped();
         }
-
-        self.telemetry
-            .playhead_samples
-            .store(self.playhead_samples, Ordering::Relaxed);
-        self.telemetry
-            .applied_seek_gen
-            .store(self.applied_seek_gen, Ordering::Release);
-        self.telemetry
-            .is_playing
-            .store(self.is_playing, Ordering::Relaxed);
+        let (pk_l, pk_r, rms_l, rms_r) = measure_stereo_block(out_l, out_r, frames);
+        self.telemetry.record_master_meter(pk_l, pk_r, rms_l, rms_r);
     }
 }
 

@@ -41,7 +41,7 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 - [x] Lock-free communication (`spsc` command ring buffer, immutable `ArrangementSnapshot` swap, deferred `DropQueue` GC thread so audio thread never frees memory or drops last `Arc<AudioData>`).
 - [x] Multi-track audio clip playback with sample-rate ratio interpolation (when clip SR ≠ output SR) and per-track gain/pan/mute/solo.
 - [x] Thin `cpal` I/O adapter (interleave/deinterleave only at the boundary, `catch_unwind` fault guard).
-- [ ] Audio → UI telemetry: triple-buffered `TransportTelemetry` (with host timestamp for stutter-free 120 Hz playhead interpolation) + atomic peak-hold / RMS track meters wired into `tempo-gfx`.
+- [x] Audio → UI telemetry: triple-buffered `TransportTelemetry` (with host timestamp for stutter-free 120 Hz playhead interpolation) + atomic peak-hold / RMS track meters wired into `tempo-gfx`.
 - [ ] Offline `.wav` bounce (`E`) using the exact same `Engine::process()` loop.
 
 ---

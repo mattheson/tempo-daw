@@ -1,5 +1,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
@@ -7,22 +8,27 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use tempo_dsp::{AudioBuffer, MAX_BLOCK_SIZE};
 use tempo_model::{Project, TempoMap, Tick};
 
-use crate::engine::{AudioEngine, EngineCommand, Telemetry};
+use crate::engine::{AudioEngine, EngineCommand};
 use crate::snapshot::ArrangementSnapshot;
+use crate::telemetry::Telemetry;
 
 const CMD_QUEUE_CAP: usize = 64;
 const DROP_QUEUE_CAP: usize = 64;
+/// Cap playhead extrapolation between audio callbacks to prevent runaway on audio stalls.
+const MAX_EXTRAPOLATION_SEC: f64 = 0.03;
 
 /// Control-thread handle owning the live `cpal::Stream` and lock-free queues to `AudioEngine`.
 pub struct AudioHost {
     _stream: Stream,
     sample_rate: u32,
+    start_instant: Instant,
     cmd_tx: Producer<EngineCommand>,
     drop_rx: Consumer<Box<ArrangementSnapshot>>,
     telemetry: Arc<Telemetry>,
     playing: bool,
     seek_gen: u64,
     last_seek_sample: u64,
+    last_interpolated_samples: f64,
 }
 
 impl AudioHost {
@@ -42,7 +48,8 @@ impl AudioHost {
 
         let (cmd_tx, cmd_rx) = RingBuffer::new(CMD_QUEUE_CAP);
         let (drop_tx, drop_rx) = RingBuffer::new(DROP_QUEUE_CAP);
-        let telemetry = Arc::new(Telemetry::default());
+        let telemetry = Arc::new(Telemetry::new());
+        let start_instant = Instant::now();
 
         let initial_snap = Box::new(ArrangementSnapshot::from_project(project, sample_rate));
         let mut engine = AudioEngine::new(
@@ -65,6 +72,7 @@ impl AudioHost {
                 move |data: &mut [f32], _| {
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         render_interleaved_f32(&mut engine, &mut scratch, data, out_channels);
+                        engine.publish_transport(start_instant.elapsed().as_nanos() as u64);
                     }));
                     if result.is_err() {
                         data.fill(0.0);
@@ -86,6 +94,7 @@ impl AudioHost {
                             data,
                             out_channels,
                         );
+                        engine.publish_transport(start_instant.elapsed().as_nanos() as u64);
                     }));
                     if result.is_err() {
                         data.fill(0);
@@ -108,12 +117,14 @@ impl AudioHost {
         let mut host = Self {
             _stream: stream,
             sample_rate,
+            start_instant,
             cmd_tx,
             drop_rx,
             telemetry,
             playing: false,
             seek_gen: 0,
             last_seek_sample: 0,
+            last_interpolated_samples: 0.0,
         };
         host.seek_tick(project.playhead, &project.tempo);
         Ok(host)
@@ -138,6 +149,8 @@ impl AudioHost {
 
     pub fn pause(&mut self) {
         self.playing = false;
+        let snap = self.telemetry.read_transport();
+        self.last_interpolated_samples = snap.playhead_samples as f64;
         let _ = self.cmd_tx.push(EngineCommand::Pause);
     }
 
@@ -154,19 +167,36 @@ impl AudioHost {
         let sample = tempo.tick_to_samples(tick, self.sample_rate);
         self.seek_gen = self.seek_gen.wrapping_add(1);
         self.last_seek_sample = sample;
+        self.last_interpolated_samples = sample as f64;
         let _ = self.cmd_tx.push(EngineCommand::Seek {
             sample,
             generation: self.seek_gen,
         });
     }
 
-    pub fn playhead_tick(&self, tempo: &TempoMap) -> Tick {
-        let samples = if self.telemetry.applied_seek_gen() == self.seek_gen {
-            self.telemetry.playhead_samples()
+    /// Interpolated playhead tick using triple-buffered audio position + monotonic host timestamp.
+    pub fn playhead_tick(&mut self, tempo: &TempoMap) -> Tick {
+        let snap = self.telemetry.read_transport();
+        if snap.applied_seek_gen != self.seek_gen {
+            return tempo.samples_to_tick(self.last_seek_sample, self.sample_rate);
+        }
+
+        let samples_f = if snap.is_playing && self.playing {
+            let now_ns = self.start_instant.elapsed().as_nanos() as u64;
+            let dt_sec = (now_ns.saturating_sub(snap.host_time_ns) as f64 * 1e-9)
+                .clamp(0.0, MAX_EXTRAPOLATION_SEC);
+            let extrapolated = snap.playhead_samples as f64 + dt_sec * self.sample_rate as f64;
+            // Guard against sub-millisecond callback jitter stepping the playhead backward.
+            if extrapolated > self.last_interpolated_samples {
+                self.last_interpolated_samples = extrapolated;
+            }
+            self.last_interpolated_samples
         } else {
-            self.last_seek_sample
+            self.last_interpolated_samples = snap.playhead_samples as f64;
+            self.last_interpolated_samples
         };
-        tempo.samples_to_tick(samples, self.sample_rate)
+
+        tempo.seconds_to_tick(samples_f / self.sample_rate.max(1) as f64)
     }
 
     /// Reclaim replaced snapshots on the control thread so the audio thread never frees heap memory.

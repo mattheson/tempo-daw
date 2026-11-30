@@ -51,6 +51,7 @@ pub enum CursorHint {
     Default,
     Pointer,
     EwResize,
+    NsResize,
 }
 
 /// Pointer position, per-event delta, active modifiers, and target element bounds in logical pixels.

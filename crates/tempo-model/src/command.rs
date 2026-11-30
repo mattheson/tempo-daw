@@ -13,6 +13,7 @@ pub enum Command {
         gain: f32,
     },
     SetPlayhead(Tick),
+    SetTempo(f64),
     AddAudioClip {
         track_id: TrackId,
         name: String,
@@ -79,6 +80,15 @@ impl Project {
             Command::SetPlayhead(tick) => {
                 self.playhead = tick.max(Tick::ZERO);
                 CommandOutcome::Applied
+            }
+            Command::SetTempo(bpm) => {
+                let clamped = bpm.clamp(20.0, 400.0);
+                if (self.tempo.bpm - clamped).abs() < 1e-6 {
+                    CommandOutcome::NoOp
+                } else {
+                    self.tempo.bpm = clamped;
+                    CommandOutcome::Applied
+                }
             }
             Command::AddAudioClip {
                 track_id,

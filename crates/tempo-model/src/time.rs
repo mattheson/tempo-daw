@@ -29,6 +29,17 @@ impl Tick {
         Self(self.0.min(other.0))
     }
 
+    /// 1-indexed `(bar, beat, sixteenth)` position in 4/4 time (e.g. `Tick::ZERO` → `(1, 1, 1)`).
+    pub fn bar_beat_sixteenth(self) -> (u32, u32, u32) {
+        let ticks = self.0.max(0);
+        let sixteenth_ticks = PPQN / 4;
+        let total_sixteenths = (ticks / sixteenth_ticks) as u64;
+        let bar = (total_sixteenths / 16) as u32 + 1;
+        let beat = ((total_sixteenths / 4) % 4) as u32 + 1;
+        let sixteenth = (total_sixteenths % 4) as u32 + 1;
+        (bar, beat, sixteenth)
+    }
+
     /// Snap this tick to the nearest multiple of `step` (if `step > 0`).
     pub fn snap_to(self, step: Tick) -> Self {
         if step.0 <= 0 {

@@ -3,6 +3,7 @@ mod arrangement;
 mod gpu;
 mod quad;
 mod text;
+mod transport;
 mod ui;
 mod viewport;
 mod waveform;
@@ -61,6 +62,7 @@ impl App {
                 CursorHint::Default => CursorIcon::Default,
                 CursorHint::Pointer => CursorIcon::Pointer,
                 CursorHint::EwResize => CursorIcon::EwResize,
+                CursorHint::NsResize => CursorIcon::NsResize,
             };
             gpu.window().set_cursor(icon);
         }
@@ -74,7 +76,7 @@ impl App {
 
     fn render_frame(&mut self) {
         self.state.flush_audio_sync();
-        self.state.sync_playhead_from_audio();
+        self.state.sync_from_audio();
         {
             let Some(gpu) = self.gpu.as_mut() else {
                 return;
@@ -90,7 +92,7 @@ impl App {
 impl ApplicationHandler for App {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         self.state.flush_audio_sync();
-        if self.state.is_playing() {
+        if self.state.is_playing() || self.state.meters_active() {
             self.request_redraw();
         }
     }
@@ -221,7 +223,9 @@ impl ApplicationHandler for App {
                 self.request_redraw();
             }
 
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && !event.repeat =>
+            {
                 let mods = self.current_modifiers();
                 let changed = match &event.logical_key {
                     Key::Named(NamedKey::Space) => {

@@ -1,11 +1,13 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
-use tempo_engine::AudioHost;
+use tempo_engine::{AudioHost, MeterReading};
 use tempo_model::{
     AudioData, ClipId, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Tick,
 };
 
+use crate::transport::{MeterBallistics, TRANSPORT_BAR_HEIGHT};
 use crate::ui::Modifiers;
 use crate::viewport::{GridLevels, Viewport};
 
@@ -28,6 +30,10 @@ pub struct AppState {
     pub project: Project,
     pub viewport: Viewport,
     pub selected_clip: Option<ClipId>,
+    pub track_meters: Vec<MeterBallistics>,
+    pub master_meter: MeterBallistics,
+    pub master_clipped: bool,
+    last_meter_tick: Instant,
     audio: Option<AudioHost>,
     audio_dirty: bool,
     pub(crate) drag: Option<ClipDrag>,
@@ -38,6 +44,7 @@ impl AppState {
         let mut project = Project::demo();
         // Start playhead at bar 1 so pressing Space immediately plays the 808 clips.
         project.playhead = Tick::ZERO;
+        let track_count = project.tracks.len();
         let audio = match AudioHost::start(&project) {
             Ok(host) => Some(host),
             Err(err) => {
@@ -49,6 +56,10 @@ impl AppState {
             project,
             viewport: Viewport::new(),
             selected_clip: None,
+            track_meters: vec![MeterBallistics::default(); track_count],
+            master_meter: MeterBallistics::default(),
+            master_clipped: false,
+            last_meter_tick: Instant::now(),
             audio,
             audio_dirty: false,
             drag: None,
@@ -58,6 +69,7 @@ impl AppState {
     /// Apply a `Command` to the project and schedule lock-free audio engine synchronization.
     pub fn apply(&mut self, cmd: Command) -> CommandOutcome {
         let is_seek = matches!(cmd, Command::SetPlayhead(_));
+        let is_tempo = matches!(cmd, Command::SetTempo(_));
         let outcome = self.project.apply(cmd);
         if outcome != CommandOutcome::NoOp {
             if is_seek {
@@ -66,6 +78,12 @@ impl AppState {
                 }
             } else {
                 self.audio_dirty = true;
+                if is_tempo {
+                    // Keep the audio playhead anchored to the same musical beat when tempo changes.
+                    if let Some(audio) = self.audio.as_mut() {
+                        audio.seek_tick(self.project.playhead, &self.project.tempo);
+                    }
+                }
             }
         }
         outcome
@@ -73,6 +91,18 @@ impl AppState {
 
     pub fn is_playing(&self) -> bool {
         self.audio.as_ref().is_some_and(|a| a.is_playing())
+    }
+
+    pub fn meters_active(&self) -> bool {
+        self.master_meter.is_active() || self.track_meters.iter().any(MeterBallistics::is_active)
+    }
+
+    pub fn track_meter(&self, track_idx: usize) -> MeterBallistics {
+        self.track_meters.get(track_idx).copied().unwrap_or_default()
+    }
+
+    pub fn clear_master_clip(&mut self) {
+        self.master_clipped = false;
     }
 
     pub fn toggle_playback(&mut self) -> bool {
@@ -102,25 +132,50 @@ impl AppState {
         }
     }
 
-    /// Pull the live playhead position from the audio engine while playing.
-    pub fn sync_playhead_from_audio(&mut self) -> bool {
-        let Some(audio) = self.audio.as_ref() else {
+    /// Pull 120 Hz interpolated playhead and atomic track/master meters from the audio engine.
+    pub fn sync_from_audio(&mut self) -> bool {
+        let now = Instant::now();
+        let dt_sec = now.duration_since(self.last_meter_tick).as_secs_f32();
+        self.last_meter_tick = now;
+
+        if self.track_meters.len() != self.project.tracks.len() {
+            self.track_meters
+                .resize(self.project.tracks.len(), MeterBallistics::default());
+        }
+
+        let Some(audio) = self.audio.as_mut() else {
+            for m in &mut self.track_meters {
+                m.update(MeterReading::default(), dt_sec);
+            }
+            self.master_meter.update(MeterReading::default(), dt_sec);
             return false;
         };
-        if !audio.is_playing() {
-            return false;
+
+        let mut changed = false;
+        if audio.is_playing() {
+            let next = audio.playhead_tick(&self.project.tempo);
+            if next != self.project.playhead {
+                self.project.playhead = next;
+                changed = true;
+            }
         }
-        let next = audio.playhead_tick(&self.project.tempo);
-        if next != self.project.playhead {
-            self.project.playhead = next;
-            true
-        } else {
-            false
+
+        let telemetry = audio.telemetry();
+        for (idx, meter) in self.track_meters.iter_mut().enumerate() {
+            meter.update(telemetry.take_track_meter(idx), dt_sec);
         }
+        self.master_meter
+            .update(telemetry.take_master_meter(), dt_sec);
+        if telemetry.take_clipped() {
+            self.master_clipped = true;
+            changed = true;
+        }
+        changed || self.meters_active()
     }
 
     pub fn on_resize(&mut self, logical_h: f32, scale: f32) {
-        let timeline_h = (logical_h - self.viewport.ruler_height - 1.0 / scale).max(0.0);
+        let top_chrome = TRANSPORT_BAR_HEIGHT + self.viewport.ruler_height + 2.0 / scale;
+        let timeline_h = (logical_h - top_chrome).max(0.0);
         self.viewport
             .clamp_scroll(self.project.tracks.len(), timeline_h);
     }
@@ -186,7 +241,7 @@ impl AppState {
         let asset_id = self.project.register_asset(audio);
 
         let timeline_x = self.viewport.header_width + 1.0 / scale;
-        let timeline_y = self.viewport.ruler_height + 1.0 / scale;
+        let timeline_y = TRANSPORT_BAR_HEIGHT + self.viewport.ruler_height + 2.0 / scale;
 
         let (track_idx, start_tick) = if let Some((cx, cy)) = cursor {
             if cx >= timeline_x && cy >= timeline_y {

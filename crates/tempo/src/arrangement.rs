@@ -6,6 +6,7 @@ use tempo_model::{
 
 use crate::app::{AppState, ClipDrag, DragKind};
 use crate::quad::{ClipRect, Color};
+use crate::transport::{MeterBallistics, build_transport_bar, paint_stereo_meter_vertical};
 use crate::ui::{
     Align, CursorHint, Div, Edges, Element, ElementId, Rect, canvas, div, text,
 };
@@ -55,7 +56,10 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
     div()
         .col()
         .fill()
-        // Top row: corner panel + divider + interactive beat ruler.
+        // Global top transport bar.
+        .child(build_transport_bar(app))
+        .child(div().h(px1).fill_w().bg(panel_divider))
+        // Ruler row: track-list header corner + divider + interactive beat ruler.
         .child(
             div()
                 .row()
@@ -68,49 +72,17 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                         .fill_h()
                         .p_xy(10.0, 0.0)
                         .align_items(Align::Center)
-                        .gap(8.0)
                         .bg(header_bg)
                         .child(
-                            div()
-                                .row()
-                                .size(38.0, 18.0)
-                                .center()
-                                .rounded(4.0)
-                                .bg(if app.is_playing() {
-                                    Color::srgb(76, 206, 152, 0.92)
-                                } else {
-                                    Color::srgb(44, 49, 60, 1.0)
-                                })
-                                .hover_bg(if app.is_playing() {
-                                    Color::srgb(96, 222, 168, 1.0)
-                                } else {
-                                    Color::srgb(60, 67, 82, 1.0)
-                                })
-                                .active_bg(Color::srgb(76, 84, 102, 1.0))
-                                .id("transport_play")
-                                .on_click(|app: &mut AppState| {
-                                    app.toggle_playback();
-                                })
-                                .child(
-                                    text(if app.is_playing() { "STOP" } else { "PLAY" })
-                                        .size(9.5)
-                                        .color(if app.is_playing() {
-                                            Color::srgb(16, 20, 24, 1.0)
-                                        } else {
-                                            Color::srgb(196, 204, 220, 1.0)
-                                        }),
-                                ),
-                        )
-                        .child(
-                            text("TEMPO")
-                                .size(11.0)
-                                .color(Color::srgb(192, 200, 216, 1.0)),
+                            text("TRACKS")
+                                .size(10.0)
+                                .color(Color::srgb(126, 136, 156, 1.0)),
                         )
                         .child(div().grow())
                         .child(
-                            text(format!("{:.0} BPM", project.tempo.bpm))
-                                .size(10.5)
-                                .color(Color::srgb(132, 142, 162, 1.0)),
+                            text(format!("{}", project.tracks.len()))
+                                .size(10.0)
+                                .color(Color::srgb(104, 114, 134, 1.0)),
                         ),
                 )
                 .child(div().w(px1).fill_h().bg(panel_divider))
@@ -123,14 +95,16 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
             div()
                 .row()
                 .grow()
-                .child(track_header_column(project, vp))
+                .child(track_header_column(app))
                 .child(div().w(px1).fill_h().bg(panel_divider))
                 .child(timeline_canvas(project, vp, app.selected_clip)),
         )
 }
 
 /// Scrollable, clipped column of track header cards.
-fn track_header_column<'a>(project: &'a Project, vp: &'a Viewport) -> Div<'a, AppState> {
+fn track_header_column<'a>(app: &'a AppState) -> Div<'a, AppState> {
+    let project = &app.project;
+    let vp = &app.viewport;
     let header_bg = Color::srgb(26, 29, 36, 1.0);
 
     div()
@@ -149,13 +123,23 @@ fn track_header_column<'a>(project: &'a Project, vp: &'a Viewport) -> Div<'a, Ap
             app.viewport
                 .pan(0.0, ev.dy, app.project.tracks.len(), ev.bounds.h);
         })
-        .children(project.tracks.iter().map(|track| {
-            track_header_card(track, project.is_track_audible(track.id), vp.track_height)
+        .children(project.tracks.iter().enumerate().map(|(idx, track)| {
+            track_header_card(
+                track,
+                project.is_track_audible(track.id),
+                app.track_meter(idx),
+                vp.track_height,
+            )
         }))
 }
 
-/// Single track header row with color accent bar, track name, mute/solo buttons, and draggable gain bar.
-fn track_header_card<'a>(track: &'a Track, audible: bool, height: f32) -> Div<'a, AppState> {
+/// Single track header row with color accent bar, track name, mute/solo buttons, gain bar, and live meter.
+fn track_header_card<'a>(
+    track: &'a Track,
+    audible: bool,
+    meter: MeterBallistics,
+    height: f32,
+) -> Div<'a, AppState> {
     let track_id = track.id;
     let track_color = color_from_rgb(track.color, 1.0);
     let card_bg = Color::srgb(32, 36, 44, 1.0);
@@ -330,6 +314,29 @@ fn track_header_card<'a>(track: &'a Track, audible: bool, height: f32) -> Div<'a
                                     },
                                 )),
                         ),
+                )
+                .child(
+                    div()
+                        .row()
+                        .w(16.0)
+                        .fill_h()
+                        .padding(Edges {
+                            top: 6.0,
+                            right: 5.0,
+                            bottom: 6.0,
+                            left: 0.0,
+                        })
+                        .child(canvas(
+                            |_bounds, _cx| {},
+                            move |bounds, cx| {
+                                paint_stereo_meter_vertical(
+                                    cx.quads,
+                                    bounds,
+                                    meter,
+                                    cx.current_clip(),
+                                );
+                            },
+                        )),
                 ),
         )
 }
