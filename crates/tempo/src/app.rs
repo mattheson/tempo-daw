@@ -32,6 +32,19 @@ pub(crate) struct ClipDrag {
     pub(crate) kind: DragKind,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LoopDragKind {
+    Move { orig_start: Tick, orig_end: Tick },
+    ResizeLeft { orig_start: Tick, orig_end: Tick },
+    ResizeRight { orig_start: Tick, orig_end: Tick },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoopDrag {
+    pub(crate) grab_beat: f64,
+    pub(crate) kind: LoopDragKind,
+}
+
 /// Application state passed mutably into element event handlers.
 pub struct AppState {
     project: Project,
@@ -44,6 +57,7 @@ pub struct AppState {
     audio: Option<AudioHost>,
     audio_dirty: bool,
     pub(crate) drag: Option<ClipDrag>,
+    pub(crate) loop_drag: Option<LoopDrag>,
 }
 
 impl AppState {
@@ -68,6 +82,7 @@ impl AppState {
             audio,
             audio_dirty: false,
             drag: None,
+            loop_drag: None,
         }
     }
 
@@ -116,6 +131,30 @@ impl AppState {
 
     pub fn end_drag(&mut self) {
         self.drag = None;
+        self.loop_drag = None;
+    }
+
+    pub fn toggle_loop(&mut self) -> bool {
+        self.apply(Command::ToggleLoop) != CommandOutcome::NoOp
+    }
+
+    /// Loop the selected clip if one is selected (and not already looped); otherwise toggle loop.
+    pub fn toggle_or_loop_selection(&mut self) -> bool {
+        if let Some(clip) = self.selected_clip.and_then(|id| self.project.clip(id)) {
+            let start = clip.start;
+            let end = clip.end();
+            let already_looping_clip = self.project.loop_region.enabled
+                && self.project.loop_region.start == start
+                && self.project.loop_region.end == end;
+            if !already_looping_clip {
+                return self.apply(Command::SetLoopRegion {
+                    start,
+                    end,
+                    enabled: Some(true),
+                }) != CommandOutcome::NoOp;
+            }
+        }
+        self.toggle_loop()
     }
 
     pub fn toggle_playback(&mut self) -> bool {
@@ -167,7 +206,7 @@ impl AppState {
 
         let mut changed = false;
         if audio.is_playing() {
-            let next = audio.playhead_tick(&self.project.tempo);
+            let next = audio.playhead_tick(&self.project.tempo, &self.project.loop_region);
             if next != self.project.playhead {
                 self.project.playhead = next;
                 changed = true;
@@ -294,6 +333,9 @@ impl AppState {
     ) -> bool {
         if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("d") {
             return self.duplicate_selected_clip();
+        }
+        if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("l") {
+            return self.toggle_or_loop_selection();
         }
 
         let (timeline_x, timeline_w) = timeline_bounds

@@ -254,4 +254,51 @@ mod tests {
         renderer.render_block(&snap1, &mut buf, 128, None);
         assert!(buf.channel(0)[..128].iter().all(|&s| s.abs() < 1e-6));
     }
+
+    #[test]
+    fn loop_wrap_mid_clip_crossfades_without_step_click() {
+        let sr = 48_000;
+        let mut project = Project::empty(120.0);
+        let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
+
+        // 100 Hz sine wave (1 second).
+        let samples: Vec<f32> = (0..sr)
+            .map(|i| 0.8 * (2.0 * std::f32::consts::PI * 100.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let data = Arc::new(AudioData {
+            sample_rate: sr,
+            channels: vec![samples.clone(), samples.clone()],
+            mono_mix: samples,
+        });
+        let asset_id = project.register_asset(data);
+        let len = project.tempo.samples_to_tick(sr as u64, sr);
+        project.add_audio_clip(track_id, "sine", asset_id, Tick::ZERO, len);
+
+        // Loop an odd sample range [2000, 7000) so wrapping mid-block creates a phase jump unless crossfaded.
+        project.loop_region.start = project.tempo.samples_to_tick(2_000, sr);
+        project.loop_region.end = project.tempo.samples_to_tick(7_000, sr);
+        project.loop_region.enabled = true;
+
+        let snap = ArrangementSnapshot::from_project(&project, sr);
+        let mut renderer = AudioRenderer::new(sr, &snap);
+        renderer.seek(6_000);
+        renderer.play();
+
+        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut prev = 0.0f32;
+        // Render 12 blocks (1,536 samples) so playback crosses sample 7,000 and wraps back to 2,000.
+        for block_idx in 0..12 {
+            renderer.render_block(&snap, &mut buf, 128, None);
+            for &s in &buf.channel(0)[..128] {
+                if block_idx >= 5 {
+                    assert!(
+                        (s - prev).abs() < 0.03,
+                        "step click across loop wrap: prev={prev}, curr={s}"
+                    );
+                }
+                prev = s;
+            }
+        }
+        assert!(renderer.playhead_samples() >= 2_000 && renderer.playhead_samples() < 3_000);
+    }
 }

@@ -6,7 +6,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use rtrb::{Consumer, Producer, RingBuffer};
 use tempo_dsp::{AudioBuffer, MAX_BLOCK_SIZE};
-use tempo_model::{Project, TempoMap, Tick};
+use tempo_model::{LoopRegion, Project, TempoMap, Tick};
 
 use crate::engine::{AudioEngine, EngineCommand};
 use crate::snapshot::ArrangementSnapshot;
@@ -186,19 +186,32 @@ impl AudioHost {
     }
 
     /// Interpolated playhead tick using triple-buffered audio position + monotonic host timestamp.
-    pub fn playhead_tick(&mut self, tempo: &TempoMap) -> Tick {
+    pub fn playhead_tick(&mut self, tempo: &TempoMap, loop_region: &LoopRegion) -> Tick {
         let snap = self.telemetry.read_transport();
         if snap.applied_seek_gen != self.seek_gen {
             return tempo.samples_to_tick(self.last_seek_sample, self.sample_rate);
         }
 
+        let loop_start = tempo.tick_to_samples(loop_region.start, self.sample_rate);
+        let loop_end = tempo.tick_to_samples(loop_region.end, self.sample_rate);
+        let looping = loop_region.enabled && loop_end > loop_start;
+
         let samples_f = if snap.is_playing && self.playing {
             let now_ns = self.start_instant.elapsed().as_nanos() as u64;
             let dt_sec = (now_ns.saturating_sub(snap.host_time_ns) as f64 * 1e-9)
                 .clamp(0.0, MAX_EXTRAPOLATION_SEC);
-            let extrapolated = snap.playhead_samples as f64 + dt_sec * self.sample_rate as f64;
-            // Guard against sub-millisecond callback jitter stepping the playhead backward.
-            if extrapolated > self.last_interpolated_samples {
+            let mut extrapolated = snap.playhead_samples as f64 + dt_sec * self.sample_rate as f64;
+            if looping && snap.playhead_samples < loop_end && extrapolated >= loop_end as f64 {
+                let loop_len = (loop_end - loop_start) as f64;
+                extrapolated = loop_start as f64 + ((extrapolated - loop_start as f64) % loop_len);
+            }
+
+            // Allow legitimate loop wraps back to `loop_start`, while still filtering sub-ms callback jitter.
+            let wrapped_back = looping
+                && self.last_interpolated_samples > extrapolated
+                && (self.last_interpolated_samples - extrapolated)
+                    > (loop_end - loop_start) as f64 * 0.5;
+            if extrapolated > self.last_interpolated_samples || wrapped_back {
                 self.last_interpolated_samples = extrapolated;
             }
             self.last_interpolated_samples

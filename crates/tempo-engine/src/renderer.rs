@@ -243,19 +243,87 @@ impl AudioRenderer {
             )
         };
 
+        if let Some(s0) = slices[0] {
+            self.render_monotonic_slice(
+                snapshot,
+                s0.start_sample,
+                s0.out_offset,
+                s0.frames,
+                out,
+                telemetry,
+            );
+            let hit_loop_end = self.transport.is_playing
+                && self.transport.loop_enabled
+                && s0.start_sample + s0.frames as u64 == self.transport.loop_end;
+            if slices[1].is_some() || hit_loop_end {
+                // Overlap-crossfade seamlessly from loop_end into loop_start at the wrap sample.
+                self.start_crossfade(self.transport.loop_end);
+            }
+        }
+
+        if let Some(s1) = slices[1] {
+            self.render_monotonic_slice(
+                snapshot,
+                s1.start_sample,
+                s1.out_offset,
+                s1.frames,
+                out,
+                telemetry,
+            );
+        }
+
+        // Apply master play/pause de-click fade.
+        let (out_l, out_r) = out.stereo_mut(frames);
+        for i in 0..frames {
+            let g = self.play_fade.next();
+            out_l[i] *= g;
+            out_r[i] *= g;
+        }
+
+        self.transport.render_pos = next_pos;
+        if self.transport.is_playing {
+            self.transport.playhead_samples = next_pos;
+        }
+
+        let (out_l, out_r) = out.stereo_mut(frames);
+        let rep_l = self.sanitizer.process_channel(0, out_l);
+        let rep_r = self.sanitizer.process_channel(1, out_r);
+        if let Some(tel) = telemetry {
+            if rep_l.clipped || rep_r.clipped {
+                tel.set_clipped();
+            }
+            let (pk_l, pk_r, rms_l, rms_r) = measure_stereo_block(out_l, out_r, frames);
+            tel.record_master_meter(pk_l, pk_r, rms_l, rms_r);
+        }
+    }
+
+    fn render_monotonic_slice(
+        &mut self,
+        snapshot: &ArrangementSnapshot,
+        slice_start: u64,
+        out_offset: usize,
+        slice_frames: usize,
+        out: &mut AudioBuffer,
+        telemetry: Option<&Telemetry>,
+    ) {
+        if slice_frames == 0 {
+            return;
+        }
+
+        let slice_end = slice_start + slice_frames as u64;
         let xfade = self.seek_xfade;
         let xfade_frames = xfade
-            .map(|xf| (xf.total - xf.elapsed).min(frames))
+            .map(|xf| (xf.total - xf.elapsed).min(slice_frames))
             .unwrap_or(0);
 
         for (track_idx, track) in snapshot.tracks.iter().enumerate() {
-            // Advance per-track gain and pan smoothers once per block.
+            // Advance per-track gain and pan smoothers once per slice.
             if let Some(slot) = self
                 .track_slots
                 .iter_mut()
                 .find(|s| s.track_id == Some(track.id))
             {
-                for i in 0..frames {
+                for i in 0..slice_frames {
                     self.track_gain_block[i] = slot.gain.next();
                     let (pl, pr) = constant_power_pan(slot.pan.next());
                     self.track_pan_l_block[i] = pl;
@@ -263,9 +331,9 @@ impl AudioRenderer {
                 }
             } else {
                 let (pl, pr) = constant_power_pan(track.pan);
-                self.track_gain_block[..frames].fill(track.effective_gain);
-                self.track_pan_l_block[..frames].fill(pl);
-                self.track_pan_r_block[..frames].fill(pr);
+                self.track_gain_block[..slice_frames].fill(track.effective_gain);
+                self.track_pan_l_block[..slice_frames].fill(pl);
+                self.track_pan_r_block[..slice_frames].fill(pr);
             }
 
             let mut track_has_new = false;
@@ -275,26 +343,22 @@ impl AudioRenderer {
                 if clip.track_index != track_idx {
                     continue;
                 }
-                for slice in slices.into_iter().flatten() {
-                    let s_start = slice.start_sample;
-                    let s_end = s_start + slice.frames as u64;
-                    if clip.end_sample > s_start && clip.start_sample < s_end {
-                        if !track_has_new {
-                            self.track_buf.clear(frames);
-                            track_has_new = true;
-                        }
-                        mix_clip_into_stereo(
-                            clip,
-                            s_start,
-                            slice.out_offset,
-                            slice.frames,
-                            &self.track_gain_block[..frames],
-                            &self.track_pan_l_block[..frames],
-                            &self.track_pan_r_block[..frames],
-                            self.clip_fade_frames,
-                            &mut self.track_buf,
-                        );
+                if clip.end_sample > slice_start && clip.start_sample < slice_end {
+                    if !track_has_new {
+                        self.track_buf.clear(slice_frames);
+                        track_has_new = true;
                     }
+                    mix_clip_into_stereo(
+                        clip,
+                        slice_start,
+                        0,
+                        slice_frames,
+                        &self.track_gain_block[..slice_frames],
+                        &self.track_pan_l_block[..slice_frames],
+                        &self.track_pan_r_block[..slice_frames],
+                        self.clip_fade_frames,
+                        &mut self.track_buf,
+                    );
                 }
                 if let Some(xf) = xfade {
                     let old_start = xf.old_pos;
@@ -324,7 +388,7 @@ impl AudioRenderer {
                 continue;
             }
             if !track_has_new {
-                self.track_buf.clear(frames);
+                self.track_buf.clear(slice_frames);
             }
 
             if let Some(xf) = xfade {
@@ -354,7 +418,7 @@ impl AudioRenderer {
             let tr_r = self.track_buf.channel(1);
             if let Some(tel) = telemetry {
                 let fade_scale = self.play_fade.current();
-                let (pk_l, pk_r, rms_l, rms_r) = measure_stereo_block(tr_l, tr_r, frames);
+                let (pk_l, pk_r, rms_l, rms_r) = measure_stereo_block(tr_l, tr_r, slice_frames);
                 tel.record_track_meter(
                     track_idx,
                     pk_l * fade_scale,
@@ -364,10 +428,10 @@ impl AudioRenderer {
                 );
             }
 
-            let (out_l, out_r) = out.stereo_mut(frames);
-            for i in 0..frames {
-                out_l[i] += tr_l[i];
-                out_r[i] += tr_r[i];
+            let (out_l, out_r) = out.stereo_mut(out_offset + slice_frames);
+            for i in 0..slice_frames {
+                out_l[out_offset + i] += tr_l[i];
+                out_r[out_offset + i] += tr_r[i];
             }
         }
 
@@ -379,30 +443,6 @@ impl AudioRenderer {
             } else {
                 Some(xf)
             };
-        }
-
-        // Apply master play/pause de-click fade.
-        let (out_l, out_r) = out.stereo_mut(frames);
-        for i in 0..frames {
-            let g = self.play_fade.next();
-            out_l[i] *= g;
-            out_r[i] *= g;
-        }
-
-        self.transport.render_pos = next_pos;
-        if self.transport.is_playing {
-            self.transport.playhead_samples = next_pos;
-        }
-
-        let (out_l, out_r) = out.stereo_mut(frames);
-        let rep_l = self.sanitizer.process_channel(0, out_l);
-        let rep_r = self.sanitizer.process_channel(1, out_r);
-        if let Some(tel) = telemetry {
-            if rep_l.clipped || rep_r.clipped {
-                tel.set_clipped();
-            }
-            let (pk_l, pk_r, rms_l, rms_r) = measure_stereo_block(out_l, out_r, frames);
-            tel.record_master_meter(pk_l, pk_r, rms_l, rms_r);
         }
     }
 }

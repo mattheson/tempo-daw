@@ -66,6 +66,24 @@ impl Theme {
     pub fn clip_selected_border() -> Color {
         Color::srgb(245, 248, 255, 0.95)
     }
+    pub fn loop_active() -> Color {
+        Color::srgb(238, 176, 62, 0.88)
+    }
+    pub fn loop_active_hover() -> Color {
+        Color::srgb(248, 196, 86, 0.98)
+    }
+    pub fn loop_inactive() -> Color {
+        Color::srgb(94, 104, 124, 0.42)
+    }
+    pub fn loop_inactive_hover() -> Color {
+        Color::srgb(126, 138, 162, 0.62)
+    }
+    pub fn loop_region_tint() -> Color {
+        Color::srgb(238, 176, 62, 0.055)
+    }
+    pub fn loop_boundary() -> Color {
+        Color::srgb(238, 176, 62, 0.48)
+    }
 }
 
 pub fn color_from_rgb(rgb: ColorRgb, alpha: f32) -> Color {

@@ -21,6 +21,12 @@ pub enum Command {
     },
     SetPlayhead(Tick),
     SetTempo(f64),
+    ToggleLoop,
+    SetLoopRegion {
+        start: Tick,
+        end: Tick,
+        enabled: Option<bool>,
+    },
     AddAudioClip {
         track_id: TrackId,
         name: String,
@@ -111,6 +117,29 @@ impl Project {
                     self.tempo.bpm = clamped;
                     CommandOutcome::Applied
                 }
+            }
+            Command::ToggleLoop => {
+                self.loop_region.enabled = !self.loop_region.enabled;
+                CommandOutcome::Applied
+            }
+            Command::SetLoopRegion {
+                start,
+                end,
+                enabled,
+            } => {
+                let start = start.max(Tick::ZERO);
+                let end = end.max(start + MIN_CLIP_LENGTH);
+                let next_enabled = enabled.unwrap_or(self.loop_region.enabled);
+                if self.loop_region.start == start
+                    && self.loop_region.end == end
+                    && self.loop_region.enabled == next_enabled
+                {
+                    return CommandOutcome::NoOp;
+                }
+                self.loop_region.start = start;
+                self.loop_region.end = end;
+                self.loop_region.enabled = next_enabled;
+                CommandOutcome::Applied
             }
             Command::AddAudioClip {
                 track_id,

@@ -218,6 +218,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
 
     let playing = app.is_playing();
     let project = app.project();
+    let looping = project.loop_region.enabled;
     let (bar, beat, sixteenth) = project.playhead.bar_beat_sixteenth();
     let pos_label = format!("{bar}.{beat}.{sixteenth}");
     let bpm_label = format!("{:.1} BPM", project.tempo.bpm);
@@ -287,6 +288,38 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                             Color::srgb(16, 20, 24, 1.0)
                         } else {
                             Color::srgb(208, 216, 230, 1.0)
+                        }),
+                ),
+        )
+        // Loop toggle button (Cmd+L).
+        .child(
+            div()
+                .row()
+                .size(48.0, 24.0)
+                .center()
+                .rounded(5.0)
+                .bg(if looping {
+                    Color::srgb(238, 176, 62, 0.92)
+                } else {
+                    btn_idle
+                })
+                .hover_bg(if looping {
+                    Color::srgb(248, 192, 82, 1.0)
+                } else {
+                    btn_hover
+                })
+                .active_bg(btn_active)
+                .id("transport_loop")
+                .on_click(|app: &mut AppState| {
+                    app.toggle_loop();
+                })
+                .child(
+                    text("LOOP")
+                        .size(10.0)
+                        .color(if looping {
+                            Color::srgb(16, 20, 24, 1.0)
+                        } else {
+                            Color::srgb(196, 204, 220, 1.0)
                         }),
                 ),
         )

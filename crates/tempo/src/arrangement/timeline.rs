@@ -351,6 +351,19 @@ pub(crate) fn timeline_canvas<'a>(
                 cx.rect(x, bounds.y, px1, bounds.h, Theme::grid_major());
             }
 
+            // 3b. Active loop region shading & boundary hairlines.
+            if project.loop_region.enabled && project.loop_region.end > project.loop_region.start {
+                let lx0 = bounds.x + vp.beat_to_local_x(project.loop_region.start.to_beats());
+                let lx1 = bounds.x + vp.beat_to_local_x(project.loop_region.end.to_beats());
+                if lx1 > bounds.x && lx0 < bounds.right() {
+                    let x0 = lx0.max(bounds.x);
+                    let x1 = lx1.min(bounds.right());
+                    cx.rect(x0, bounds.y, x1 - x0, bounds.h, Theme::loop_region_tint());
+                    cx.rect(snap_px(lx0, scale), bounds.y, px1, bounds.h, Theme::loop_boundary());
+                    cx.rect(snap_px(lx1, scale), bounds.y, px1, bounds.h, Theme::loop_boundary());
+                }
+            }
+
             // 4. Clips (painted in exact front-to-back order: body -> header -> title -> waveform -> trim edge).
             for item in &project.clips {
                 let Some(track_idx) = project.track_index(item.track_id) else {

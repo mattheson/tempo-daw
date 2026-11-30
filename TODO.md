@@ -37,7 +37,7 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 
 ### `tempo-engine` (Hard RT, Zero-Alloc / Zero-Lock / Zero-Drop)
 - [x] Pull-based `Engine::process(&mut AudioBlock)` core shared by realtime playback, offline bounce, and deterministic unit tests.
-- [ ] `Transport` clock with loop-boundary block splitting so downstream playback always sees monotonic time.
+- [x] `Transport` clock with loop-boundary block splitting so downstream playback always sees monotonic time.
 - [x] Lock-free communication (`spsc` command ring buffer, immutable `ArrangementSnapshot` swap, deferred `DropQueue` GC thread so audio thread never frees memory or drops last `Arc<AudioData>`).
 - [x] Multi-track audio clip playback with sample-rate ratio interpolation (when clip SR ≠ output SR) and per-track gain/pan/mute/solo.
 - [x] Thin `cpal` I/O adapter (interleave/deinterleave only at the boundary, `catch_unwind` fault guard).
@@ -48,7 +48,7 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 
 ## Milestone 3 — Arrangement Polish & Mixing Graph
 
-- [ ] Loop brace in the ruler (drag to set/toggle loop region).
+- [x] Loop brace in the ruler (drag to set/toggle loop region).
 - [ ] Clip editing tools: slice/split at playhead, clip fade-in/out handles, clip gain.
 - [ ] Compiled audio graph (`ExecutionPlan` + `BufferPool` + persistent generational `NodeArena`) enabling glitch-free live rewiring without resetting audio tails.
 - [ ] Track insert FX chains, buses/sends, and automatic Plugin Delay Compensation (PDC).
