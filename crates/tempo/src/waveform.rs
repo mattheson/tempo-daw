@@ -357,7 +357,7 @@ impl WaveformPipeline {
         self.assets.retain(|&id, _| keep(id));
     }
 
-    /// Upload Level-0 PCM and build its 5-level (min, max) mipmap pyramid on the GPU once per asset.
+    /// Upload Level-0 PCM and build its 5-level (min, max, mean_sq, count) mipmap pyramid on the GPU once per asset.
     fn ensure_asset(
         &mut self,
         device: &wgpu::Device,
@@ -397,7 +397,7 @@ impl WaveformPipeline {
 
         let mip_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("waveform_mip"),
-            size: (total_mip_entries as u64) * 8,
+            size: (total_mip_entries as u64) * 16,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });

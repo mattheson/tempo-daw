@@ -37,8 +37,9 @@ var<uniform> asset_meta: AssetMeta;
 @group(1) @binding(1)
 var<storage, read> pcm: array<f32>;
 
+// Mip pyramid entries: (min_peak, max_peak, mean_sq, sample_count).
 @group(1) @binding(2)
-var<storage, read> mip: array<vec2<f32>>;
+var<storage, read> mip: array<vec4<f32>>;
 
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -91,7 +92,7 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(pa - ba * h);
 }
 
-// Evaluate (min, max) amplitude for one physical pixel column, scaled into physical pixels from center.
+// Evaluate (min, max, rms) for one physical pixel column, scaled into physical pixels from center.
 fn eval_column_px(
     col_x_phys: f32,
     start_int: u32,
@@ -100,13 +101,13 @@ fn eval_column_px(
     pcm_len: u32,
     gain: f32,
     half_h_px: f32,
-) -> vec2<f32> {
+) -> vec3<f32> {
     let rel0 = start_frac + (col_x_phys - 0.5) * spp_phys;
     let rel1 = start_frac + (col_x_phys + 0.5) * spp_phys;
     let max_rel = f32(pcm_len) - f32(start_int);
     let min_rel = -f32(start_int);
     if (rel1 < min_rel || rel0 >= max_rel) {
-        return vec2<f32>(0.0, 0.0);
+        return vec3<f32>(0.0, 0.0, 0.0);
     }
 
     let c0_i = max(0, i32(start_int) + i32(floor(rel0)));
@@ -116,19 +117,24 @@ fn eval_column_px(
 
     var v_min = 0.0;
     var v_max = 0.0;
+    var v_rms = 0.0;
 
     if (spp_phys < 1.5) {
         let v = sample_lerp_rel(start_int, 0.5 * (rel0 + rel1), pcm_len);
         v_min = v;
         v_max = v;
+        v_rms = abs(v);
     } else if (spp_phys < 32.0) {
         v_min = pcm[i0];
         v_max = v_min;
+        var sum_sq = v_min * v_min;
         for (var i = i0 + 1u; i <= i1; i = i + 1u) {
             let v = pcm[i];
             v_min = min(v_min, v);
             v_max = max(v_max, v);
+            sum_sq = sum_sq + v * v;
         }
+        v_rms = sqrt(sum_sq / f32(i1 - i0 + 1u));
     } else {
         // Choose a mip level whose stride is at most half of spp_phys so each column integrates >= 2 buckets.
         var lvl = 0u;
@@ -148,17 +154,31 @@ fn eval_column_px(
         let stride = lv.z;
         let m0 = min(i0 / stride, len - 1u);
         let m1 = min(i1 / stride, len - 1u);
-        var acc = mip[offset + m0];
+        let first = mip[offset + m0];
+        v_min = first.x;
+        v_max = first.y;
+        var sum_sq = first.z * first.w;
+        var count = first.w;
         for (var m = m0 + 1u; m <= m1; m = m + 1u) {
             let v = mip[offset + m];
-            acc = vec2<f32>(min(acc.x, v.x), max(acc.y, v.y));
+            v_min = min(v_min, v.x);
+            v_max = max(v_max, v.y);
+            sum_sq = sum_sq + v.z * v.w;
+            count = count + v.w;
         }
-        v_min = acc.x;
-        v_max = acc.y;
+        v_rms = sqrt(sum_sq / max(count, 1.0));
     }
 
     let lo = clamp(v_min * gain, -0.95, 0.95) * half_h_px;
     let hi = clamp(v_max * gain, -0.95, 0.95) * half_h_px;
+    let rms = clamp(v_rms * gain, 0.0, 0.95) * half_h_px;
+    return vec3<f32>(lo, hi, rms);
+}
+
+// Clamp the symmetric RMS band inside the column's peak envelope so asymmetric waveforms never overshoot.
+fn rms_bounds(c: vec3<f32>) -> vec2<f32> {
+    let lo = max(-c.z, min(c.x, 0.0));
+    let hi = min(c.z, max(c.y, 0.0));
     return vec2<f32>(lo, hi);
 }
 
@@ -198,7 +218,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let c_m = eval_column_px(local_x_phys,       w.start_sample_int, w.start_sample_frac, spp_phys, pcm_len, w.gain, half_h_px);
     let c_r = eval_column_px(local_x_phys + 1.0, w.start_sample_int, w.start_sample_frac, spp_phys, pcm_len, w.gain, half_h_px);
 
-    // 1. True 2D Euclidean distance to the upper and lower envelope polylines.
+    // Blend smoothly from two-tone Peak+RMS (zoomed out) to solid single-sample curve (zoomed in).
+    let sample_mode = 1.0 - smoothstep(1.5, 6.0, spp_phys);
+
+    // 1. Peak envelope (40% alpha zoomed out, 100% solid at sample-level zoom).
     let d_hi = min(
         sd_segment(p, vec2<f32>(-1.0, c_l.y), vec2<f32>(0.0, c_m.y)),
         sd_segment(p, vec2<f32>(0.0,  c_m.y), vec2<f32>(1.0, c_r.y)),
@@ -207,21 +230,30 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         sd_segment(p, vec2<f32>(-1.0, c_l.x), vec2<f32>(0.0, c_m.x)),
         sd_segment(p, vec2<f32>(0.0,  c_m.x), vec2<f32>(1.0, c_r.x)),
     );
-    let half_stroke_px = 0.65 * s;
-    let rim = 1.0 - smoothstep(-0.5, 0.5, min(d_hi, d_lo) - half_stroke_px);
+    let half_stroke_px = mix(0.45, 0.65, sample_mode) * s;
+    let peak_rim = 1.0 - smoothstep(-0.5, 0.5, min(d_hi, d_lo) - half_stroke_px);
 
-    // 2. Slope-compensated perpendicular anti-aliasing for the peak-to-peak body and zero-fill.
     let slope_hi = 0.5 * (c_r.y - c_l.y);
     let slope_lo = 0.5 * (c_r.x - c_l.x);
     let d_above_hi = (p_y_px - c_m.y) * inverseSqrt(1.0 + slope_hi * slope_hi);
     let d_below_lo = (c_m.x - p_y_px) * inverseSqrt(1.0 + slope_lo * slope_lo);
-    let span_fill = 1.0 - smoothstep(-0.5, 0.5, max(d_above_hi, d_below_lo));
+    let peak_fill = 1.0 - smoothstep(-0.5, 0.5, max(d_above_hi, d_below_lo));
+    let peak_cov = max(peak_fill, peak_rim) * mix(0.40, 1.0, sample_mode);
 
-    let d_zero_hi = select(p_y_px, d_above_hi, c_m.y > 0.0);
-    let d_zero_lo = select(-p_y_px, d_below_lo, c_m.x < 0.0);
-    let zero_fill = 1.0 - smoothstep(-0.5, 0.5, max(d_zero_hi, d_zero_lo));
+    // 2. Solid RMS core inside the peak envelope.
+    let r_l = rms_bounds(c_l);
+    let r_m = rms_bounds(c_m);
+    let r_r = rms_bounds(c_r);
+    let slope_r_hi = 0.5 * (r_r.y - r_l.y);
+    let slope_r_lo = 0.5 * (r_r.x - r_l.x);
+    let d_above_r_hi = (p_y_px - r_m.y) * inverseSqrt(1.0 + slope_r_hi * slope_r_hi);
+    let d_below_r_lo = (r_m.x - p_y_px) * inverseSqrt(1.0 + slope_r_lo * slope_r_lo);
+    let rms_height = max(r_m.y - r_m.x, 0.0);
+    let rms_fill = (1.0 - smoothstep(-0.5, 0.5, max(d_above_r_hi, d_below_r_lo)))
+        * smoothstep(0.0, 1.0, rms_height);
+    let rms_cov = rms_fill * (1.0 - sample_mode);
 
-    let coverage = max(zero_fill * 0.36, max(span_fill * 0.68, rim));
+    let coverage = max(peak_cov, rms_cov);
     let alpha = coverage * w.color.a;
     if (alpha <= 0.001) {
         discard;
