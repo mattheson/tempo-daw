@@ -2,90 +2,149 @@ use tempo_model::ColorRgb;
 
 use crate::quad::Color;
 
-/// Centralized color palette for the arrangement workspace.
+/// Centralized design tokens for Tempo's neutral graphite chrome and semantic accents.
+#[allow(dead_code)]
 pub struct Theme;
 
+#[allow(dead_code)]
 impl Theme {
+    // 6-step neutral graphite surface ramp (darkest recessed -> lightest control hover).
+    pub fn well() -> Color {
+        Color::srgb(11, 12, 14, 1.0) // #0B0C0E
+    }
+    pub fn lane() -> Color {
+        Color::srgb(17, 18, 20, 1.0) // #111214
+    }
+    pub fn panel() -> Color {
+        Color::srgb(23, 24, 27, 1.0) // #17181B
+    }
+    pub fn raised() -> Color {
+        Color::srgb(29, 31, 35, 1.0) // #1D1F23
+    }
+    pub fn control() -> Color {
+        Color::srgb(38, 40, 45, 1.0) // #26282D
+    }
+    pub fn control_hover() -> Color {
+        Color::srgb(50, 53, 59, 1.0) // #32353B
+    }
+
+    // 3 white-alpha hairline strengths.
+    pub fn line() -> Color {
+        Color::srgb(255, 255, 255, 0.055)
+    }
+    pub fn line2() -> Color {
+        Color::srgb(255, 255, 255, 0.10)
+    }
+    pub fn line3() -> Color {
+        Color::srgb(255, 255, 255, 0.17)
+    }
+
+    // 4 neutral text tiers.
+    pub fn text_primary() -> Color {
+        Color::srgb(236, 237, 239, 1.0) // #ECEDEF
+    }
+    pub fn text_secondary() -> Color {
+        Color::srgb(162, 166, 175, 1.0) // #A2A6AF
+    }
+    pub fn text_tertiary() -> Color {
+        Color::srgb(107, 111, 121, 1.0) // #6B6F79
+    }
+    pub fn text_disabled() -> Color {
+        Color::srgb(68, 71, 78, 1.0) // #44474E
+    }
+
+    // One cool accent for time (playhead, loop, engaged transport toggles) + warm states.
+    pub fn accent() -> Color {
+        Color::srgb(98, 200, 245, 1.0) // #62C8F5 (Ice)
+    }
+    pub fn accent_ink() -> Color {
+        Color::srgb(7, 16, 21, 1.0) // #071015
+    }
+    pub fn solo() -> Color {
+        Color::srgb(242, 199, 68, 1.0) // #F2C744
+    }
+    pub fn solo_ink() -> Color {
+        Color::srgb(28, 22, 0, 1.0) // #1C1600
+    }
+    pub fn rec() -> Color {
+        Color::srgb(242, 69, 61, 1.0) // #F2453D
+    }
+    pub fn hot() -> Color {
+        Color::srgb(242, 169, 59, 1.0) // #F2A93B
+    }
+
+    // Semantic role accessors mapped onto the core tokens.
     pub fn header_bg() -> Color {
-        Color::srgb(26, 29, 36, 1.0)
+        Self::panel()
     }
     pub fn panel_divider() -> Color {
-        Color::srgb(52, 58, 70, 1.0)
+        Self::line2()
     }
     pub fn label_muted() -> Color {
-        Color::srgb(126, 136, 156, 1.0)
+        Self::text_tertiary()
     }
     pub fn label_subtle() -> Color {
-        Color::srgb(104, 114, 134, 1.0)
+        Self::text_disabled()
     }
     pub fn card_bg() -> Color {
-        Color::srgb(32, 36, 44, 1.0)
+        Self::raised()
     }
     pub fn card_border() -> Color {
-        Color::srgb(44, 49, 60, 1.0)
+        Self::line()
     }
     pub fn pill_idle() -> Color {
-        Color::srgb(44, 49, 60, 1.0)
+        Self::control()
     }
     pub fn pill_hover() -> Color {
-        Color::srgb(60, 67, 82, 1.0)
+        Self::control_hover()
     }
     pub fn pill_active() -> Color {
-        Color::srgb(76, 84, 102, 1.0)
+        Self::raised()
     }
     pub fn ruler_bg() -> Color {
-        Color::srgb(28, 31, 38, 1.0)
+        Self::panel()
     }
     pub fn ruler_label() -> Color {
-        Color::srgb(156, 166, 186, 0.90)
+        Self::text_secondary()
     }
     pub fn playhead() -> Color {
-        Color::srgb(245, 118, 86, 1.0)
+        Self::accent()
     }
     pub fn insert_marker() -> Color {
-        Color::srgb(228, 236, 252, 0.88)
-    }
-    pub fn lane_even() -> Color {
-        Color::srgb(22, 24, 29, 1.0)
-    }
-    pub fn lane_odd() -> Color {
-        Color::srgb(25, 28, 34, 1.0)
+        Self::text_primary().with_alpha(0.60)
     }
     pub fn lane_divider() -> Color {
-        Color::srgb(38, 42, 51, 1.0)
-    }
-    pub fn bar_band_tint() -> Color {
-        Color::srgb(255, 255, 255, 0.022)
+        Self::line()
     }
     pub fn grid_major() -> Color {
-        Color::srgb(72, 79, 94, 0.85)
+        Self::line2()
     }
     pub fn grid_beat() -> Color {
-        Color::srgb(52, 57, 68, 0.65)
+        Self::line()
     }
     pub fn grid_sub() -> Color {
-        Color::srgb(44, 48, 58, 0.45)
+        Color::srgb(255, 255, 255, 0.03)
     }
     pub fn clip_selected_border() -> Color {
-        Color::srgb(245, 248, 255, 0.95)
+        Self::text_primary()
     }
     pub fn loop_active() -> Color {
-        Color::srgb(238, 176, 62, 0.88)
+        Self::accent()
     }
     pub fn loop_active_hover() -> Color {
-        Color::srgb(248, 196, 86, 0.98)
+        Self::accent().mix_oklab(Color::WHITE, 0.14)
     }
     pub fn loop_inactive() -> Color {
-        Color::srgb(94, 104, 124, 0.42)
+        Self::text_disabled()
     }
     pub fn loop_inactive_hover() -> Color {
-        Color::srgb(126, 138, 162, 0.62)
+        Self::text_tertiary()
     }
     pub fn loop_region_tint() -> Color {
-        Color::srgb(238, 176, 62, 0.055)
+        Self::accent().with_alpha(0.06)
     }
     pub fn loop_boundary() -> Color {
-        Color::srgb(238, 176, 62, 0.48)
+        Self::accent().with_alpha(0.45)
     }
 }
 

@@ -57,28 +57,28 @@ fn track_header_card<'a>(
 
     let (mute_bg, mute_hover, mute_fg) = if track.muted {
         (
-            Color::srgb(225, 165, 58, 0.92),
-            Color::srgb(240, 182, 74, 1.0),
-            Color::srgb(20, 22, 27, 1.0),
+            Theme::text_primary(),
+            Color::WHITE,
+            Theme::panel(),
         )
     } else {
-        (pill_idle, pill_hover, Color::srgb(172, 180, 196, 1.0))
+        (pill_idle, pill_hover, Theme::text_secondary())
     };
 
     let (solo_bg, solo_hover, solo_fg) = if track.soloed {
         (
-            Color::srgb(74, 178, 238, 0.92),
-            Color::srgb(96, 194, 248, 1.0),
-            Color::srgb(20, 22, 27, 1.0),
+            Theme::solo(),
+            Theme::solo().mix_oklab(Color::WHITE, 0.14),
+            Theme::solo_ink(),
         )
     } else {
-        (pill_idle, pill_hover, Color::srgb(172, 180, 196, 1.0))
+        (pill_idle, pill_hover, Theme::text_secondary())
     };
 
     let name_color = if audible {
-        Color::srgb(224, 230, 240, 1.0)
+        Theme::text_primary()
     } else {
-        Color::srgb(112, 120, 136, 1.0)
+        Theme::text_tertiary()
     };
     let accent_alpha = if audible { 0.95 } else { 0.30 };
     let gain_alpha: f32 = if audible { 0.68 } else { 0.22 };

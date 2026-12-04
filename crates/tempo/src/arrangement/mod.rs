@@ -8,7 +8,7 @@ use crate::transport::build_transport_bar;
 use crate::ui::{Align, Div, ElementId, div, text};
 
 use ruler::ruler_canvas;
-use theme::Theme;
+pub(crate) use theme::Theme;
 use timeline::timeline_canvas;
 use track_headers::track_header_column;
 
@@ -48,7 +48,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                         .p_xy(10.0, 0.0)
                         .align_items(Align::Center)
                         .bg(Theme::header_bg())
-                        .child(text("TRACKS").size(10.0).color(Theme::label_muted()))
+                        .child(text("Tracks").size(11.0).color(Theme::label_muted()))
                         .child(div().grow())
                         .child(
                             text(format!("{}", project.tracks.len()))

@@ -32,6 +32,42 @@ impl ColorRgb {
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
     }
+
+    /// Convert an OKLCH color (`l` in 0..=1, `c` >= 0, `h_deg` in degrees) to clamped 8-bit sRGB.
+    pub fn from_oklch(l: f32, c: f32, h_deg: f32) -> Self {
+        let h = h_deg.to_radians();
+        let a = c * h.cos();
+        let b = c * h.sin();
+        let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+        let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+        let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+        let lv = l_ * l_ * l_;
+        let mv = m_ * m_ * m_;
+        let sv = s_ * s_ * s_;
+        let r = 4.076_741_7 * lv - 3.307_711_6 * mv + 0.230_969_94 * sv;
+        let g = -1.268_438 * lv + 2.609_757_4 * mv - 0.341_319_38 * sv;
+        let b_rgb = -0.004_196_086_3 * lv - 0.703_418_6 * mv + 1.707_614_7 * sv;
+        Self {
+            r: linear_to_srgb_u8(r),
+            g: linear_to_srgb_u8(g),
+            b: linear_to_srgb_u8(b_rgb),
+        }
+    }
+
+    /// Uniform-lightness track hue from the 12-step OKLCH palette (L = 0.75, C = 0.13).
+    pub fn track_hue(h_deg: f32) -> Self {
+        Self::from_oklch(0.75, 0.13, h_deg)
+    }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round() as u8
 }
 
 #[derive(Clone, Debug)]
@@ -111,16 +147,16 @@ impl Project {
         let mut p = Self::empty(120.0);
 
         let track_defs = [
-            ("Kick",       ColorRgb::new(235, 97, 82),  false, 0.78),
-            ("Snare",      ColorRgb::new(242, 158, 68), false, 0.70),
-            ("Hi-Hats",    ColorRgb::new(236, 204, 78), false, 0.56),
-            ("808 Bass",   ColorRgb::new(198, 92, 232), false, 0.84),
-            ("Rhodes",     ColorRgb::new(74, 178, 238), false, 0.64),
-            ("Lead",       ColorRgb::new(76, 206, 152), false, 0.62),
-            ("Vocal Chop", ColorRgb::new(232, 114, 168), false, 0.58),
-            ("Texture",    ColorRgb::new(138, 152, 174), true,  0.45),
-            ("Pad",        ColorRgb::new(108, 140, 235), false, 0.60),
-            ("Perc",       ColorRgb::new(164, 204, 88),  false, 0.66),
+            ("Kick",       ColorRgb::track_hue(25.0),  false, 0.78),
+            ("Snare",      ColorRgb::track_hue(55.0),  false, 0.70),
+            ("Hi-Hats",    ColorRgb::track_hue(85.0),  false, 0.56),
+            ("808 Bass",   ColorRgb::track_hue(305.0), false, 0.84),
+            ("Rhodes",     ColorRgb::track_hue(245.0), false, 0.64),
+            ("Lead",       ColorRgb::track_hue(155.0), false, 0.62),
+            ("Vocal Chop", ColorRgb::track_hue(335.0), false, 0.58),
+            ("Texture",    ColorRgb::track_hue(185.0), true,  0.45),
+            ("Pad",        ColorRgb::track_hue(275.0), false, 0.60),
+            ("Perc",       ColorRgb::track_hue(120.0), false, 0.66),
         ];
 
         let mut track_ids = Vec::with_capacity(track_defs.len());

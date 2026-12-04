@@ -9,9 +9,21 @@ use crate::quad::{ClipRect, Color};
 use crate::ui::{CursorHint, Element, ElementId, Rect, canvas};
 use crate::viewport::{GridLevels, Viewport};
 
-const CLIP_PAD_Y: f32 = 4.0;
+const CLIP_PAD_Y: f32 = 3.0;
 const CLIP_HEADER_H: f32 = 16.0;
+const CLIP_HEADER_MIN_TRACK_H: f32 = 40.0;
 const MAX_TRIM_HANDLE_W: f32 = 7.0;
+
+fn display_clip_name(name: &str) -> &str {
+    for ext in [".wav", ".mp3", ".flac", ".ogg", ".aif", ".aiff"] {
+        if name.len() > ext.len()
+            && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
 
 fn clip_header_id(clip_id: ClipId) -> ElementId {
     ElementId::new(("clip_header", clip_id))
@@ -101,7 +113,11 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                 };
 
                 let cid = item.id;
-                let header_h = CLIP_HEADER_H.min(rect.h);
+                let header_h = if vp.track_height >= CLIP_HEADER_MIN_TRACK_H {
+                    CLIP_HEADER_H.min(rect.h)
+                } else {
+                    rect.h
+                };
                 let body_h = (rect.h - header_h).max(0.0);
 
                 // Lower waveform body: clicking selects the clip and places the insert marker inside it.
@@ -314,18 +330,13 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
             let clip = cx.current_clip();
             let any_solo = project.any_solo();
 
-            // 1. Track lanes.
+            // 1. Uniform lane surface + horizontal track dividers.
+            cx.rect(bounds.x, bounds.y, bounds.w, bounds.h, Theme::lane());
             for idx in 0..project.tracks.len() {
                 let y = bounds.y + vp.track_local_y(idx);
                 if y + vp.track_height < bounds.y || y > bounds.bottom() {
                     continue;
                 }
-                let bg = if idx % 2 == 0 {
-                    Theme::lane_even()
-                } else {
-                    Theme::lane_odd()
-                };
-                cx.rect(bounds.x, y, bounds.w, vp.track_height, bg);
                 cx.rect(
                     bounds.x,
                     snap_px(y + vp.track_height - px1, scale),
@@ -335,21 +346,9 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                 );
             }
 
-            // 2. Alternating 4-bar phrase tinting.
+            // 2. Adaptive vertical musical grid lines (drawn under clips).
             let (vis_start, vis_end) = vp.visible_beats(bounds.w);
             let grid = GridLevels::for_zoom(vp.px_per_beat);
-            let phrase_beats = grid.major_step * 4.0;
-            let first_phrase = (vis_start / phrase_beats).floor() as i64;
-            let last_phrase = (vis_end / phrase_beats).ceil() as i64;
-            for p in first_phrase..=last_phrase {
-                if p % 2 != 0 {
-                    let x0 = bounds.x + vp.beat_to_local_x(p as f64 * phrase_beats);
-                    let x1 = bounds.x + vp.beat_to_local_x((p + 1) as f64 * phrase_beats);
-                    cx.rect(x0, bounds.y, x1 - x0, bounds.h, Theme::bar_band_tint());
-                }
-            }
-
-            // 3. Adaptive vertical musical grid lines.
             if let Some((sub_step, alpha)) = grid.sub_step {
                 let col = Theme::grid_sub().with_alpha(Theme::grid_sub().a * alpha);
                 let start_i = (vis_start / sub_step).floor() as i64;
@@ -380,20 +379,27 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                 cx.rect(x, bounds.y, px1, bounds.h, Theme::grid_major());
             }
 
-            // 3b. Active loop region shading & boundary hairlines.
-            if project.loop_region.enabled && project.loop_region.end > project.loop_region.start {
+            // 3. Active loop region subtle lane tint (under clips; boundary lines drawn after clips).
+            let loop_span = if project.loop_region.enabled
+                && project.loop_region.end > project.loop_region.start
+            {
                 let lx0 = bounds.x + vp.beat_to_local_x(project.loop_region.start.to_beats());
                 let lx1 = bounds.x + vp.beat_to_local_x(project.loop_region.end.to_beats());
                 if lx1 > bounds.x && lx0 < bounds.right() {
                     let x0 = lx0.max(bounds.x);
                     let x1 = lx1.min(bounds.right());
                     cx.rect(x0, bounds.y, x1 - x0, bounds.h, Theme::loop_region_tint());
-                    cx.rect(snap_px(lx0, scale), bounds.y, px1, bounds.h, Theme::loop_boundary());
-                    cx.rect(snap_px(lx1, scale), bounds.y, px1, bounds.h, Theme::loop_boundary());
+                    Some((lx0, lx1))
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
 
-            // 4. Clips (painted in exact front-to-back order: body -> header -> title -> waveform -> trim edge).
+            // 4. Clips using OKLab tint recipe (preserved 16px header strip for drag vs. IBeam).
+            let lane_bg = Theme::lane();
+            let show_header = vp.track_height >= CLIP_HEADER_MIN_TRACK_H;
             for item in &project.clips {
                 let Some(track_idx) = project.track_index(item.track_id) else {
                     continue;
@@ -402,7 +408,7 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                     continue;
                 };
                 let track = &project.tracks[track_idx];
-                let track_color = color_from_rgb(track.color, 1.0);
+                let raw_hue = color_from_rgb(track.color, 1.0);
                 let (x0, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
 
                 let cid = item.id;
@@ -422,32 +428,42 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                     || trim_right_hot;
                 let audible = track.is_audible(any_solo);
 
-                let body_alpha = if !audible {
-                    0.12
+                // Desaturate muted tracks heavily toward neutral graphite so audible audio leads.
+                let hue = if audible {
+                    raw_hue
+                } else {
+                    raw_hue.mix_oklab(Theme::text_tertiary(), 0.88)
+                };
+
+                let fill_ratio = if !audible {
+                    if selected {
+                        0.20
+                    } else {
+                        0.12
+                    }
                 } else if selected {
                     0.38
                 } else if hovered {
-                    0.32
+                    0.29
                 } else {
-                    0.24
+                    0.21
                 };
-                let header_alpha = if !audible {
-                    0.26
-                } else if selected || header_hot {
-                    0.98
-                } else if hovered {
-                    0.88
-                } else {
-                    0.80
-                };
-                let (border_width, border_color) = if selected {
-                    (1.5, Theme::clip_selected_border())
-                } else if hovered {
-                    (1.0, track_color.with_alpha(0.95))
+                let body_fill = lane_bg.mix_oklab(hue, fill_ratio);
+
+                let border_color = if selected {
+                    Theme::clip_selected_border()
                 } else if !audible {
-                    (1.0, track_color.with_alpha(0.28))
+                    lane_bg.mix_oklab(hue, 0.26)
+                } else if hovered {
+                    lane_bg.mix_oklab(hue, 0.56)
                 } else {
-                    (1.0, track_color.with_alpha(0.55))
+                    lane_bg.mix_oklab(hue, 0.42)
+                };
+
+                let ink = if audible {
+                    hue.mix_oklab(Color::WHITE, 0.18)
+                } else {
+                    Theme::text_secondary().with_alpha(0.55)
                 };
 
                 cx.rounded_rect(
@@ -455,60 +471,80 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                     y,
                     (w - 1.0).max(1.0),
                     h,
-                    5.0,
-                    track_color.with_alpha(body_alpha),
-                    border_width,
+                    4.0,
+                    body_fill,
+                    1.0,
                     border_color,
                 );
 
-                let header_clip_inner =
-                    ClipRect::new(x0 + 1.5, y, (w - 3.0).max(0.0), CLIP_HEADER_H).intersect(clip);
-                if !header_clip_inner.is_empty() {
-                    cx.rounded_rect_clipped(
-                        x0 + 1.5,
-                        y + 1.0,
-                        (w - 3.0).max(0.0),
-                        CLIP_HEADER_H + 4.0,
-                        4.0,
-                        track_color.with_alpha(header_alpha),
-                        0.0,
-                        Color::TRANSPARENT,
-                        header_clip_inner,
-                    );
+                // Subtle tinted header strip preserving drag-to-move affordance without a loud block.
+                let header_h = if show_header { CLIP_HEADER_H } else { 0.0 };
+                if show_header {
+                    let header_ratio = if !audible {
+                        if selected { 0.28 } else { 0.18 }
+                    } else if selected {
+                        0.48
+                    } else if header_hot {
+                        0.40
+                    } else if hovered {
+                        0.35
+                    } else {
+                        0.29
+                    };
+                    let header_fill = lane_bg.mix_oklab(hue, header_ratio);
+                    let header_clip_inner =
+                        ClipRect::new(x0 + 1.5, y + 1.0, (w - 3.0).max(0.0), CLIP_HEADER_H - 1.0)
+                            .intersect(clip);
+                    if !header_clip_inner.is_empty() {
+                        cx.rounded_rect_clipped(
+                            x0 + 1.5,
+                            y + 1.0,
+                            (w - 3.0).max(0.0),
+                            CLIP_HEADER_H + 4.0,
+                            3.0,
+                            header_fill,
+                            0.0,
+                            Color::TRANSPARENT,
+                            header_clip_inner,
+                        );
+                        cx.rect(
+                            x0 + 1.5,
+                            snap_px(y + CLIP_HEADER_H - px1, scale),
+                            (w - 3.0).max(0.0),
+                            px1,
+                            border_color.with_alpha(if selected { 0.35 } else { 0.55 }),
+                        );
 
-                    if w > 18.0 {
-                        let title_color = if audible {
-                            Color::srgb(16, 18, 24, 0.95)
-                        } else {
-                            Color::srgb(190, 198, 212, 0.65)
-                        };
-                        let text_clip =
-                            ClipRect::new(x0 + 5.0, y, (w - 9.0).max(0.0), CLIP_HEADER_H)
-                                .intersect(clip);
-                        if !text_clip.is_empty() {
-                            cx.draw_text_clipped(
-                                x0 + 5.0,
-                                y + 1.5,
-                                &item.name,
-                                10.5,
-                                title_color,
-                                text_clip,
-                            );
+                        if w > 18.0 {
+                            let label = display_clip_name(&item.name);
+                            let text_clip =
+                                ClipRect::new(x0 + 6.0, y, (w - 10.0).max(0.0), CLIP_HEADER_H)
+                                    .intersect(clip);
+                            if !text_clip.is_empty() {
+                                cx.draw_text_clipped(
+                                    x0 + 6.0,
+                                    y + 1.5,
+                                    label,
+                                    10.5,
+                                    ink,
+                                    text_clip,
+                                );
+                            }
                         }
                     }
                 }
 
                 // Center baseline + GPU mipmap waveform aligned exactly to clip start `x0`
                 // while visually clipped inside the 2px inner padding.
-                let body_y = y + CLIP_HEADER_H + 2.0;
-                let body_h = (h - CLIP_HEADER_H - 4.0).max(0.0);
+                let body_y = y + header_h + 1.0;
+                let body_h = (h - header_h - 3.0).max(0.0);
                 let center_y = snap_px(body_y + body_h * 0.5, scale);
                 cx.rect(
                     x0 + 2.0,
                     center_y,
                     (w - 4.0).max(0.0),
                     px1,
-                    track_color.with_alpha(if audible { 0.22 } else { 0.10 }),
+                    ink.with_alpha(if audible { 0.14 } else { 0.08 }),
                 );
 
                 if let Some(asset_id) = item.asset_id {
@@ -519,16 +555,6 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                             let samples_per_beat =
                                 asset.sample_rate as f64 * (60.0 / project.tempo.bpm);
                             let spp_logical = (samples_per_beat / vp.px_per_beat as f64) as f32;
-                            let wf_color = if audible {
-                                Color::srgb(
-                                    ((track.color.r as u16 + 255) / 2) as u8,
-                                    ((track.color.g as u16 + 255) / 2) as u8,
-                                    ((track.color.b as u16 + 255) / 2) as u8,
-                                    0.88,
-                                )
-                            } else {
-                                Color::srgb(160, 168, 184, 0.35)
-                            };
                             cx.draw_waveform(
                                 asset_id,
                                 Arc::clone(asset),
@@ -536,7 +562,7 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                                 body_y,
                                 w,
                                 body_h,
-                                wf_color,
+                                ink,
                                 wf_clip,
                                 item.source_offset_samples as f64,
                                 spp_logical,
@@ -546,30 +572,39 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                     }
                 }
 
-                if trim_left_hot {
-                    cx.rounded_rect(
-                        x0 + 1.5,
-                        y + 4.0,
-                        2.5,
-                        h - 8.0,
-                        1.5,
-                        Theme::clip_selected_border(),
-                        0.0,
-                        Color::TRANSPARENT,
-                    );
+                // Hover trim handles: show 4px ink bars at both edges on clip hover; brighten active edge.
+                if hovered && w > 12.0 {
+                    let left_col = if trim_left_hot {
+                        Theme::text_primary()
+                    } else {
+                        ink.with_alpha(0.55)
+                    };
+                    let right_col = if trim_right_hot {
+                        Theme::text_primary()
+                    } else {
+                        ink.with_alpha(0.55)
+                    };
+                    cx.rect(x0 + 1.0, y + 1.0, 3.0, (h - 2.0).max(0.0), left_col);
+                    cx.rect(x0 + w - 4.0, y + 1.0, 3.0, (h - 2.0).max(0.0), right_col);
                 }
-                if trim_right_hot {
-                    cx.rounded_rect(
-                        x0 + w - 4.0,
-                        y + 4.0,
-                        2.5,
-                        h - 8.0,
-                        1.5,
-                        Theme::clip_selected_border(),
-                        0.0,
-                        Color::TRANSPARENT,
-                    );
-                }
+            }
+
+            // 4b. Active loop 1px side borders over lanes.
+            if let Some((lx0, lx1)) = loop_span {
+                cx.rect(
+                    snap_px(lx0, scale),
+                    bounds.y,
+                    px1,
+                    bounds.h,
+                    Theme::loop_boundary(),
+                );
+                cx.rect(
+                    snap_px(lx1, scale),
+                    bounds.y,
+                    px1,
+                    bounds.h,
+                    Theme::loop_boundary(),
+                );
             }
 
             // 5. Stationary insert marker + live playhead line (always on top of clips & waveforms).

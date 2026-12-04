@@ -428,9 +428,9 @@ impl GpuState {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.011,
-                            g: 0.013,
-                            b: 0.017,
+                            r: 0.0056,
+                            g: 0.0060,
+                            b: 0.0070,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,

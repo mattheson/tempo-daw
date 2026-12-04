@@ -2,6 +2,7 @@ use tempo_engine::MeterReading;
 use tempo_model::Command;
 
 use crate::app::{AppState, BounceStatus};
+use crate::arrangement::Theme;
 use crate::quad::Color;
 use crate::ui::{Align, CursorHint, Div, ElementId, PaintCx, Rect, canvas, div, text};
 
@@ -209,45 +210,38 @@ fn bpm_control_id() -> ElementId {
 
 /// Top transport bar with playback controls, live Bar.Beat.16th readout, draggable BPM, and master meter.
 pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
-    let bar_bg = Color::srgb(24, 27, 34, 1.0);
-    let slot_bg = Color::srgb(15, 17, 22, 1.0);
-    let slot_border = Color::srgb(44, 49, 60, 1.0);
-    let btn_idle = Color::srgb(42, 47, 58, 1.0);
-    let btn_hover = Color::srgb(58, 65, 80, 1.0);
-    let btn_active = Color::srgb(74, 82, 100, 1.0);
+    let bar_bg = Theme::raised();
+    let slot_bg = Theme::well();
+    let slot_border = Theme::line();
+    let btn_idle = Theme::control();
+    let btn_hover = Theme::control_hover();
+    let btn_active = Theme::raised();
+    let accent = Theme::accent();
+    let accent_hover = accent.mix_oklab(Color::WHITE, 0.14);
+    let accent_ink = Theme::accent_ink();
 
     let playing = app.is_playing();
     let project = app.project();
     let looping = project.loop_region.enabled;
     let (bar, beat, sixteenth) = app.playhead().bar_beat_sixteenth();
     let pos_label = format!("{bar}.{beat}.{sixteenth}");
-    let bpm_label = format!("{:.1} BPM", project.tempo.bpm);
+    let bpm_label = format!("{:.1} bpm", project.tempo.bpm);
     let master_meter = app.master_meter();
     let clipped = app.master_clipped();
     let (export_label, export_bg, export_hover, export_fg) = match app.bounce_status() {
-        BounceStatus::Idle => (
-            "EXPORT",
-            btn_idle,
-            btn_hover,
-            Color::srgb(196, 204, 220, 1.0),
-        ),
+        BounceStatus::Idle => ("Export", btn_idle, btn_hover, Theme::text_secondary()),
         BounceStatus::Running => (
-            "BOUNCING",
-            Color::srgb(238, 176, 62, 0.92),
-            Color::srgb(248, 192, 82, 1.0),
-            Color::srgb(16, 20, 24, 1.0),
+            "Bouncing",
+            Theme::hot(),
+            Theme::hot().mix_oklab(Color::WHITE, 0.14),
+            Theme::solo_ink(),
         ),
-        BounceStatus::Finished { .. } => (
-            "SAVED",
-            Color::srgb(74, 204, 148, 0.94),
-            Color::srgb(96, 220, 166, 1.0),
-            Color::srgb(16, 20, 24, 1.0),
-        ),
+        BounceStatus::Finished { .. } => ("Saved", accent, accent_hover, accent_ink),
         BounceStatus::Failed { .. } => (
-            "ERR",
-            Color::srgb(235, 68, 68, 0.92),
-            Color::srgb(248, 88, 88, 1.0),
-            Color::srgb(16, 20, 24, 1.0),
+            "Error",
+            Theme::rec(),
+            Theme::rec().mix_oklab(Color::WHITE, 0.14),
+            Color::WHITE,
         ),
     };
 
@@ -260,11 +254,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         .gap(10.0)
         .bg(bar_bg)
         // Brand label.
-        .child(
-            text("TEMPO")
-                .size(12.0)
-                .color(Color::srgb(206, 214, 228, 1.0)),
-        )
+        .child(text("Tempo").size(12.5).color(Theme::text_primary()))
         // Return-to-zero button.
         .child(
             div()
@@ -279,11 +269,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 .on_click(|app: &mut AppState| {
                     app.return_to_zero();
                 })
-                .child(
-                    text("|<")
-                        .size(10.5)
-                        .color(Color::srgb(196, 204, 220, 1.0)),
-                ),
+                .child(text("|<").size(10.5).color(Theme::text_secondary())),
         )
         // Play / Stop toggle button.
         .child(
@@ -292,28 +278,20 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 .size(54.0, 24.0)
                 .center()
                 .rounded(5.0)
-                .bg(if playing {
-                    Color::srgb(74, 204, 148, 0.94)
-                } else {
-                    btn_idle
-                })
-                .hover_bg(if playing {
-                    Color::srgb(96, 220, 166, 1.0)
-                } else {
-                    btn_hover
-                })
+                .bg(if playing { accent } else { btn_idle })
+                .hover_bg(if playing { accent_hover } else { btn_hover })
                 .active_bg(btn_active)
                 .id("transport_play")
                 .on_click(|app: &mut AppState| {
                     app.toggle_playback();
                 })
                 .child(
-                    text(if playing { "STOP" } else { "PLAY" })
-                        .size(10.5)
+                    text(if playing { "Stop" } else { "Play" })
+                        .size(11.0)
                         .color(if playing {
-                            Color::srgb(16, 20, 24, 1.0)
+                            accent_ink
                         } else {
-                            Color::srgb(208, 216, 230, 1.0)
+                            Theme::text_primary()
                         }),
                 ),
         )
@@ -324,28 +302,20 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 .size(48.0, 24.0)
                 .center()
                 .rounded(5.0)
-                .bg(if looping {
-                    Color::srgb(238, 176, 62, 0.92)
-                } else {
-                    btn_idle
-                })
-                .hover_bg(if looping {
-                    Color::srgb(248, 192, 82, 1.0)
-                } else {
-                    btn_hover
-                })
+                .bg(if looping { accent } else { btn_idle })
+                .hover_bg(if looping { accent_hover } else { btn_hover })
                 .active_bg(btn_active)
                 .id("transport_loop")
                 .on_click(|app: &mut AppState| {
                     app.toggle_loop();
                 })
                 .child(
-                    text("LOOP")
-                        .size(10.0)
+                    text("Loop")
+                        .size(11.0)
                         .color(if looping {
-                            Color::srgb(16, 20, 24, 1.0)
+                            accent_ink
                         } else {
-                            Color::srgb(196, 204, 220, 1.0)
+                            Theme::text_secondary()
                         }),
                 ),
         )
@@ -358,11 +328,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 .rounded(5.0)
                 .bg(slot_bg)
                 .border(1.0, slot_border)
-                .child(
-                    text(pos_label)
-                        .size(11.5)
-                        .color(Color::srgb(228, 234, 244, 1.0)),
-                ),
+                .child(text(pos_label).size(12.0).color(Theme::text_primary())),
         )
         // Draggable / scrollable BPM readout.
         .child(
@@ -412,15 +378,19 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                                 bounds.w,
                                 bounds.h,
                                 4.0,
-                                Color::srgb(255, 255, 255, 0.05),
+                                Color::srgb(255, 255, 255, 0.04),
                                 1.0,
-                                Color::srgb(96, 112, 144, 0.7),
+                                if cx.is_active(id) {
+                                    Theme::accent()
+                                } else {
+                                    Theme::line2()
+                                },
                             );
                         }
                         let color = if cx.is_active(id) {
-                            Color::srgb(122, 206, 255, 1.0)
+                            Theme::accent()
                         } else {
-                            Color::srgb(212, 220, 234, 1.0)
+                            Theme::text_primary()
                         };
                         let (tw, th) = cx.fonts.measure_text(&bpm_label, 11.5, cx.scale_factor);
                         let tx = bounds.x + (bounds.w - tw) * 0.5;
@@ -452,11 +422,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 .row()
                 .align_items(Align::Center)
                 .gap(6.0)
-                .child(
-                    text("OUT")
-                        .size(10.0)
-                        .color(Color::srgb(126, 136, 156, 1.0)),
-                )
+                .child(text("Out").size(10.5).color(Theme::text_tertiary()))
                 .child(
                     div().size(124.0, 16.0).child(canvas(
                         |_bounds, _cx| {},
@@ -472,26 +438,26 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                         .center()
                         .rounded(3.0)
                         .bg(if clipped {
-                            Color::srgb(235, 68, 68, 0.95)
+                            Theme::rec()
                         } else {
-                            Color::srgb(30, 34, 42, 1.0)
+                            Theme::panel()
                         })
                         .hover_bg(if clipped {
-                            Color::srgb(248, 88, 88, 1.0)
+                            Theme::rec().mix_oklab(Color::WHITE, 0.14)
                         } else {
-                            Color::srgb(42, 47, 58, 1.0)
+                            Theme::control()
                         })
                         .id("transport_clip_led")
                         .on_click(|app: &mut AppState| {
                             app.clear_master_clip();
                         })
                         .child(
-                            text("CLIP")
-                                .size(8.5)
+                            text("Clip")
+                                .size(9.5)
                                 .color(if clipped {
-                                    Color::srgb(18, 18, 22, 1.0)
+                                    Color::WHITE
                                 } else {
-                                    Color::srgb(96, 104, 120, 1.0)
+                                    Theme::text_disabled()
                                 }),
                         ),
                 ),

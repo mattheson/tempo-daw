@@ -444,6 +444,7 @@ impl<S> PrepaintCx<S> {
         self.handlers.entry(id).or_default().on_middle_drag = Some(Box::new(f));
     }
 
+    #[allow(dead_code)]
     pub fn on_click(&mut self, id: ElementId, f: impl FnMut(&mut S) + 'static) {
         self.handlers.entry(id).or_default().on_click = Some(Box::new(f));
     }

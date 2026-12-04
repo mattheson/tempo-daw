@@ -116,9 +116,6 @@ pub(crate) fn ruler_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a
                         enabled: None,
                     });
                 });
-                cx.on_click(body_id, |app: &mut AppState| {
-                    app.toggle_loop();
-                });
 
                 let handle_w = (lw * 0.25).min(LOOP_HANDLE_W).max(3.0);
                 let left_id = loop_left_id();
