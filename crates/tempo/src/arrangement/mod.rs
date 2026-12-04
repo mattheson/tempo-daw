@@ -67,7 +67,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
             div()
                 .row()
                 .grow()
-                .child(track_header_column(app))
+                .child(track_header_column(app, scale))
                 .child(div().w(px1).fill_h().bg(divider))
                 .child(timeline_canvas(app)),
         )

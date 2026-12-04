@@ -106,38 +106,89 @@ pub fn linear_to_meter_norm(linear: f32) -> f32 {
 #[inline]
 fn meter_zone_color(norm: f32, alpha: f32) -> Color {
     if norm >= 0.98 {
-        Color::srgb(242, 82, 82, alpha)
+        Theme::rec().with_alpha(alpha)
     } else if norm >= 0.84 {
-        Color::srgb(240, 184, 64, alpha)
+        Theme::hot().with_alpha(alpha)
     } else {
-        Color::srgb(68, 204, 138, alpha)
+        Theme::text_primary().with_alpha(alpha)
     }
 }
 
-/// Paint a compact vertical stereo meter (used inside track headers).
-pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterBallistics) {
-    let bg = Color::srgb(18, 20, 26, 1.0);
-    cx.rounded_rect(
-        bounds.x,
-        bounds.y,
-        bounds.w,
-        bounds.h,
-        3.0,
-        bg,
-        0.0,
-        Color::TRANSPARENT,
-    );
+/// Paint one vertical meter fill split across monochrome (<0.84), amber (0.84..0.98), and red (>=0.98) zones.
+fn paint_meter_bar_vertical(
+    cx: &mut PaintCx,
+    x: f32,
+    bottom: f32,
+    w: f32,
+    inner_h: f32,
+    level: f32,
+    alpha: f32,
+) {
+    if level <= 0.0 {
+        return;
+    }
+    let zones = [
+        (0.0_f32, 0.84_f32, Theme::text_primary().with_alpha(alpha)),
+        (0.84_f32, 0.98_f32, Theme::hot().with_alpha(alpha)),
+        (0.98_f32, 1.0_f32, Theme::rec().with_alpha(alpha)),
+    ];
+    for (z0, z1, col) in zones {
+        if level <= z0 {
+            break;
+        }
+        let top_n = level.min(z1);
+        let y0 = bottom - inner_h * top_n;
+        let y1 = bottom - inner_h * z0;
+        let seg_h = y1 - y0;
+        if seg_h > 0.0 {
+            cx.rect(x, y0, w, seg_h, col);
+        }
+    }
+}
 
-    let pad = 2.0;
-    let gap = 1.5;
-    let inner_h = (bounds.h - pad * 2.0).max(1.0);
-    let bar_w = ((bounds.w - pad * 2.0 - gap) * 0.5).max(1.5);
-    let bottom = bounds.y + pad + inner_h;
+/// Paint one horizontal meter fill split across monochrome (<0.84), amber (0.84..0.98), and red (>=0.98) zones.
+fn paint_meter_bar_horizontal(
+    cx: &mut PaintCx,
+    x0: f32,
+    y: f32,
+    inner_w: f32,
+    h: f32,
+    level: f32,
+    alpha: f32,
+) {
+    if level <= 0.0 {
+        return;
+    }
+    let zones = [
+        (0.0_f32, 0.84_f32, Theme::text_primary().with_alpha(alpha)),
+        (0.84_f32, 0.98_f32, Theme::hot().with_alpha(alpha)),
+        (0.98_f32, 1.0_f32, Theme::rec().with_alpha(alpha)),
+    ];
+    for (z0, z1, col) in zones {
+        if level <= z0 {
+            break;
+        }
+        let end_n = level.min(z1);
+        let sx = x0 + inner_w * z0;
+        let sw = inner_w * (end_n - z0);
+        if sw > 0.0 {
+            cx.rect(sx, y, sw, h, col);
+        }
+    }
+}
+
+/// Paint a compact monochrome vertical stereo meter (peak ghost + solid RMS + 1px hold line).
+pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterBallistics) {
+    let gap = 2.0;
+    let bar_w = ((bounds.w - gap) * 0.5).max(2.0);
+    let inner_h = bounds.h.max(1.0);
+    let bottom = bounds.y + inner_h;
+    let px1 = (1.0 / cx.scale_factor).max(1.0);
 
     let channels = [
-        (bounds.x + pad, meter.peak_l, meter.rms_l, meter.hold_l),
+        (bounds.x, meter.peak_l, meter.rms_l, meter.hold_l),
         (
-            bounds.x + pad + bar_w + gap,
+            bounds.x + bar_w + gap,
             meter.peak_r,
             meter.rms_r,
             meter.hold_r,
@@ -145,61 +196,66 @@ pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterB
     ];
 
     for (x, peak, rms, hold) in channels {
+        cx.rounded_rect(
+            x,
+            bounds.y,
+            bar_w,
+            inner_h,
+            1.5,
+            Theme::well(),
+            0.0,
+            Color::TRANSPARENT,
+        );
+
         let peak_n = linear_to_meter_norm(peak);
         let rms_n = linear_to_meter_norm(rms);
         let hold_n = linear_to_meter_norm(hold);
 
-        if peak_n > 0.0 {
-            let h = inner_h * peak_n;
-            cx.rect(x, bottom - h, bar_w, h, meter_zone_color(peak_n, 0.55));
-        }
-        if rms_n > 0.0 {
-            let h = inner_h * rms_n;
-            cx.rect(x, bottom - h, bar_w, h, meter_zone_color(rms_n, 0.95));
-        }
+        paint_meter_bar_vertical(cx, x, bottom, bar_w, inner_h, peak_n, 0.36);
+        paint_meter_bar_vertical(cx, x, bottom, bar_w, inner_h, rms_n, 1.0);
         if hold_n > 0.01 {
-            let y = (bottom - inner_h * hold_n).clamp(bounds.y + pad, bottom - 1.5);
-            cx.rect(x, y, bar_w, 1.5, meter_zone_color(hold_n, 1.0));
+            let y = (bottom - inner_h * hold_n).clamp(bounds.y, bottom - px1);
+            cx.rect(x, y, bar_w, px1, meter_zone_color(hold_n, 1.0));
         }
     }
 }
 
-/// Paint a horizontal stereo meter (used for the master output in the transport bar).
+/// Paint a slim monochrome horizontal stereo meter (used for the master output in the transport bar).
 pub fn paint_stereo_meter_horizontal(cx: &mut PaintCx, bounds: Rect, meter: MeterBallistics) {
-    let bg = Color::srgb(15, 17, 22, 1.0);
-    let border = Color::srgb(42, 47, 58, 1.0);
-    cx.rounded_rect(bounds.x, bounds.y, bounds.w, bounds.h, 4.0, bg, 1.0, border);
-
-    let pad = 3.0;
     let gap = 2.0;
-    let inner_w = (bounds.w - pad * 2.0).max(1.0);
-    let bar_h = ((bounds.h - pad * 2.0 - gap) * 0.5).max(2.0);
-    let x0 = bounds.x + pad;
+    let bar_h = 4.0_f32.min(((bounds.h - gap) * 0.5).max(2.0));
+    let total_h = bar_h * 2.0 + gap;
+    let y0 = bounds.y + (bounds.h - total_h) * 0.5;
+    let inner_w = bounds.w.max(1.0);
+    let x0 = bounds.x;
+    let px1 = (1.0 / cx.scale_factor).max(1.0);
 
     let channels = [
-        (bounds.y + pad, meter.peak_l, meter.rms_l, meter.hold_l),
-        (
-            bounds.y + pad + bar_h + gap,
-            meter.peak_r,
-            meter.rms_r,
-            meter.hold_r,
-        ),
+        (y0, meter.peak_l, meter.rms_l, meter.hold_l),
+        (y0 + bar_h + gap, meter.peak_r, meter.rms_r, meter.hold_r),
     ];
 
     for (y, peak, rms, hold) in channels {
+        cx.rounded_rect(
+            x0,
+            y,
+            inner_w,
+            bar_h,
+            1.5,
+            Theme::well(),
+            0.0,
+            Color::TRANSPARENT,
+        );
+
         let peak_n = linear_to_meter_norm(peak);
         let rms_n = linear_to_meter_norm(rms);
         let hold_n = linear_to_meter_norm(hold);
 
-        if peak_n > 0.0 {
-            cx.rect(x0, y, inner_w * peak_n, bar_h, meter_zone_color(peak_n, 0.50));
-        }
-        if rms_n > 0.0 {
-            cx.rect(x0, y, inner_w * rms_n, bar_h, meter_zone_color(rms_n, 0.95));
-        }
+        paint_meter_bar_horizontal(cx, x0, y, inner_w, bar_h, peak_n, 0.36);
+        paint_meter_bar_horizontal(cx, x0, y, inner_w, bar_h, rms_n, 1.0);
         if hold_n > 0.01 {
-            let hx = (x0 + inner_w * hold_n - 1.5).clamp(x0, x0 + inner_w - 1.5);
-            cx.rect(hx, y, 1.5, bar_h, meter_zone_color(hold_n, 1.0));
+            let hx = (x0 + inner_w * hold_n - px1).clamp(x0, x0 + inner_w - px1);
+            cx.rect(hx, y, px1, bar_h, meter_zone_color(hold_n, 1.0));
         }
     }
 }

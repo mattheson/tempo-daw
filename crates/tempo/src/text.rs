@@ -603,6 +603,8 @@ mod tests {
             let (w_zero, _) = fonts.measure_text("000.0", 14.0, mono, 2.0);
             let (w_one, _) = fonts.measure_text("111.1", 14.0, mono, 2.0);
             assert!((w_zero - w_one).abs() < 1e-4);
+            assert_ne!(fonts.font(mono).lookup_glyph_index('\u{2212}'), 0);
+            assert_ne!(fonts.font(mono).lookup_glyph_index('\u{221E}'), 0);
         }
     }
 }
