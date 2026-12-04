@@ -2104,6 +2104,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "fontdue",
+ "objc2-quartz-core 0.3.2",
  "pollster",
  "tempo-engine",
  "tempo-model",

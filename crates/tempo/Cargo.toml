@@ -11,3 +11,6 @@ tempo-engine = { path = "../tempo-engine" }
 tempo-model = { path = "../tempo-model" }
 wgpu = "30.0.2"
 winit = "0.30.13"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CAMetalLayer"] }

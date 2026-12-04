@@ -31,6 +31,7 @@ struct App {
     modifiers: ModifiersState,
     last_cursor: CursorHint,
     occluded: bool,
+    pending_resize_sync: bool,
 }
 
 impl App {
@@ -42,6 +43,7 @@ impl App {
             modifiers: ModifiersState::empty(),
             last_cursor: CursorHint::Default,
             occluded: false,
+            pending_resize_sync: false,
         }
     }
 
@@ -81,6 +83,7 @@ impl App {
     fn render_frame(&mut self) {
         self.state.flush_audio_sync();
         self.state.sync_from_audio();
+        let sync_present = std::mem::replace(&mut self.pending_resize_sync, false);
         let presented = {
             let Some(gpu) = self.gpu.as_mut() else {
                 return;
@@ -89,7 +92,7 @@ impl App {
             gpu.retain_waveform_assets(|id| project.asset(id).is_some());
             let scale = gpu.scale_factor();
             let mut root = build_arrangement_ui(&self.state, scale);
-            gpu.render(&mut root, &mut self.interaction)
+            gpu.render(&mut root, &mut self.interaction, sync_present)
         };
         if !presented {
             self.occluded = true;
@@ -161,6 +164,7 @@ impl ApplicationHandler for App {
                             .max(0.0)
                     });
                 self.state.on_resize(timeline_h);
+                self.pending_resize_sync = true;
             }
 
             WindowEvent::ScaleFactorChanged { .. } => {

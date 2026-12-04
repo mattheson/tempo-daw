@@ -218,6 +218,8 @@ impl GpuState {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
+        #[cfg(target_os = "macos")]
+        configure_macos_metal_layer(&surface);
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame_uniforms"),
@@ -279,26 +281,43 @@ impl GpuState {
         self.waveform_pipeline.retain_assets(keep);
     }
 
-    /// Render one UI frame. Returns `false` if the surface is occluded or unavailable.
+    /// Render one UI frame. When `sync_with_transaction` is true (during live resize on macOS),
+    /// synchronizes Metal presentation with AppKit's active CoreAnimation transaction for this frame only.
+    /// Returns `false` if the surface is occluded or unavailable.
     pub fn render<S>(
         &mut self,
         root: &mut impl Element<S>,
         interaction: &mut InteractionState<S>,
+        sync_with_transaction: bool,
     ) -> bool {
+        if sync_with_transaction {
+            set_macos_present_with_transaction(&self.surface, true);
+        }
+
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                if sync_with_transaction {
+                    set_macos_present_with_transaction(&self.surface, false);
+                }
                 self.surface.configure(&self.device, &self.config);
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return false,
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                if sync_with_transaction {
+                    set_macos_present_with_transaction(&self.surface, false);
+                }
+                return false;
+            }
         };
 
         let scale = self.scale_factor();
-        let (logical_w, logical_h) = self.logical_size();
+        // Derive logical viewport from the acquired drawable so uniforms always match the render target.
+        let logical_w = frame.texture.width() as f32 / scale;
+        let logical_h = frame.texture.height() as f32 / scale;
 
         let uniforms = FrameUniforms {
             logical_size: [logical_w.max(1.0), logical_h.max(1.0)],
@@ -386,6 +405,41 @@ impl GpuState {
 
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
+        if sync_with_transaction {
+            set_macos_present_with_transaction(&self.surface, false);
+        }
         true
     }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_metal_layer(surface: &wgpu::Surface<'_>) {
+    use objc2_quartz_core::{kCAGravityBottomLeft, kCAGravityTopLeft};
+
+    // SAFETY: Configure properties on the Metal surface's owning CAMetalLayer on the main thread.
+    if let Some(hal_surface) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
+        let layer = hal_surface.render_layer().lock();
+        // Anchor drawable contents to visual top-left instead of stretching when bounds change.
+        let gravity = if layer.contentsAreFlipped() {
+            unsafe { kCAGravityTopLeft }
+        } else {
+            unsafe { kCAGravityBottomLeft }
+        };
+        layer.setContentsGravity(gravity);
+    }
+}
+
+fn set_macos_present_with_transaction(surface: &wgpu::Surface<'_>, enabled: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: Toggled strictly on the main thread around a single resize frame's acquire/present.
+        if let Some(hal_surface) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
+            hal_surface
+                .render_layer()
+                .lock()
+                .setPresentsWithTransaction(enabled);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (surface, enabled);
 }
