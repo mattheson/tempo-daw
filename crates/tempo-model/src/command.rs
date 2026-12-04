@@ -19,8 +19,6 @@ pub enum Command {
         track_id: TrackId,
         gain: f32,
     },
-    SetPlayhead(Tick),
-    SetInsertMarker(Tick),
     SetTempo(f64),
     ToggleLoop,
     SetLoopRegion {
@@ -59,6 +57,46 @@ pub enum Command {
         split_at: Tick,
     },
     DeleteClip(ClipId),
+}
+
+/// How applying a `Command` must be synchronized with the real-time audio engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioSync {
+    None,
+    Snapshot,
+    SnapshotAndSeek,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandEffects {
+    pub undoable: bool,
+    pub audio_sync: AudioSync,
+}
+
+impl Command {
+    pub fn effects(&self) -> CommandEffects {
+        match self {
+            Command::ToggleTrackMute(_)
+            | Command::ToggleTrackSolo(_)
+            | Command::SetTrackGain { .. }
+            | Command::ToggleLoop
+            | Command::SetLoopRegion { .. }
+            | Command::AddAudioClip { .. }
+            | Command::MoveClip { .. }
+            | Command::TrimClipLeft { .. }
+            | Command::TrimClipRight { .. }
+            | Command::DuplicateClip { .. }
+            | Command::SplitClip { .. }
+            | Command::DeleteClip(_) => CommandEffects {
+                undoable: true,
+                audio_sync: AudioSync::Snapshot,
+            },
+            Command::SetTempo(_) => CommandEffects {
+                undoable: true,
+                audio_sync: AudioSync::SnapshotAndSeek,
+            },
+        }
+    }
 }
 
 /// Optional result returned when applying a `Command`.
@@ -102,22 +140,6 @@ impl Project {
                 } else {
                     CommandOutcome::NoOp
                 }
-            }
-            Command::SetPlayhead(tick) => {
-                let clamped = tick.max(Tick::ZERO);
-                if clamped == self.playhead {
-                    return CommandOutcome::NoOp;
-                }
-                self.playhead = clamped;
-                CommandOutcome::Applied
-            }
-            Command::SetInsertMarker(tick) => {
-                let clamped = tick.max(Tick::ZERO);
-                if clamped == self.insert_marker {
-                    return CommandOutcome::NoOp;
-                }
-                self.insert_marker = clamped;
-                CommandOutcome::Applied
             }
             Command::SetTempo(bpm) => {
                 if !bpm.is_finite() {
@@ -198,9 +220,7 @@ impl Project {
                     .and_then(|c| c.asset_id)
                     .and_then(|aid| self.asset(aid))
                     .map(|a| (a.sample_rate, a.frame_count() as u64));
-                let sample_rate = asset_info
-                    .map(|(sr, _)| sr)
-                    .unwrap_or(DEFAULT_SAMPLE_RATE);
+                let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
 
                 let Some(clip) = self.clip_mut(clip_id) else {
                     return CommandOutcome::NoOp;
@@ -221,7 +241,8 @@ impl Project {
                 };
                 let max_start = if let Some((_, total_frames)) = asset_info {
                     let remaining_from_anchor = total_frames.saturating_sub(base_offset);
-                    let max_right = base_start + tempo.samples_to_tick(remaining_from_anchor, sample_rate);
+                    let max_right =
+                        base_start + tempo.samples_to_tick(remaining_from_anchor, sample_rate);
                     max_start.min(max_right)
                 } else {
                     max_start
@@ -259,7 +280,11 @@ impl Project {
                     let remaining = asset
                         .frame_count()
                         .saturating_sub(c.source_offset_samples as usize);
-                    Some(tempo.samples_to_tick(remaining as u64, asset.sample_rate).max(Tick(1)))
+                    Some(
+                        tempo
+                            .samples_to_tick(remaining as u64, asset.sample_rate)
+                            .max(Tick(1)),
+                    )
                 });
                 let Some(clip) = self.clip_mut(clip_id) else {
                     return CommandOutcome::NoOp;
@@ -311,11 +336,10 @@ impl Project {
                     .asset_id
                     .and_then(|aid| self.asset(aid))
                     .map(|a| (a.sample_rate, a.frame_count() as u64));
-                let sample_rate = asset_info
-                    .map(|(sr, _)| sr)
-                    .unwrap_or(DEFAULT_SAMPLE_RATE);
+                let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
                 let delta_samples = self.tempo.tick_delta_to_samples(left_len, sample_rate);
-                let mut right_offset = (src.source_offset_samples as i64 + delta_samples).max(0) as u64;
+                let mut right_offset =
+                    (src.source_offset_samples as i64 + delta_samples).max(0) as u64;
                 if let Some((_, total_frames)) = asset_info {
                     right_offset = right_offset.min(total_frames);
                 }

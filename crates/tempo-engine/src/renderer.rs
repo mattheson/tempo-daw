@@ -127,6 +127,16 @@ impl AudioRenderer {
         self.transport.render_pos = sample;
     }
 
+    /// Configure the renderer for linear offline bounce starting at `start_sample` at unity gain.
+    pub fn start_offline(&mut self, start_sample: u64) {
+        self.transport.is_playing = true;
+        self.transport.playhead_samples = start_sample;
+        self.transport.render_pos = start_sample;
+        self.transport.loop_enabled = false;
+        self.seek_xfade = None;
+        self.play_fade.reset(1.0);
+    }
+
     /// Begin an overlap crossfade from `old_pos` into the current `render_pos`.
     pub fn start_crossfade(&mut self, old_pos: u64) {
         if let Some(existing) = self.seek_xfade {

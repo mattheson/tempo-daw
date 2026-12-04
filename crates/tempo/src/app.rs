@@ -1,13 +1,277 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tempo_engine::{AudioHost, MeterReading};
-use tempo_model::{AudioData, ClipId, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Tick};
+use tempo_engine::{
+    ArrangementSnapshot, AudioHost, BounceReport, MeterReading, Telemetry, bounce_snapshot_to_wav,
+    default_bounce_range,
+};
+use tempo_model::{
+    AudioData, AudioSync, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH,
+    Project, Tick,
+};
 
 use crate::transport::MeterBallistics;
 use crate::ui::{Modifiers, Rect};
 use crate::viewport::Viewport;
+
+const MAX_UNDO_HISTORY: usize = 100;
+const BOUNCE_FEEDBACK_SECS: f32 = 3.0;
+
+#[derive(Clone)]
+struct UndoEntry {
+    project: Project,
+    selected_clip: Option<ClipId>,
+}
+
+#[derive(Default)]
+struct UndoHistory {
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
+    in_undo_gesture: bool,
+    pending_gesture_entry: Option<UndoEntry>,
+}
+
+impl UndoHistory {
+    fn begin_gesture(&mut self) {
+        self.finish_gesture();
+        self.in_undo_gesture = true;
+    }
+
+    fn finish_gesture(&mut self) {
+        self.in_undo_gesture = false;
+        if let Some(entry) = self.pending_gesture_entry.take() {
+            self.push(entry);
+        }
+    }
+
+    fn should_capture(&self, undoable: bool) -> bool {
+        undoable && (!self.in_undo_gesture || self.pending_gesture_entry.is_none())
+    }
+
+    fn record_pre_edit(&mut self, entry: UndoEntry) {
+        if self.in_undo_gesture {
+            self.pending_gesture_entry.get_or_insert(entry);
+        } else {
+            self.push(entry);
+        }
+    }
+
+    fn push(&mut self, entry: UndoEntry) {
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(entry);
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self, capture: impl FnOnce() -> UndoEntry) -> Option<UndoEntry> {
+        let prev = self.undo_stack.pop()?;
+        self.redo_stack.push(capture());
+        Some(prev)
+    }
+
+    fn redo(&mut self, capture: impl FnOnce() -> UndoEntry) -> Option<UndoEntry> {
+        let next = self.redo_stack.pop()?;
+        self.undo_stack.push(capture());
+        Some(next)
+    }
+}
+
+/// UI status for background offline `.wav` exports.
+#[derive(Clone, Debug)]
+pub enum BounceStatus {
+    Idle,
+    Running,
+    Finished { at: Instant },
+    Failed { at: Instant },
+}
+
+struct BounceJob {
+    status: BounceStatus,
+    rx: Option<Receiver<Result<BounceReport, String>>>,
+}
+
+impl BounceJob {
+    fn new() -> Self {
+        Self {
+            status: BounceStatus::Idle,
+            rx: None,
+        }
+    }
+
+    /// Launch an offline 24-bit stereo `.wav` bounce on a background thread using `AudioRenderer`.
+    fn start(&mut self, project: &Project, sample_rate: u32) -> bool {
+        if matches!(self.status, BounceStatus::Running) {
+            return false;
+        }
+        let Some((start, end)) = default_bounce_range(project) else {
+            eprintln!("bounce skipped: nothing to export");
+            self.status = BounceStatus::Failed { at: Instant::now() };
+            return true;
+        };
+
+        let start_sample = project.tempo.tick_to_samples(start, sample_rate);
+        let end_sample = project.tempo.tick_to_samples(end, sample_rate);
+        let snapshot = ArrangementSnapshot::from_project(project, sample_rate);
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let out_path = PathBuf::from("exports").join(format!("tempo-bounce-{ts}.wav"));
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.status = BounceStatus::Running;
+
+        std::thread::spawn(move || {
+            let result = bounce_snapshot_to_wav(&snapshot, start_sample, end_sample, &out_path);
+            let _ = tx.send(result);
+        });
+        true
+    }
+
+    /// Drain a finished export and expire the transient SAVED/ERR indicator.
+    fn poll(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.rx {
+            if let Ok(result) = rx.try_recv() {
+                self.rx = None;
+                match result {
+                    Ok(report) => {
+                        let peak_db = if report.peak_linear > 1e-6 {
+                            20.0 * report.peak_linear.log10()
+                        } else {
+                            -120.0
+                        };
+                        eprintln!(
+                            "exported {} ({:.2}s, {} Hz 24-bit stereo, peak {:.1} dBFS)",
+                            report.path.display(),
+                            report.duration_seconds(),
+                            report.sample_rate,
+                            peak_db,
+                        );
+                        self.status = BounceStatus::Finished { at: now };
+                    }
+                    Err(err) => {
+                        eprintln!("bounce failed: {err}");
+                        self.status = BounceStatus::Failed { at: now };
+                    }
+                }
+                changed = true;
+            }
+        }
+        match self.status {
+            BounceStatus::Finished { at } | BounceStatus::Failed { at }
+                if now.duration_since(at).as_secs_f32() >= BOUNCE_FEEDBACK_SECS =>
+            {
+                self.status = BounceStatus::Idle;
+                changed = true;
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    fn status(&self) -> &BounceStatus {
+        &self.status
+    }
+
+    fn is_active(&self) -> bool {
+        !matches!(self.status, BounceStatus::Idle)
+    }
+}
+
+struct MeterBank {
+    track_meters: Vec<MeterBallistics>,
+    master_meter: MeterBallistics,
+    master_clipped: bool,
+    last_tick: Instant,
+}
+
+impl MeterBank {
+    fn new(track_count: usize) -> Self {
+        Self {
+            track_meters: vec![MeterBallistics::default(); track_count],
+            master_meter: MeterBallistics::default(),
+            master_clipped: false,
+            last_tick: Instant::now(),
+        }
+    }
+
+    fn dt_since(&mut self, now: Instant) -> f32 {
+        let dt_sec = now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        dt_sec
+    }
+
+    fn resize(&mut self, track_count: usize) {
+        if self.track_meters.len() != track_count {
+            self.track_meters
+                .resize(track_count, MeterBallistics::default());
+        }
+    }
+
+    /// Update track/master ballistics from the audio thread's latest atomic readings.
+    fn update_from_telemetry(
+        &mut self,
+        telemetry: &Telemetry,
+        track_count: usize,
+        dt_sec: f32,
+    ) -> bool {
+        self.resize(track_count);
+        for (idx, meter) in self.track_meters.iter_mut().enumerate() {
+            meter.update(telemetry.take_track_meter(idx), dt_sec);
+        }
+        self.master_meter
+            .update(telemetry.take_master_meter(), dt_sec);
+        if telemetry.take_clipped() {
+            self.master_clipped = true;
+            return true;
+        }
+        false
+    }
+
+    fn update_silent(&mut self, track_count: usize, dt_sec: f32) {
+        self.resize(track_count);
+        for meter in &mut self.track_meters {
+            meter.update(MeterReading::default(), dt_sec);
+        }
+        self.master_meter.update(MeterReading::default(), dt_sec);
+    }
+
+    fn track(&self, track_idx: usize) -> MeterBallistics {
+        self.track_meters
+            .get(track_idx)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn master(&self) -> MeterBallistics {
+        self.master_meter
+    }
+
+    fn master_clipped(&self) -> bool {
+        self.master_clipped
+    }
+
+    fn clear_master_clip(&mut self) {
+        self.master_clipped = false;
+    }
+
+    fn is_active(&self) -> bool {
+        self.master_meter.is_active() || self.track_meters.iter().any(MeterBallistics::is_active)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SessionCursor {
+    playhead: Tick,
+    insert_marker: Tick,
+    paused_playhead: Tick,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DragKind {
@@ -45,20 +309,24 @@ pub(crate) struct LoopDrag {
     pub(crate) kind: LoopDragKind,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ActiveDrag {
+    Clip(ClipDrag),
+    Loop(LoopDrag),
+}
+
 /// Application state passed mutably into element event handlers.
 pub struct AppState {
     project: Project,
     pub viewport: Viewport,
     pub selected_clip: Option<ClipId>,
-    pub track_meters: Vec<MeterBallistics>,
-    pub master_meter: MeterBallistics,
-    pub master_clipped: bool,
-    paused_playhead: Tick,
-    last_meter_tick: Instant,
+    meters: MeterBank,
+    cursor: SessionCursor,
     audio: Option<AudioHost>,
     audio_dirty: bool,
-    pub(crate) drag: Option<ClipDrag>,
-    pub(crate) loop_drag: Option<LoopDrag>,
+    undo: UndoHistory,
+    bounce: BounceJob,
+    active_drag: Option<ActiveDrag>,
 }
 
 impl AppState {
@@ -76,15 +344,13 @@ impl AppState {
             project,
             viewport: Viewport::new(),
             selected_clip: None,
-            track_meters: vec![MeterBallistics::default(); track_count],
-            master_meter: MeterBallistics::default(),
-            master_clipped: false,
-            paused_playhead: Tick::ZERO,
-            last_meter_tick: Instant::now(),
+            meters: MeterBank::new(track_count),
+            cursor: SessionCursor::default(),
             audio,
             audio_dirty: false,
-            drag: None,
-            loop_drag: None,
+            undo: UndoHistory::default(),
+            bounce: BounceJob::new(),
+            active_drag: None,
         }
     }
 
@@ -93,48 +359,180 @@ impl AppState {
         &self.project
     }
 
+    pub fn playhead(&self) -> Tick {
+        self.cursor.playhead
+    }
+
+    pub fn insert_marker(&self) -> Tick {
+        self.cursor.insert_marker
+    }
+
+    pub fn bounce_status(&self) -> &BounceStatus {
+        self.bounce.status()
+    }
+
+    /// Begin a continuous drag gesture so all intermediate edits coalesce into one undo step.
+    pub fn begin_undo_gesture(&mut self) {
+        self.undo.begin_gesture();
+    }
+
+    fn capture_undo_entry(&self) -> UndoEntry {
+        UndoEntry {
+            project: self.project.clone(),
+            selected_clip: self.selected_clip,
+        }
+    }
+
     /// Apply a `Command` to the project and schedule lock-free audio engine synchronization.
     pub fn apply(&mut self, cmd: Command) -> CommandOutcome {
-        let is_seek = matches!(cmd, Command::SetPlayhead(_));
-        let is_marker = matches!(cmd, Command::SetInsertMarker(_));
-        let is_tempo = matches!(cmd, Command::SetTempo(_));
+        let effects = cmd.effects();
+        let pre_edit = if self.undo.should_capture(effects.undoable) {
+            Some(self.capture_undo_entry())
+        } else {
+            None
+        };
+
         let outcome = self.project.apply(cmd);
         if outcome != CommandOutcome::NoOp {
-            if is_seek {
-                if let Some(audio) = self.audio.as_mut() {
-                    audio.seek_tick(self.project.playhead, &self.project.tempo);
+            if let Some(entry) = pre_edit {
+                self.undo.record_pre_edit(entry);
+            }
+            match effects.audio_sync {
+                AudioSync::None => {}
+                AudioSync::Snapshot => {
+                    self.audio_dirty = true;
                 }
-            } else if !is_marker {
-                self.audio_dirty = true;
-                if is_tempo {
-                    if let Some(audio) = self.audio.as_mut() {
-                        audio.seek_tick(self.project.playhead, &self.project.tempo);
-                    }
+                AudioSync::SnapshotAndSeek => {
+                    self.audio_dirty = true;
+                    self.sync_audio_playhead();
                 }
             }
         }
         outcome
     }
 
+    pub fn undo(&mut self) -> bool {
+        self.undo.finish_gesture();
+        let project = &self.project;
+        let selected_clip = self.selected_clip;
+        let Some(prev) = self.undo.undo(|| UndoEntry {
+            project: project.clone(),
+            selected_clip,
+        }) else {
+            return false;
+        };
+        self.restore_undo_entry(prev);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.undo.finish_gesture();
+        let project = &self.project;
+        let selected_clip = self.selected_clip;
+        let Some(next) = self.undo.redo(|| UndoEntry {
+            project: project.clone(),
+            selected_clip,
+        }) else {
+            return false;
+        };
+        self.restore_undo_entry(next);
+        true
+    }
+
+    fn restore_undo_entry(&mut self, entry: UndoEntry) {
+        let prev_bpm = self.project.tempo.bpm;
+
+        self.project = entry.project;
+        self.selected_clip = entry.selected_clip;
+        self.active_drag = None;
+        self.audio_dirty = true;
+
+        if (self.project.tempo.bpm - prev_bpm).abs() > 1e-6 {
+            self.sync_audio_playhead();
+        }
+    }
+
+    fn set_playhead(&mut self, tick: Tick) {
+        let clamped = tick.max(Tick::ZERO);
+        if clamped != self.cursor.playhead {
+            self.cursor.playhead = clamped;
+            self.sync_audio_playhead();
+        }
+    }
+
+    fn sync_audio_playhead(&mut self) {
+        if let Some(audio) = self.audio.as_mut() {
+            audio.seek_tick(self.cursor.playhead, &self.project.tempo);
+        }
+    }
+
+    pub fn start_bounce(&mut self) -> bool {
+        let sample_rate = self
+            .audio
+            .as_ref()
+            .map(|a| a.sample_rate())
+            .unwrap_or(DEFAULT_SAMPLE_RATE);
+        let Self {
+            project, bounce, ..
+        } = self;
+        bounce.start(project, sample_rate)
+    }
+
     pub fn is_playing(&self) -> bool {
         self.audio.as_ref().is_some_and(|a| a.is_playing())
     }
 
-    pub fn meters_active(&self) -> bool {
-        self.master_meter.is_active() || self.track_meters.iter().any(MeterBallistics::is_active)
+    pub fn is_animating(&self) -> bool {
+        self.meters.is_active() || self.bounce.is_active()
     }
 
     pub fn track_meter(&self, track_idx: usize) -> MeterBallistics {
-        self.track_meters.get(track_idx).copied().unwrap_or_default()
+        self.meters.track(track_idx)
+    }
+
+    pub fn master_meter(&self) -> MeterBallistics {
+        self.meters.master()
+    }
+
+    pub fn master_clipped(&self) -> bool {
+        self.meters.master_clipped()
     }
 
     pub fn clear_master_clip(&mut self) {
-        self.master_clipped = false;
+        self.meters.clear_master_clip();
+    }
+
+    pub(crate) fn clip_drag(&self) -> Option<ClipDrag> {
+        match self.active_drag {
+            Some(ActiveDrag::Clip(drag)) => Some(drag),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_clip_drag(&mut self, drag: ClipDrag) {
+        self.active_drag = Some(ActiveDrag::Clip(drag));
+    }
+
+    pub(crate) fn clear_clip_drag(&mut self) {
+        if matches!(self.active_drag, Some(ActiveDrag::Clip(_))) {
+            self.active_drag = None;
+        }
+    }
+
+    pub(crate) fn loop_drag(&self) -> Option<LoopDrag> {
+        match self.active_drag {
+            Some(ActiveDrag::Loop(drag)) => Some(drag),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_loop_drag(&mut self, drag: LoopDrag) {
+        self.active_drag = Some(ActiveDrag::Loop(drag));
     }
 
     pub fn end_drag(&mut self) {
-        self.drag = None;
-        self.loop_drag = None;
+        self.active_drag = None;
+        self.undo.finish_gesture();
     }
 
     pub fn toggle_loop(&mut self) -> bool {
@@ -164,19 +562,19 @@ impl AppState {
     /// When stopped, also moves the playhead and pause position so Space/clock stay in sync.
     pub fn place_insert_marker(&mut self, tick: Tick) {
         let clamped = tick.max(Tick::ZERO);
-        self.apply(Command::SetInsertMarker(clamped));
+        self.cursor.insert_marker = clamped;
         if !self.is_playing() {
-            self.paused_playhead = clamped;
-            self.apply(Command::SetPlayhead(clamped));
+            self.cursor.paused_playhead = clamped;
+            self.set_playhead(clamped);
         }
     }
 
     /// Seek directly from the ruler (updates both live playhead and insert marker without auto-playing).
     pub fn seek_ruler(&mut self, tick: Tick) {
         let clamped = tick.max(Tick::ZERO);
-        self.paused_playhead = clamped;
-        self.apply(Command::SetInsertMarker(clamped));
-        self.apply(Command::SetPlayhead(clamped));
+        self.cursor.paused_playhead = clamped;
+        self.cursor.insert_marker = clamped;
+        self.set_playhead(clamped);
     }
 
     /// Start playback from `insert_marker`, or stop back to `insert_marker` (saving the stop position).
@@ -186,8 +584,8 @@ impl AppState {
             self.stop_to_insert_marker();
             false
         } else {
-            let start = self.project.insert_marker;
-            self.project.playhead = start;
+            let start = self.cursor.insert_marker;
+            self.cursor.playhead = start;
             if let Some(audio) = self.audio.as_mut() {
                 audio.seek_tick(start, &self.project.tempo);
                 audio.play();
@@ -205,8 +603,8 @@ impl AppState {
             self.stop_to_insert_marker();
             false
         } else {
-            let start = self.paused_playhead;
-            self.project.playhead = start;
+            let start = self.cursor.paused_playhead;
+            self.cursor.playhead = start;
             if let Some(audio) = self.audio.as_mut() {
                 audio.seek_tick(start, &self.project.tempo);
                 audio.play();
@@ -220,11 +618,11 @@ impl AppState {
     fn stop_to_insert_marker(&mut self) {
         if let Some(audio) = self.audio.as_mut() {
             let current = audio.playhead_tick(&self.project.tempo, &self.project.loop_region);
-            self.paused_playhead = current;
+            self.cursor.paused_playhead = current;
             audio.pause();
         }
         // Park visual playhead on the insert marker while letting the audio pause tail decay cleanly.
-        self.project.playhead = self.project.insert_marker;
+        self.cursor.playhead = self.cursor.insert_marker;
     }
 
     pub fn return_to_zero(&mut self) {
@@ -246,45 +644,35 @@ impl AppState {
         }
     }
 
-    /// Pull 120 Hz interpolated playhead and atomic track/master meters from the audio engine.
+    /// Pull 120 Hz interpolated playhead, atomic meters, and background bounce status.
     pub fn sync_from_audio(&mut self) -> bool {
         let now = Instant::now();
-        let dt_sec = now.duration_since(self.last_meter_tick).as_secs_f32();
-        self.last_meter_tick = now;
+        let dt_sec = self.meters.dt_since(now);
 
-        if self.track_meters.len() != self.project.tracks.len() {
-            self.track_meters
-                .resize(self.project.tracks.len(), MeterBallistics::default());
-        }
+        let mut changed = self.bounce.poll(now);
 
+        let track_count = self.project.tracks.len();
         let Some(audio) = self.audio.as_mut() else {
-            for m in &mut self.track_meters {
-                m.update(MeterReading::default(), dt_sec);
-            }
-            self.master_meter.update(MeterReading::default(), dt_sec);
-            return false;
+            self.meters.update_silent(track_count, dt_sec);
+            return changed;
         };
 
-        let mut changed = false;
         if audio.is_playing() {
             let next = audio.playhead_tick(&self.project.tempo, &self.project.loop_region);
-            if next != self.project.playhead {
-                self.project.playhead = next;
+            if next != self.cursor.playhead {
+                self.cursor.playhead = next;
                 changed = true;
             }
         }
 
         let telemetry = audio.telemetry();
-        for (idx, meter) in self.track_meters.iter_mut().enumerate() {
-            meter.update(telemetry.take_track_meter(idx), dt_sec);
-        }
-        self.master_meter
-            .update(telemetry.take_master_meter(), dt_sec);
-        if telemetry.take_clipped() {
-            self.master_clipped = true;
+        if self
+            .meters
+            .update_from_telemetry(telemetry, track_count, dt_sec)
+        {
             changed = true;
         }
-        changed || self.meters_active()
+        changed || self.is_animating()
     }
 
     pub fn on_resize(&mut self, timeline_h: f32) {
@@ -296,7 +684,7 @@ impl AppState {
         let Some(clip_id) = self.selected_clip.take() else {
             return false;
         };
-        self.drag = None;
+        self.clear_clip_drag();
         self.apply(Command::DeleteClip(clip_id)) != CommandOutcome::NoOp
     }
 
@@ -326,11 +714,10 @@ impl AppState {
         let Some(clip_id) = self.selected_clip else {
             return false;
         };
-        let split_at = self.project.insert_marker;
-        if let CommandOutcome::CreatedClip(right_id) = self.apply(Command::SplitClip {
-            clip_id,
-            split_at,
-        }) {
+        let split_at = self.cursor.insert_marker;
+        if let CommandOutcome::CreatedClip(right_id) =
+            self.apply(Command::SplitClip { clip_id, split_at })
+        {
             self.selected_clip = Some(right_id);
             true
         } else {
@@ -383,7 +770,7 @@ impl AppState {
                 let beat = self.viewport.x_to_beat(cx, tb.x);
                 (row, self.viewport.snap_tick(beat, false))
             }
-            _ => (0, self.project.playhead),
+            _ => (0, self.cursor.playhead),
         };
 
         let track_id = self.project.tracks[track_idx].id;
@@ -409,19 +796,31 @@ impl AppState {
         timeline_bounds: Option<Rect>,
         logical_w: f32,
     ) -> bool {
-        if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("d") {
+        let cmd_mod = modifiers.super_key || modifiers.ctrl;
+        if cmd_mod && key.eq_ignore_ascii_case("z") {
+            return if modifiers.shift {
+                self.redo()
+            } else {
+                self.undo()
+            };
+        }
+        if cmd_mod && modifiers.shift && key.eq_ignore_ascii_case("r") {
+            return self.start_bounce();
+        }
+        if cmd_mod && key.eq_ignore_ascii_case("d") {
             return self.duplicate_selected_clip();
         }
-        if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("e") {
+        if cmd_mod && key.eq_ignore_ascii_case("e") {
             return self.split_selected_clip_at_marker();
         }
-        if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("l") {
+        if cmd_mod && key.eq_ignore_ascii_case("l") {
             return self.toggle_or_loop_selection();
         }
 
-        let (timeline_x, timeline_w) = timeline_bounds
-            .map(|r| (r.x, r.w))
-            .unwrap_or((self.viewport.header_width, (logical_w - self.viewport.header_width).max(1.0)));
+        let (timeline_x, timeline_w) = timeline_bounds.map(|r| (r.x, r.w)).unwrap_or((
+            self.viewport.header_width,
+            (logical_w - self.viewport.header_width).max(1.0),
+        ));
         let cursor_x = cursor
             .map(|(x, _)| x)
             .unwrap_or(timeline_x + timeline_w * 0.5);
@@ -441,5 +840,78 @@ impl AppState {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(bpm: f64, selected_clip: Option<ClipId>) -> UndoEntry {
+        UndoEntry {
+            project: Project::empty(bpm),
+            selected_clip,
+        }
+    }
+
+    #[test]
+    fn single_undo_redo_restores_snapshots() {
+        let mut history = UndoHistory::default();
+        history.push(entry(120.0, None));
+
+        let restored = history
+            .undo(|| entry(140.0, Some(ClipId(7))))
+            .expect("undo entry");
+        assert_eq!(restored.project.tempo.bpm, 120.0);
+        assert_eq!(restored.selected_clip, None);
+        assert!(history.undo_stack.is_empty());
+        assert_eq!(history.redo_stack.len(), 1);
+
+        let redone = history
+            .redo(|| entry(120.0, None))
+            .expect("redo entry");
+        assert_eq!(redone.project.tempo.bpm, 140.0);
+        assert_eq!(redone.selected_clip, Some(ClipId(7)));
+        assert_eq!(history.undo_stack.len(), 1);
+        assert!(history.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn gesture_coalesces_edits_into_one_entry() {
+        let mut history = UndoHistory::default();
+        history.begin_gesture();
+        assert!(history.should_capture(true));
+        history.record_pre_edit(entry(120.0, None));
+        assert!(!history.should_capture(true));
+        history.finish_gesture();
+
+        assert_eq!(history.undo_stack.len(), 1);
+        assert_eq!(history.undo_stack[0].project.tempo.bpm, 120.0);
+    }
+
+    #[test]
+    fn new_edit_clears_redo_stack() {
+        let mut history = UndoHistory::default();
+        history.push(entry(120.0, None));
+        assert!(history.undo(|| entry(130.0, None)).is_some());
+        assert_eq!(history.redo_stack.len(), 1);
+
+        history.push(entry(140.0, None));
+        assert!(history.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn undo_history_is_capped() {
+        let mut history = UndoHistory::default();
+        for i in 0..MAX_UNDO_HISTORY + 25 {
+            history.push(entry(100.0 + i as f64, None));
+        }
+
+        assert_eq!(history.undo_stack.len(), MAX_UNDO_HISTORY);
+        assert_eq!(history.undo_stack.first().unwrap().project.tempo.bpm, 125.0);
+        assert_eq!(
+            history.undo_stack.last().unwrap().project.tempo.bpm,
+            100.0 + (MAX_UNDO_HISTORY + 24) as f64
+        );
     }
 }

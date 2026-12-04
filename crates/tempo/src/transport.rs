@@ -1,7 +1,7 @@
 use tempo_engine::MeterReading;
 use tempo_model::Command;
 
-use crate::app::AppState;
+use crate::app::{AppState, BounceStatus};
 use crate::quad::Color;
 use crate::ui::{Align, CursorHint, Div, ElementId, PaintCx, Rect, canvas, div, text};
 
@@ -219,11 +219,37 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     let playing = app.is_playing();
     let project = app.project();
     let looping = project.loop_region.enabled;
-    let (bar, beat, sixteenth) = project.playhead.bar_beat_sixteenth();
+    let (bar, beat, sixteenth) = app.playhead().bar_beat_sixteenth();
     let pos_label = format!("{bar}.{beat}.{sixteenth}");
     let bpm_label = format!("{:.1} BPM", project.tempo.bpm);
-    let master_meter = app.master_meter;
-    let clipped = app.master_clipped;
+    let master_meter = app.master_meter();
+    let clipped = app.master_clipped();
+    let (export_label, export_bg, export_hover, export_fg) = match app.bounce_status() {
+        BounceStatus::Idle => (
+            "EXPORT",
+            btn_idle,
+            btn_hover,
+            Color::srgb(196, 204, 220, 1.0),
+        ),
+        BounceStatus::Running => (
+            "BOUNCING",
+            Color::srgb(238, 176, 62, 0.92),
+            Color::srgb(248, 192, 82, 1.0),
+            Color::srgb(16, 20, 24, 1.0),
+        ),
+        BounceStatus::Finished { .. } => (
+            "SAVED",
+            Color::srgb(74, 204, 148, 0.94),
+            Color::srgb(96, 220, 166, 1.0),
+            Color::srgb(16, 20, 24, 1.0),
+        ),
+        BounceStatus::Failed { .. } => (
+            "ERR",
+            Color::srgb(235, 68, 68, 0.92),
+            Color::srgb(248, 88, 88, 1.0),
+            Color::srgb(16, 20, 24, 1.0),
+        ),
+    };
 
     div()
         .row()
@@ -352,6 +378,9 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                         let id = bpm_control_id();
                         cx.insert_hitbox(id, bounds);
                         cx.set_cursor(id, CursorHint::NsResize);
+                        cx.on_mouse_down(id, |_ev, app: &mut AppState| {
+                            app.begin_undo_gesture();
+                        });
                         cx.on_drag(id, move |ev, app: &mut AppState| {
                             let step = if ev.modifiers.shift { 0.05 } else { 0.25 };
                             let next =
@@ -401,6 +430,22 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 )),
         )
         .child(div().grow())
+        // Offline WAV bounce button (Cmd+Shift+R).
+        .child(
+            div()
+                .row()
+                .size(66.0, 24.0)
+                .center()
+                .rounded(5.0)
+                .bg(export_bg)
+                .hover_bg(export_hover)
+                .active_bg(btn_active)
+                .id("transport_export")
+                .on_click(|app: &mut AppState| {
+                    app.start_bounce();
+                })
+                .child(text(export_label).size(9.5).color(export_fg)),
+        )
         // Master stereo meter + clip indicator.
         .child(
             div()

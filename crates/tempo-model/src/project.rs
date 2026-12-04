@@ -84,8 +84,6 @@ pub struct LoopRegion {
 #[derive(Clone, Debug)]
 pub struct Project {
     pub tempo: TempoMap,
-    pub playhead: Tick,
-    pub insert_marker: Tick,
     pub loop_region: LoopRegion,
     pub tracks: Vec<Track>,
     pub clips: Vec<AudioClip>,
@@ -97,8 +95,6 @@ impl Project {
     pub fn empty(bpm: f64) -> Self {
         Self {
             tempo: TempoMap::constant(bpm),
-            playhead: Tick::ZERO,
-            insert_marker: Tick::ZERO,
             loop_region: LoopRegion {
                 start: Tick::ZERO,
                 end: Tick::from_beats(16.0),

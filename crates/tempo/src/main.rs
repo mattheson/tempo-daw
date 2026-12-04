@@ -104,7 +104,7 @@ impl App {
 impl ApplicationHandler for App {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         self.state.flush_audio_sync();
-        if !self.occluded && (self.state.is_playing() || self.state.meters_active()) {
+        if !self.occluded && (self.state.is_playing() || self.state.is_animating()) {
             self.request_redraw();
         }
     }

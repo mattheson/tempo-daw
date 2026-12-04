@@ -114,7 +114,7 @@ impl AudioHost {
             .play()
             .map_err(|e| format!("failed to start audio output stream: {e}"))?;
 
-        let mut host = Self {
+        Ok(Self {
             _stream: stream,
             sample_rate,
             start_instant,
@@ -125,9 +125,7 @@ impl AudioHost {
             seek_gen: 0,
             last_seek_sample: 0,
             last_interpolated_samples: 0.0,
-        };
-        host.seek_tick(project.playhead, &project.tempo);
-        Ok(host)
+        })
     }
 
     pub fn sample_rate(&self) -> u32 {

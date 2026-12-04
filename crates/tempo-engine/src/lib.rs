@@ -1,3 +1,4 @@
+pub mod bounce;
 pub mod engine;
 pub mod host;
 pub mod renderer;
@@ -5,6 +6,7 @@ pub mod snapshot;
 pub mod telemetry;
 pub mod transport;
 
+pub use bounce::{BounceReport, bounce_project_to_wav, bounce_snapshot_to_wav, default_bounce_range};
 pub use engine::{AudioEngine, EngineCommand};
 pub use host::AudioHost;
 pub use renderer::AudioRenderer;

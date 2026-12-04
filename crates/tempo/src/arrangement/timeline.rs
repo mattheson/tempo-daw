@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use tempo_model::{
-    AudioClip, ClipId, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, TrimAnchor,
-};
+use tempo_model::{AudioClip, ClipId, Command, CommandOutcome, MIN_CLIP_LENGTH, TrimAnchor};
 
 use crate::app::{AppState, ClipDrag, DragKind};
 use crate::arrangement::theme::{Theme, color_from_rgb};
@@ -52,11 +50,12 @@ fn visible_clip_rect(
 }
 
 /// Timeline canvas: track lanes, adaptive beat grid, interactive clip editing, and pan/zoom.
-pub(crate) fn timeline_canvas<'a>(
-    project: &'a Project,
-    vp: &'a Viewport,
-    selected_clip: Option<ClipId>,
-) -> impl Element<AppState> + 'a {
+pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a {
+    let project = app.project();
+    let vp = &app.viewport;
+    let selected_clip = app.selected_clip;
+    let playhead = app.playhead();
+    let insert_marker = app.insert_marker();
     canvas(
         move |bounds, cx| {
             let bg_id = timeline_id();
@@ -66,7 +65,7 @@ pub(crate) fn timeline_canvas<'a>(
             cx.set_cursor(bg_id, CursorHint::IBeam);
             cx.on_mouse_down(bg_id, move |ev, app: &mut AppState| {
                 app.selected_clip = None;
-                app.drag = None;
+                app.clear_clip_drag();
                 let beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
                 let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
                 let tick = app.viewport.snap_tick(beat, bypass_snap);
@@ -112,7 +111,7 @@ pub(crate) fn timeline_canvas<'a>(
                     cx.set_cursor(body_id, CursorHint::IBeam);
                     cx.on_mouse_down(body_id, move |ev, app: &mut AppState| {
                         app.selected_clip = Some(cid);
-                        app.drag = None;
+                        app.clear_clip_drag();
                         let beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
                         let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
                         let tick = app.viewport.snap_tick(beat, bypass_snap);
@@ -130,7 +129,8 @@ pub(crate) fn timeline_canvas<'a>(
                     let orig_start = clip.start;
                     let grab_beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
                     app.selected_clip = Some(cid);
-                    app.drag = Some(ClipDrag {
+                    app.begin_undo_gesture();
+                    app.set_clip_drag(ClipDrag {
                         clip_id: cid,
                         grab_beat,
                         kind: DragKind::Move {
@@ -140,7 +140,7 @@ pub(crate) fn timeline_canvas<'a>(
                     });
                 });
                 cx.on_drag(header_id, move |ev, app: &mut AppState| {
-                    let Some(mut drag) = app.drag else {
+                    let Some(mut drag) = app.clip_drag() else {
                         return;
                     };
                     let DragKind::Move {
@@ -170,7 +170,7 @@ pub(crate) fn timeline_canvas<'a>(
                             orig_start,
                             alt_duplicate_pending: false,
                         };
-                        app.drag = Some(drag);
+                        app.set_clip_drag(drag);
                     }
 
                     let delta_beats =
@@ -213,7 +213,8 @@ pub(crate) fn timeline_canvas<'a>(
                         let orig_source_offset = clip.source_offset_samples;
                         let grab_beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
                         app.selected_clip = Some(cid);
-                        app.drag = Some(ClipDrag {
+                        app.begin_undo_gesture();
+                        app.set_clip_drag(ClipDrag {
                             clip_id: cid,
                             grab_beat,
                             kind: DragKind::TrimLeft {
@@ -223,7 +224,7 @@ pub(crate) fn timeline_canvas<'a>(
                         });
                     });
                     cx.on_drag(left_id, move |ev, app: &mut AppState| {
-                        let Some(drag) = app.drag else {
+                        let Some(drag) = app.clip_drag() else {
                             return;
                         };
                         let DragKind::TrimLeft {
@@ -267,7 +268,8 @@ pub(crate) fn timeline_canvas<'a>(
                         let orig_length = clip.length;
                         let grab_beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
                         app.selected_clip = Some(cid);
-                        app.drag = Some(ClipDrag {
+                        app.begin_undo_gesture();
+                        app.set_clip_drag(ClipDrag {
                             clip_id: cid,
                             grab_beat,
                             kind: DragKind::TrimRight {
@@ -277,7 +279,7 @@ pub(crate) fn timeline_canvas<'a>(
                         });
                     });
                     cx.on_drag(right_id, move |ev, app: &mut AppState| {
-                        let Some(drag) = app.drag else {
+                        let Some(drag) = app.clip_drag() else {
                             return;
                         };
                         let DragKind::TrimRight {
@@ -571,9 +573,9 @@ pub(crate) fn timeline_canvas<'a>(
             }
 
             // 5. Stationary insert marker + live playhead line (always on top of clips & waveforms).
-            if project.insert_marker != project.playhead {
+            if insert_marker != playhead {
                 let marker_x = snap_px(
-                    bounds.x + vp.beat_to_local_x(project.insert_marker.to_beats()),
+                    bounds.x + vp.beat_to_local_x(insert_marker.to_beats()),
                     scale,
                 );
                 cx.rect(
@@ -585,10 +587,7 @@ pub(crate) fn timeline_canvas<'a>(
                 );
             }
 
-            let playhead_x = snap_px(
-                bounds.x + vp.beat_to_local_x(project.playhead.to_beats()),
-                scale,
-            );
+            let playhead_x = snap_px(bounds.x + vp.beat_to_local_x(playhead.to_beats()), scale);
             cx.rect(
                 playhead_x,
                 bounds.y,

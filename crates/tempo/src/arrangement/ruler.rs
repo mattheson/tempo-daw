@@ -1,4 +1,4 @@
-use tempo_model::{Command, MIN_CLIP_LENGTH, Project, Tick};
+use tempo_model::{Command, MIN_CLIP_LENGTH, Tick};
 
 use crate::app::{AppState, LoopDrag, LoopDragKind};
 use crate::arrangement::snap_px;
@@ -28,10 +28,11 @@ fn loop_right_id() -> ElementId {
 }
 
 /// Top beat/bar ruler with draggable loop brace and playhead scrubbing.
-pub(crate) fn ruler_canvas<'a>(
-    project: &'a Project,
-    vp: &'a Viewport,
-) -> impl Element<AppState> + 'a {
+pub(crate) fn ruler_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a {
+    let project = app.project();
+    let vp = &app.viewport;
+    let playhead = app.playhead();
+    let insert_marker = app.insert_marker();
     canvas(
         move |bounds, cx| {
             let id = ruler_id();
@@ -81,16 +82,19 @@ pub(crate) fn ruler_canvas<'a>(
                 cx.on_mouse_down(body_id, move |ev, app: &mut AppState| {
                     let lr = &app.project().loop_region;
                     let grab_beat = app.viewport.x_to_beat(ev.x, ruler_origin_x);
-                    app.loop_drag = Some(LoopDrag {
+                    let orig_start = lr.start;
+                    let orig_end = lr.end;
+                    app.begin_undo_gesture();
+                    app.set_loop_drag(LoopDrag {
                         grab_beat,
                         kind: LoopDragKind::Move {
-                            orig_start: lr.start,
-                            orig_end: lr.end,
+                            orig_start,
+                            orig_end,
                         },
                     });
                 });
                 cx.on_drag(body_id, move |ev, app: &mut AppState| {
-                    let Some(drag) = app.loop_drag else {
+                    let Some(drag) = app.loop_drag() else {
                         return;
                     };
                     let LoopDragKind::Move {
@@ -123,16 +127,19 @@ pub(crate) fn ruler_canvas<'a>(
                 cx.on_mouse_down(left_id, move |ev, app: &mut AppState| {
                     let lr = &app.project().loop_region;
                     let grab_beat = app.viewport.x_to_beat(ev.x, ruler_origin_x);
-                    app.loop_drag = Some(LoopDrag {
+                    let orig_start = lr.start;
+                    let orig_end = lr.end;
+                    app.begin_undo_gesture();
+                    app.set_loop_drag(LoopDrag {
                         grab_beat,
                         kind: LoopDragKind::ResizeLeft {
-                            orig_start: lr.start,
-                            orig_end: lr.end,
+                            orig_start,
+                            orig_end,
                         },
                     });
                 });
                 cx.on_drag(left_id, move |ev, app: &mut AppState| {
-                    let Some(drag) = app.loop_drag else {
+                    let Some(drag) = app.loop_drag() else {
                         return;
                     };
                     let LoopDragKind::ResizeLeft {
@@ -165,16 +172,19 @@ pub(crate) fn ruler_canvas<'a>(
                 cx.on_mouse_down(right_id, move |ev, app: &mut AppState| {
                     let lr = &app.project().loop_region;
                     let grab_beat = app.viewport.x_to_beat(ev.x, ruler_origin_x);
-                    app.loop_drag = Some(LoopDrag {
+                    let orig_start = lr.start;
+                    let orig_end = lr.end;
+                    app.begin_undo_gesture();
+                    app.set_loop_drag(LoopDrag {
                         grab_beat,
                         kind: LoopDragKind::ResizeRight {
-                            orig_start: lr.start,
-                            orig_end: lr.end,
+                            orig_start,
+                            orig_end,
                         },
                     });
                 });
                 cx.on_drag(right_id, move |ev, app: &mut AppState| {
-                    let Some(drag) = app.loop_drag else {
+                    let Some(drag) = app.loop_drag() else {
                         return;
                     };
                     let LoopDragKind::ResizeRight {
@@ -302,9 +312,9 @@ pub(crate) fn ruler_canvas<'a>(
             }
 
             // Stationary insert marker cap on the ruler (visible alongside moving playhead).
-            if project.insert_marker != project.playhead {
+            if insert_marker != playhead {
                 let marker_x = snap_px(
-                    bounds.x + vp.beat_to_local_x(project.insert_marker.to_beats()),
+                    bounds.x + vp.beat_to_local_x(insert_marker.to_beats()),
                     scale,
                 );
                 cx.rounded_rect(
@@ -320,10 +330,7 @@ pub(crate) fn ruler_canvas<'a>(
             }
 
             // Playhead cap on the ruler.
-            let playhead_x = snap_px(
-                bounds.x + vp.beat_to_local_x(project.playhead.to_beats()),
-                scale,
-            );
+            let playhead_x = snap_px(bounds.x + vp.beat_to_local_x(playhead.to_beats()), scale);
             cx.rounded_rect(
                 playhead_x - 5.0,
                 bounds.bottom() - 10.0,

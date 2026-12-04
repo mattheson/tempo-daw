@@ -177,6 +177,7 @@ fn track_header_card<'a>(
                                         cx.insert_hitbox(id, bounds);
                                         cx.set_cursor(id, CursorHint::Pointer);
                                         cx.on_mouse_down(id, move |ev, app: &mut AppState| {
+                                            app.begin_undo_gesture();
                                             let gain = ((ev.x - ev.bounds.x) / ev.bounds.w.max(1.0))
                                                 .clamp(0.0, 1.0);
                                             app.apply(Command::SetTrackGain { track_id, gain });

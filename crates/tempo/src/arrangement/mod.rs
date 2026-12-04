@@ -57,7 +57,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                         ),
                 )
                 .child(div().w(px1).fill_h().bg(divider))
-                .child(ruler_canvas(project, vp)),
+                .child(ruler_canvas(app)),
         )
         // Horizontal separator below the ruler.
         .child(div().h(px1).fill_w().bg(divider))
@@ -68,6 +68,6 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                 .grow()
                 .child(track_header_column(app))
                 .child(div().w(px1).fill_h().bg(divider))
-                .child(timeline_canvas(project, vp, app.selected_clip)),
+                .child(timeline_canvas(app)),
         )
 }
