@@ -54,6 +54,10 @@ pub enum Command {
         track_id: TrackId,
         start: Tick,
     },
+    SplitClip {
+        clip_id: ClipId,
+        split_at: Tick,
+    },
     DeleteClip(ClipId),
 }
 
@@ -293,6 +297,42 @@ impl Project {
                 });
                 CommandOutcome::CreatedClip(new_id)
             }
+            Command::SplitClip { clip_id, split_at } => {
+                let Some(src) = self.clip(clip_id).cloned() else {
+                    return CommandOutcome::NoOp;
+                };
+                let left_len = split_at - src.start;
+                let right_len = src.end() - split_at;
+                if left_len < MIN_CLIP_LENGTH || right_len < MIN_CLIP_LENGTH {
+                    return CommandOutcome::NoOp;
+                }
+
+                let asset_info = src
+                    .asset_id
+                    .and_then(|aid| self.asset(aid))
+                    .map(|a| (a.sample_rate, a.frame_count() as u64));
+                let sample_rate = asset_info
+                    .map(|(sr, _)| sr)
+                    .unwrap_or(DEFAULT_SAMPLE_RATE);
+                let delta_samples = self.tempo.tick_delta_to_samples(left_len, sample_rate);
+                let mut right_offset = (src.source_offset_samples as i64 + delta_samples).max(0) as u64;
+                if let Some((_, total_frames)) = asset_info {
+                    right_offset = right_offset.min(total_frames);
+                }
+
+                let right_id = ClipId(self.alloc_id());
+                if let Some(left) = self.clip_mut(clip_id) {
+                    left.length = left_len;
+                }
+                self.clips.push(AudioClip {
+                    id: right_id,
+                    start: split_at,
+                    length: right_len,
+                    source_offset_samples: right_offset,
+                    ..src
+                });
+                CommandOutcome::CreatedClip(right_id)
+            }
             Command::DeleteClip(clip_id) => {
                 let before = self.clips.len();
                 self.clips.retain(|c| c.id != clip_id);
@@ -380,5 +420,45 @@ mod tests {
         p.apply(Command::DeleteClip(c0));
         assert!(p.clip(c0).is_none());
         assert!(p.clip(c1).is_some());
+    }
+
+    #[test]
+    fn split_clip_preserves_continuity_and_rejects_short_halves() {
+        let mut p = Project::empty(120.0);
+        let t0 = p.add_track("808", ColorRgb::new(198, 92, 232), 0.8, false);
+        let c0 = p.add_clip(t0, "808.wav", Tick::ZERO, Tick::from_beats(8.0));
+
+        // Splitting outside bounds or leaving a half shorter than MIN_CLIP_LENGTH is a NoOp.
+        assert_eq!(
+            p.apply(Command::SplitClip {
+                clip_id: c0,
+                split_at: Tick::ZERO,
+            }),
+            CommandOutcome::NoOp
+        );
+        assert_eq!(
+            p.apply(Command::SplitClip {
+                clip_id: c0,
+                split_at: Tick::from_beats(8.0),
+            }),
+            CommandOutcome::NoOp
+        );
+
+        // Split at beat 3 (1.5s at 120 BPM = 72,000 samples at 48 kHz).
+        let CommandOutcome::CreatedClip(c_right) = p.apply(Command::SplitClip {
+            clip_id: c0,
+            split_at: Tick::from_beats(3.0),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+
+        let left = p.clip(c0).unwrap();
+        let right = p.clip(c_right).unwrap();
+        assert_eq!(left.start, Tick::ZERO);
+        assert_eq!(left.length, Tick::from_beats(3.0));
+        assert_eq!(left.source_offset_samples, 0);
+        assert_eq!(right.start, Tick::from_beats(3.0));
+        assert_eq!(right.length, Tick::from_beats(5.0));
+        assert_eq!(right.source_offset_samples, 72_000);
     }
 }

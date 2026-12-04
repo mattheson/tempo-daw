@@ -321,6 +321,23 @@ impl AppState {
         }
     }
 
+    /// Split the selected clip at `insert_marker`, selecting the newly created right half.
+    pub fn split_selected_clip_at_marker(&mut self) -> bool {
+        let Some(clip_id) = self.selected_clip else {
+            return false;
+        };
+        let split_at = self.project.insert_marker;
+        if let CommandOutcome::CreatedClip(right_id) = self.apply(Command::SplitClip {
+            clip_id,
+            split_at,
+        }) {
+            self.selected_clip = Some(right_id);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn clear_selection(&mut self) -> bool {
         let had = self.selected_clip.is_some();
         self.selected_clip = None;
@@ -394,6 +411,9 @@ impl AppState {
     ) -> bool {
         if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("d") {
             return self.duplicate_selected_clip();
+        }
+        if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("e") {
+            return self.split_selected_clip_at_marker();
         }
         if (modifiers.super_key || modifiers.ctrl) && key.eq_ignore_ascii_case("l") {
             return self.toggle_or_loop_selection();
