@@ -64,6 +64,7 @@ impl App {
             let icon = match hint {
                 CursorHint::Default => CursorIcon::Default,
                 CursorHint::Pointer => CursorIcon::Pointer,
+                CursorHint::IBeam => CursorIcon::Text,
                 CursorHint::EwResize => CursorIcon::EwResize,
                 CursorHint::NsResize => CursorIcon::NsResize,
             };
@@ -264,7 +265,11 @@ impl ApplicationHandler for App {
                 let timeline_bounds = self.interaction.bounds_of(timeline_id());
                 let changed = match &event.logical_key {
                     Key::Named(NamedKey::Space) => {
-                        self.state.toggle_playback();
+                        if mods.shift {
+                            self.state.continue_from_pause();
+                        } else {
+                            self.state.toggle_playback();
+                        }
                         true
                     }
                     Key::Named(NamedKey::Enter) => {

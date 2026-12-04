@@ -42,6 +42,9 @@ impl Theme {
     pub fn playhead() -> Color {
         Color::srgb(245, 118, 86, 1.0)
     }
+    pub fn insert_marker() -> Color {
+        Color::srgb(228, 236, 252, 0.88)
+    }
     pub fn lane_even() -> Color {
         Color::srgb(22, 24, 29, 1.0)
     }

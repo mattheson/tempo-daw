@@ -39,12 +39,16 @@ pub(crate) fn ruler_canvas<'a>(
             cx.insert_hitbox(id, bounds);
             cx.set_cursor(id, CursorHint::Pointer);
             cx.on_mouse_down(id, |ev, app: &mut AppState| {
-                let beat = app.viewport.x_to_beat(ev.x, ev.bounds.x).max(0.0);
-                app.apply(Command::SetPlayhead(Tick::from_beats(beat)));
+                let beat = app.viewport.x_to_beat(ev.x, ev.bounds.x);
+                let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
+                let tick = app.viewport.snap_tick(beat, bypass_snap);
+                app.seek_ruler(tick);
             });
             cx.on_drag(id, |ev, app: &mut AppState| {
-                let beat = app.viewport.x_to_beat(ev.x, ev.bounds.x).max(0.0);
-                app.apply(Command::SetPlayhead(Tick::from_beats(beat)));
+                let beat = app.viewport.x_to_beat(ev.x, ev.bounds.x);
+                let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
+                let tick = app.viewport.snap_tick(beat, bypass_snap);
+                app.seek_ruler(tick);
             });
             cx.on_scroll(id, |ev, app: &mut AppState| {
                 if ev.zoom_mod {
@@ -295,6 +299,24 @@ pub(crate) fn ruler_canvas<'a>(
                         Theme::ruler_label(),
                     );
                 }
+            }
+
+            // Stationary insert marker cap on the ruler (visible alongside moving playhead).
+            if project.insert_marker != project.playhead {
+                let marker_x = snap_px(
+                    bounds.x + vp.beat_to_local_x(project.insert_marker.to_beats()),
+                    scale,
+                );
+                cx.rounded_rect(
+                    marker_x - 3.5,
+                    bounds.bottom() - 8.0,
+                    7.0,
+                    8.0,
+                    2.0,
+                    Theme::insert_marker(),
+                    0.0,
+                    Color::TRANSPARENT,
+                );
             }
 
             // Playhead cap on the ruler.

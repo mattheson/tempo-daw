@@ -53,6 +53,7 @@ pub enum CursorHint {
     #[default]
     Default,
     Pointer,
+    IBeam,
     EwResize,
     NsResize,
 }

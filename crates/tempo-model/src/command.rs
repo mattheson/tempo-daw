@@ -20,6 +20,7 @@ pub enum Command {
         gain: f32,
     },
     SetPlayhead(Tick),
+    SetInsertMarker(Tick),
     SetTempo(f64),
     ToggleLoop,
     SetLoopRegion {
@@ -104,6 +105,14 @@ impl Project {
                     return CommandOutcome::NoOp;
                 }
                 self.playhead = clamped;
+                CommandOutcome::Applied
+            }
+            Command::SetInsertMarker(tick) => {
+                let clamped = tick.max(Tick::ZERO);
+                if clamped == self.insert_marker {
+                    return CommandOutcome::NoOp;
+                }
+                self.insert_marker = clamped;
                 CommandOutcome::Applied
             }
             Command::SetTempo(bpm) => {

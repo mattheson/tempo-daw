@@ -53,6 +53,7 @@ pub struct AppState {
     pub track_meters: Vec<MeterBallistics>,
     pub master_meter: MeterBallistics,
     pub master_clipped: bool,
+    paused_playhead: Tick,
     last_meter_tick: Instant,
     audio: Option<AudioHost>,
     audio_dirty: bool,
@@ -78,6 +79,7 @@ impl AppState {
             track_meters: vec![MeterBallistics::default(); track_count],
             master_meter: MeterBallistics::default(),
             master_clipped: false,
+            paused_playhead: Tick::ZERO,
             last_meter_tick: Instant::now(),
             audio,
             audio_dirty: false,
@@ -94,6 +96,7 @@ impl AppState {
     /// Apply a `Command` to the project and schedule lock-free audio engine synchronization.
     pub fn apply(&mut self, cmd: Command) -> CommandOutcome {
         let is_seek = matches!(cmd, Command::SetPlayhead(_));
+        let is_marker = matches!(cmd, Command::SetInsertMarker(_));
         let is_tempo = matches!(cmd, Command::SetTempo(_));
         let outcome = self.project.apply(cmd);
         if outcome != CommandOutcome::NoOp {
@@ -101,7 +104,7 @@ impl AppState {
                 if let Some(audio) = self.audio.as_mut() {
                     audio.seek_tick(self.project.playhead, &self.project.tempo);
                 }
-            } else {
+            } else if !is_marker {
                 self.audio_dirty = true;
                 if is_tempo {
                     if let Some(audio) = self.audio.as_mut() {
@@ -157,17 +160,75 @@ impl AppState {
         self.toggle_loop()
     }
 
-    pub fn toggle_playback(&mut self) -> bool {
-        self.flush_audio_sync();
-        if let Some(audio) = self.audio.as_mut() {
-            audio.toggle_playback()
-        } else {
-            false
+    /// Place the insert marker without interrupting active playback.
+    /// When stopped, also moves the playhead and pause position so Space/clock stay in sync.
+    pub fn place_insert_marker(&mut self, tick: Tick) {
+        let clamped = tick.max(Tick::ZERO);
+        self.apply(Command::SetInsertMarker(clamped));
+        if !self.is_playing() {
+            self.paused_playhead = clamped;
+            self.apply(Command::SetPlayhead(clamped));
         }
     }
 
+    /// Seek directly from the ruler (updates both live playhead and insert marker without auto-playing).
+    pub fn seek_ruler(&mut self, tick: Tick) {
+        let clamped = tick.max(Tick::ZERO);
+        self.paused_playhead = clamped;
+        self.apply(Command::SetInsertMarker(clamped));
+        self.apply(Command::SetPlayhead(clamped));
+    }
+
+    /// Start playback from `insert_marker`, or stop back to `insert_marker` (saving the stop position).
+    pub fn toggle_playback(&mut self) -> bool {
+        self.flush_audio_sync();
+        if self.is_playing() {
+            self.stop_to_insert_marker();
+            false
+        } else {
+            let start = self.project.insert_marker;
+            self.project.playhead = start;
+            if let Some(audio) = self.audio.as_mut() {
+                audio.seek_tick(start, &self.project.tempo);
+                audio.play();
+                audio.is_playing()
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Resume playback from where it last stopped, or stop if already playing.
+    pub fn continue_from_pause(&mut self) -> bool {
+        self.flush_audio_sync();
+        if self.is_playing() {
+            self.stop_to_insert_marker();
+            false
+        } else {
+            let start = self.paused_playhead;
+            self.project.playhead = start;
+            if let Some(audio) = self.audio.as_mut() {
+                audio.seek_tick(start, &self.project.tempo);
+                audio.play();
+                audio.is_playing()
+            } else {
+                false
+            }
+        }
+    }
+
+    fn stop_to_insert_marker(&mut self) {
+        if let Some(audio) = self.audio.as_mut() {
+            let current = audio.playhead_tick(&self.project.tempo, &self.project.loop_region);
+            self.paused_playhead = current;
+            audio.pause();
+        }
+        // Park visual playhead on the insert marker while letting the audio pause tail decay cleanly.
+        self.project.playhead = self.project.insert_marker;
+    }
+
     pub fn return_to_zero(&mut self) {
-        self.apply(Command::SetPlayhead(Tick::ZERO));
+        self.seek_ruler(Tick::ZERO);
     }
 
     /// Push any pending project edits to the audio thread and reclaim dropped snapshots.

@@ -15,6 +15,10 @@ const CLIP_PAD_Y: f32 = 4.0;
 const CLIP_HEADER_H: f32 = 16.0;
 const MAX_TRIM_HANDLE_W: f32 = 7.0;
 
+fn clip_header_id(clip_id: ClipId) -> ElementId {
+    ElementId::new(("clip_header", clip_id))
+}
+
 fn clip_body_id(clip_id: ClipId) -> ElementId {
     ElementId::new(("clip_body", clip_id))
 }
@@ -56,10 +60,17 @@ pub(crate) fn timeline_canvas<'a>(
     canvas(
         move |bounds, cx| {
             let bg_id = timeline_id();
+            let timeline_origin_x = bounds.x;
+            let timeline_origin_y = bounds.y;
             cx.insert_hitbox(bg_id, bounds);
-            cx.on_mouse_down(bg_id, |_ev, app: &mut AppState| {
+            cx.set_cursor(bg_id, CursorHint::IBeam);
+            cx.on_mouse_down(bg_id, move |ev, app: &mut AppState| {
                 app.selected_clip = None;
                 app.drag = None;
+                let beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
+                let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
+                let tick = app.viewport.snap_tick(beat, bypass_snap);
+                app.place_insert_marker(tick);
             });
             cx.on_scroll(bg_id, |ev, app: &mut AppState| {
                 if ev.zoom_mod {
@@ -82,9 +93,6 @@ pub(crate) fn timeline_canvas<'a>(
                 app.viewport.pan(ev.dx, ev.dy, count, ev.bounds.h);
             });
 
-            let timeline_origin_x = bounds.x;
-            let timeline_origin_y = bounds.y;
-
             for item in &project.clips {
                 let Some(track_idx) = project.track_index(item.track_id) else {
                     continue;
@@ -94,9 +102,28 @@ pub(crate) fn timeline_canvas<'a>(
                 };
 
                 let cid = item.id;
-                let body_id = clip_body_id(cid);
-                cx.insert_hitbox(body_id, rect);
-                cx.on_mouse_down(body_id, move |ev, app: &mut AppState| {
+                let header_h = CLIP_HEADER_H.min(rect.h);
+                let body_h = (rect.h - header_h).max(0.0);
+
+                // Lower waveform body: clicking selects the clip and places the insert marker inside it.
+                if body_h > 0.0 {
+                    let body_id = clip_body_id(cid);
+                    cx.insert_hitbox(body_id, Rect::new(rect.x, rect.y + header_h, rect.w, body_h));
+                    cx.set_cursor(body_id, CursorHint::IBeam);
+                    cx.on_mouse_down(body_id, move |ev, app: &mut AppState| {
+                        app.selected_clip = Some(cid);
+                        app.drag = None;
+                        let beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
+                        let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
+                        let tick = app.viewport.snap_tick(beat, bypass_snap);
+                        app.place_insert_marker(tick);
+                    });
+                }
+
+                // Top title bar: clicking selects the clip and dragging moves (or Alt-duplicates) it.
+                let header_id = clip_header_id(cid);
+                cx.insert_hitbox(header_id, Rect::new(rect.x, rect.y, rect.w, header_h));
+                cx.on_mouse_down(header_id, move |ev, app: &mut AppState| {
                     let Some(clip) = app.project().clip(cid) else {
                         return;
                     };
@@ -112,7 +139,7 @@ pub(crate) fn timeline_canvas<'a>(
                         },
                     });
                 });
-                cx.on_drag(body_id, move |ev, app: &mut AppState| {
+                cx.on_drag(header_id, move |ev, app: &mut AppState| {
                     let Some(mut drag) = app.drag else {
                         return;
                     };
@@ -168,7 +195,7 @@ pub(crate) fn timeline_canvas<'a>(
                         start: target_start,
                     });
                 });
-                cx.on_mouse_up(body_id, |app: &mut AppState| {
+                cx.on_mouse_up(header_id, |app: &mut AppState| {
                     app.end_drag();
                 });
 
@@ -377,14 +404,17 @@ pub(crate) fn timeline_canvas<'a>(
                 let (x0, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
 
                 let cid = item.id;
+                let header_id = clip_header_id(cid);
                 let body_id = clip_body_id(cid);
                 let left_id = clip_trim_left_id(cid);
                 let right_id = clip_trim_right_id(cid);
 
                 let selected = selected_clip == Some(cid);
+                let header_hot = cx.is_hovered(header_id) || cx.is_active(header_id);
                 let trim_left_hot = cx.is_hovered(left_id) || cx.is_active(left_id);
                 let trim_right_hot = cx.is_hovered(right_id) || cx.is_active(right_id);
-                let hovered = cx.is_hovered(body_id)
+                let hovered = header_hot
+                    || cx.is_hovered(body_id)
                     || cx.is_active(body_id)
                     || trim_left_hot
                     || trim_right_hot;
@@ -401,8 +431,10 @@ pub(crate) fn timeline_canvas<'a>(
                 };
                 let header_alpha = if !audible {
                     0.26
-                } else if selected || hovered {
-                    0.96
+                } else if selected || header_hot {
+                    0.98
+                } else if hovered {
+                    0.88
                 } else {
                     0.80
                 };
@@ -538,7 +570,21 @@ pub(crate) fn timeline_canvas<'a>(
                 }
             }
 
-            // 5. Playhead vertical line (drawn last so it always composites cleanly on top of clips & waveforms).
+            // 5. Stationary insert marker + live playhead line (always on top of clips & waveforms).
+            if project.insert_marker != project.playhead {
+                let marker_x = snap_px(
+                    bounds.x + vp.beat_to_local_x(project.insert_marker.to_beats()),
+                    scale,
+                );
+                cx.rect(
+                    marker_x,
+                    bounds.y,
+                    px1.max(1.0),
+                    bounds.h,
+                    Theme::insert_marker(),
+                );
+            }
+
             let playhead_x = snap_px(
                 bounds.x + vp.beat_to_local_x(project.playhead.to_beats()),
                 scale,
