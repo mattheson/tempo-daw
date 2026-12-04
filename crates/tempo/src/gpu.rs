@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use tempo_model::{AudioAssetId, AudioData};
 use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop, window::Window};
 
-use crate::quad::{ClipRect, Color, QuadBatch, QuadInstance, QuadPipeline};
+use crate::quad::{ClipRect, Color, Corner, Direction, QuadBatch, QuadInstance, QuadPipeline};
 use crate::text::{FontSystem, GlyphBatch, TextPipeline};
 use crate::ui::{Element, InteractionState, render_ui_frame};
 use crate::waveform::{WaveformBatch, WaveformPipeline};
@@ -83,6 +83,58 @@ impl SceneBatch {
             border_color: border_color.to_array(),
             clip_rect: clip.to_array(),
             style: [radius, border_width, 0.0, 0.0],
+        });
+        self.record_quad(idx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn triangle(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        dir: Direction,
+        fill: Color,
+        border_width: f32,
+        border_color: Color,
+        clip: ClipRect,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let idx = self.quads.push(QuadInstance {
+            bounds: [x, y, w, h],
+            fill_color: fill.to_array(),
+            border_color: border_color.to_array(),
+            clip_rect: clip.to_array(),
+            style: [0.0, border_width, 1.0, (dir as u32) as f32],
+        });
+        self.record_quad(idx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wedge(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner: Corner,
+        fill: Color,
+        border_width: f32,
+        border_color: Color,
+        clip: ClipRect,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let idx = self.quads.push(QuadInstance {
+            bounds: [x, y, w, h],
+            fill_color: fill.to_array(),
+            border_color: border_color.to_array(),
+            clip_rect: clip.to_array(),
+            style: [0.0, border_width, 2.0, (corner as u32) as f32],
         });
         self.record_quad(idx);
     }

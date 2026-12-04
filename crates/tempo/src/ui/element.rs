@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tempo_model::{AudioAssetId, AudioData};
 
 use crate::gpu::SceneBatch;
-use crate::quad::{ClipRect, Color};
+use crate::quad::{ClipRect, Color, Corner, Direction};
 use crate::text::FontSystem;
 use crate::ui::fnv::FnvHasher;
 use crate::ui::layout::{LayoutStyle, Rect};
@@ -572,6 +572,37 @@ impl<'a> PaintCx<'a> {
     ) {
         self.scene
             .rounded_rect(x, y, w, h, radius, fill, border_width, border_color, clip);
+    }
+
+    #[allow(dead_code)]
+    pub fn triangle(&mut self, x: f32, y: f32, w: f32, h: f32, dir: Direction, fill: Color) {
+        let clip = self.current_clip();
+        self.scene
+            .triangle(x, y, w, h, dir, fill, 0.0, Color::TRANSPARENT, clip);
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn triangle_bordered(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        dir: Direction,
+        fill: Color,
+        border_width: f32,
+        border_color: Color,
+    ) {
+        let clip = self.current_clip();
+        self.scene
+            .triangle(x, y, w, h, dir, fill, border_width, border_color, clip);
+    }
+
+    #[allow(dead_code)]
+    pub fn wedge(&mut self, x: f32, y: f32, w: f32, h: f32, corner: Corner, fill: Color) {
+        let clip = self.current_clip();
+        self.scene
+            .wedge(x, y, w, h, corner, fill, 0.0, Color::TRANSPARENT, clip);
     }
 
     #[allow(clippy::too_many_arguments)]
