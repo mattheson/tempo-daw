@@ -52,7 +52,8 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                         .child(div().grow())
                         .child(
                             text(format!("{}", project.tracks.len()))
-                                .size(10.0)
+                                .size(10.5)
+                                .mono()
                                 .color(Theme::label_subtle()),
                         ),
                 )

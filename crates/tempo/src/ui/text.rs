@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::quad::Color;
+use crate::text::FontFace;
 use crate::ui::element::{Element, MeasureCx, PaintCx, PrepaintCx};
 use crate::ui::layout::{LayoutStyle, Rect, Size};
 
@@ -8,6 +9,7 @@ use crate::ui::layout::{LayoutStyle, Rect, Size};
 pub struct Text<'a> {
     content: Cow<'a, str>,
     font_size: f32,
+    face: FontFace,
     color: Color,
     bounds: Rect,
 }
@@ -16,14 +18,36 @@ pub fn text<'a>(content: impl Into<Cow<'a, str>>) -> Text<'a> {
     Text {
         content: content.into(),
         font_size: 12.0,
-        color: Color::srgb(220, 226, 238, 1.0),
+        face: FontFace::UiRegular,
+        color: Color::srgb(236, 237, 239, 1.0),
         bounds: Rect::default(),
     }
 }
 
+#[allow(dead_code)]
 impl<'a> Text<'a> {
     pub fn size(mut self, px: f32) -> Self {
         self.font_size = px;
+        self
+    }
+
+    pub fn medium(mut self) -> Self {
+        self.face = FontFace::UiMedium;
+        self
+    }
+
+    pub fn mono(mut self) -> Self {
+        self.face = FontFace::MonoRegular;
+        self
+    }
+
+    pub fn mono_medium(mut self) -> Self {
+        self.face = FontFace::MonoMedium;
+        self
+    }
+
+    pub fn face(mut self, face: FontFace) -> Self {
+        self.face = face;
         self
     }
 
@@ -44,7 +68,7 @@ impl<S> Element<S> for Text<'_> {
 
     fn measure(&mut self, cx: &MeasureCx) -> (f32, f32) {
         cx.fonts
-            .measure_text(&self.content, self.font_size, cx.scale_factor)
+            .measure_text(&self.content, self.font_size, self.face, cx.scale_factor)
     }
 
     fn arrange(&mut self, bounds: Rect) {
@@ -59,6 +83,7 @@ impl<S> Element<S> for Text<'_> {
             self.bounds.y,
             &self.content,
             self.font_size,
+            self.face,
             self.color,
         );
     }

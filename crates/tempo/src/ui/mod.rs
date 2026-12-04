@@ -13,6 +13,7 @@ pub use layout::{Align, Edges, Rect};
 pub use text::text;
 
 use crate::gpu::SceneBatch;
+pub use crate::text::FontFace;
 use crate::text::FontSystem;
 
 /// Run layout, hitbox/handler collection (`prepaint`), and primitive emission (`paint`).

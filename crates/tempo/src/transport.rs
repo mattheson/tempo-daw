@@ -4,7 +4,7 @@ use tempo_model::Command;
 use crate::app::{AppState, BounceStatus};
 use crate::arrangement::Theme;
 use crate::quad::Color;
-use crate::ui::{Align, CursorHint, Div, ElementId, PaintCx, Rect, canvas, div, text};
+use crate::ui::{Align, CursorHint, Div, ElementId, FontFace, PaintCx, Rect, canvas, div, text};
 
 pub const TRANSPORT_BAR_HEIGHT: f32 = 40.0;
 
@@ -254,7 +254,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         .gap(10.0)
         .bg(bar_bg)
         // Brand label.
-        .child(text("Tempo").size(12.5).color(Theme::text_primary()))
+        .child(text("Tempo").size(12.5).medium().color(Theme::text_primary()))
         // Return-to-zero button.
         .child(
             div()
@@ -269,7 +269,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 .on_click(|app: &mut AppState| {
                     app.return_to_zero();
                 })
-                .child(text("|<").size(10.5).color(Theme::text_secondary())),
+                .child(text("|<").size(10.5).mono().color(Theme::text_secondary())),
         )
         // Play / Stop toggle button.
         .child(
@@ -287,7 +287,8 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 })
                 .child(
                     text(if playing { "Stop" } else { "Play" })
-                        .size(11.0)
+                        .size(11.5)
+                        .medium()
                         .color(if playing {
                             accent_ink
                         } else {
@@ -311,7 +312,8 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 })
                 .child(
                     text("Loop")
-                        .size(11.0)
+                        .size(11.5)
+                        .medium()
                         .color(if looping {
                             accent_ink
                         } else {
@@ -323,12 +325,17 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         .child(
             div()
                 .row()
-                .size(72.0, 24.0)
+                .size(76.0, 24.0)
                 .center()
                 .rounded(5.0)
                 .bg(slot_bg)
                 .border(1.0, slot_border)
-                .child(text(pos_label).size(12.0).color(Theme::text_primary())),
+                .child(
+                    text(pos_label)
+                        .size(13.5)
+                        .mono_medium()
+                        .color(Theme::text_primary()),
+                ),
         )
         // Draggable / scrollable BPM readout.
         .child(
@@ -392,10 +399,15 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                         } else {
                             Theme::text_primary()
                         };
-                        let (tw, th) = cx.fonts.measure_text(&bpm_label, 11.5, cx.scale_factor);
+                        let (tw, th) = cx.fonts.measure_text(
+                            &bpm_label,
+                            11.5,
+                            FontFace::MonoRegular,
+                            cx.scale_factor,
+                        );
                         let tx = bounds.x + (bounds.w - tw) * 0.5;
                         let ty = bounds.y + (bounds.h - th) * 0.5;
-                        cx.draw_text(tx, ty, &bpm_label, 11.5, color);
+                        cx.draw_text(tx, ty, &bpm_label, 11.5, FontFace::MonoRegular, color);
                     },
                 )),
         )
@@ -414,7 +426,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 .on_click(|app: &mut AppState| {
                     app.start_bounce();
                 })
-                .child(text(export_label).size(9.5).color(export_fg)),
+                .child(text(export_label).size(11.5).medium().color(export_fg)),
         )
         // Master stereo meter + clip indicator.
         .child(
@@ -454,6 +466,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                         .child(
                             text("Clip")
                                 .size(9.5)
+                                .medium()
                                 .color(if clipped {
                                     Color::WHITE
                                 } else {

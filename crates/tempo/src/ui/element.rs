@@ -6,7 +6,7 @@ use tempo_model::{AudioAssetId, AudioData};
 
 use crate::gpu::SceneBatch;
 use crate::quad::{ClipRect, Color, Corner, Direction};
-use crate::text::FontSystem;
+use crate::text::{FontFace, FontSystem};
 use crate::ui::fnv::FnvHasher;
 use crate::ui::layout::{LayoutStyle, Rect};
 
@@ -636,13 +636,22 @@ impl<'a> PaintCx<'a> {
         );
     }
 
-    pub fn draw_text(&mut self, x: f32, y: f32, text: &str, size: f32, color: Color) {
+    pub fn draw_text(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        size: f32,
+        face: FontFace,
+        color: Color,
+    ) {
         let clip = self.current_clip();
         let range = self.fonts.push_text(
             x,
             y,
             text,
             size,
+            face,
             self.scale_factor,
             color,
             clip,
@@ -651,12 +660,14 @@ impl<'a> PaintCx<'a> {
         self.scene.record_glyph_range(range);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_clipped(
         &mut self,
         x: f32,
         y: f32,
         text: &str,
         size: f32,
+        face: FontFace,
         color: Color,
         clip: ClipRect,
     ) {
@@ -665,6 +676,7 @@ impl<'a> PaintCx<'a> {
             y,
             text,
             size,
+            face,
             self.scale_factor,
             color,
             clip,

@@ -6,7 +6,7 @@ use crate::app::{AppState, ClipDrag, DragKind};
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::arrangement::{snap_px, timeline_id};
 use crate::quad::{ClipRect, Color};
-use crate::ui::{CursorHint, Element, ElementId, Rect, canvas};
+use crate::ui::{CursorHint, Element, ElementId, FontFace, Rect, canvas};
 use crate::viewport::{GridLevels, Viewport};
 
 const CLIP_PAD_Y: f32 = 3.0;
@@ -526,6 +526,7 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                                     y + 1.5,
                                     label,
                                     10.5,
+                                    FontFace::UiMedium,
                                     ink,
                                     text_clip,
                                 );

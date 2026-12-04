@@ -4,7 +4,7 @@ use crate::app::{AppState, LoopDrag, LoopDragKind};
 use crate::arrangement::snap_px;
 use crate::arrangement::theme::Theme;
 use crate::quad::Color;
-use crate::ui::{CursorHint, Element, ElementId, Rect, canvas};
+use crate::ui::{CursorHint, Element, ElementId, FontFace, Rect, canvas};
 use crate::viewport::{GridLevels, Viewport};
 
 const LOOP_BRACE_TOP: f32 = 2.0;
@@ -294,7 +294,7 @@ pub(crate) fn ruler_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a
                     bounds.bottom() - 14.0,
                     px1,
                     14.0,
-                    Color::srgb(156, 166, 186, 0.85),
+                    Theme::line3(),
                 );
                 if i >= 0 {
                     let bar_num = (beat / Viewport::BEATS_PER_BAR).round() as i64 + 1;
@@ -303,6 +303,7 @@ pub(crate) fn ruler_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a
                         bounds.y + LOOP_BRACE_TOP + LOOP_BRACE_H + 3.0,
                         &bar_num.to_string(),
                         10.5,
+                        FontFace::MonoRegular,
                         Theme::ruler_label(),
                     );
                 }

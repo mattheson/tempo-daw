@@ -128,7 +128,8 @@ fn track_header_card<'a>(
                                         .clip()
                                         .child(
                                             text(track.name.as_str())
-                                                .size(12.0)
+                                                .size(12.5)
+                                                .medium()
                                                 .color(name_color),
                                         ),
                                 )
@@ -145,7 +146,7 @@ fn track_header_card<'a>(
                                         .on_click(move |app: &mut AppState| {
                                             app.apply(Command::ToggleTrackMute(track_id));
                                         })
-                                        .child(text("M").size(10.0).color(mute_fg)),
+                                        .child(text("M").size(10.0).medium().color(mute_fg)),
                                 )
                                 .child(
                                     div()
@@ -160,7 +161,7 @@ fn track_header_card<'a>(
                                         .on_click(move |app: &mut AppState| {
                                             app.apply(Command::ToggleTrackSolo(track_id));
                                         })
-                                        .child(text("S").size(10.0).color(solo_fg)),
+                                        .child(text("S").size(10.0).medium().color(solo_fg)),
                                 ),
                         )
                         .child(div().grow())

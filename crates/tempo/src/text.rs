@@ -8,13 +8,27 @@ use fontdue::{Font, FontSettings};
 use crate::quad::{ClipRect, Color};
 
 const TEXT_SHADER_SRC: &str = include_str!("shaders/text.wgsl");
-const DEFAULT_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf");
+const GEIST_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
+const GEIST_MEDIUM_BYTES: &[u8] = include_bytes!("../assets/fonts/Geist-Medium.ttf");
+const GEIST_MONO_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/GeistMono-Regular.ttf");
+const GEIST_MONO_MEDIUM_BYTES: &[u8] = include_bytes!("../assets/fonts/GeistMono-Medium.ttf");
 
 const ATLAS_SIZE: u32 = 1024;
 const ATLAS_GUTTER: u32 = 1;
 
+/// Embedded typeface/weight slot sharing the single `R8Unorm` glyph atlas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontFace {
+    #[default]
+    UiRegular = 0,
+    UiMedium = 1,
+    MonoRegular = 2,
+    MonoMedium = 3,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphKey {
+    face: FontFace,
     ch: char,
     size_phys: u16,
 }
@@ -40,7 +54,7 @@ pub struct PendingUpload {
 /// CPU glyph cache and shelf packer backed by `fontdue`.
 /// Produces pending `R8Unorm` texture sub-uploads without holding GPU handles.
 pub struct FontSystem {
-    font: Font,
+    fonts: [Font; 4],
     cache: HashMap<GlyphKey, CachedGlyph>,
     shelf_x: u32,
     shelf_y: u32,
@@ -51,11 +65,18 @@ pub struct FontSystem {
 
 impl FontSystem {
     pub fn new() -> Self {
-        let font = Font::from_bytes(DEFAULT_FONT_BYTES, FontSettings::default())
-            .expect("embedded font failed to parse");
+        let parse = |bytes: &[u8]| {
+            Font::from_bytes(bytes, FontSettings::default())
+                .expect("embedded font failed to parse")
+        };
         Self {
-            font,
-            cache: HashMap::with_capacity(256),
+            fonts: [
+                parse(GEIST_REGULAR_BYTES),
+                parse(GEIST_MEDIUM_BYTES),
+                parse(GEIST_MONO_REGULAR_BYTES),
+                parse(GEIST_MONO_MEDIUM_BYTES),
+            ],
+            cache: HashMap::with_capacity(512),
             shelf_x: ATLAS_GUTTER,
             shelf_y: ATLAS_GUTTER,
             shelf_h: 0,
@@ -64,20 +85,31 @@ impl FontSystem {
         }
     }
 
-    /// Measure single-line `(width, height)` in logical pixels at the given font size and DPI scale.
-    pub fn measure_text(&self, text: &str, size_logical: f32, scale: f32) -> (f32, f32) {
+    fn font(&self, face: FontFace) -> &Font {
+        &self.fonts[face as usize]
+    }
+
+    /// Measure single-line `(width, height)` in logical pixels at the given font face, size, and DPI scale.
+    pub fn measure_text(
+        &self,
+        text: &str,
+        size_logical: f32,
+        face: FontFace,
+        scale: f32,
+    ) -> (f32, f32) {
         let size_phys = (size_logical * scale).round().max(1.0);
-        let line_h = self.line_metrics_phys(size_phys).1 / scale;
+        let font = self.font(face);
+        let line_h = self.line_metrics_phys(face, size_phys).1 / scale;
 
         let mut width_phys = 0.0f32;
         let mut prev: Option<char> = None;
         for ch in text.chars() {
             if let Some(p) = prev {
-                if let Some(kern) = self.font.horizontal_kern(p, ch, size_phys) {
+                if let Some(kern) = font.horizontal_kern(p, ch, size_phys) {
                     width_phys += kern;
                 }
             }
-            width_phys += self.font.metrics(ch, size_phys).advance_width;
+            width_phys += font.metrics(ch, size_phys).advance_width;
             prev = Some(ch);
         }
 
@@ -93,6 +125,7 @@ impl FontSystem {
         y: f32,
         text: &str,
         size_logical: f32,
+        face: FontFace,
         scale: f32,
         color: Color,
         clip: ClipRect,
@@ -101,7 +134,7 @@ impl FontSystem {
         let start = batch.len() as u32;
         let size_phys_f = (size_logical * scale).round().max(1.0);
         let size_phys = size_phys_f.min(u16::MAX as f32) as u16;
-        let (ascent_phys, _) = self.line_metrics_phys(size_phys_f);
+        let (ascent_phys, _) = self.line_metrics_phys(face, size_phys_f);
         let baseline_y_phys = (y * scale + ascent_phys).round();
 
         let mut pen_x_phys = (x * scale).round();
@@ -109,12 +142,12 @@ impl FontSystem {
 
         for ch in text.chars() {
             if let Some(p) = prev {
-                if let Some(kern) = self.font.horizontal_kern(p, ch, size_phys_f) {
+                if let Some(kern) = self.font(face).horizontal_kern(p, ch, size_phys_f) {
                     pen_x_phys += kern;
                 }
             }
 
-            let glyph = self.get_or_rasterize(ch, size_phys);
+            let glyph = self.get_or_rasterize(face, ch, size_phys);
             if glyph.width > 0 && glyph.height > 0 {
                 let gx_phys = (pen_x_phys + glyph.xmin as f32).round();
                 let gy_phys = baseline_y_phys - (glyph.ymin as f32 + glyph.height as f32);
@@ -147,8 +180,8 @@ impl FontSystem {
         std::mem::take(&mut self.pending_uploads)
     }
 
-    fn line_metrics_phys(&self, size_phys: f32) -> (f32, f32) {
-        if let Some(lm) = self.font.horizontal_line_metrics(size_phys) {
+    fn line_metrics_phys(&self, face: FontFace, size_phys: f32) -> (f32, f32) {
+        if let Some(lm) = self.font(face).horizontal_line_metrics(size_phys) {
             (lm.ascent, (lm.ascent - lm.descent).max(size_phys))
         } else {
             (size_phys * 0.8, size_phys)
@@ -164,13 +197,17 @@ impl FontSystem {
         self.atlas_reset = true;
     }
 
-    fn get_or_rasterize(&mut self, ch: char, size_phys: u16) -> CachedGlyph {
-        let key = GlyphKey { ch, size_phys };
+    fn get_or_rasterize(&mut self, face: FontFace, ch: char, size_phys: u16) -> CachedGlyph {
+        let key = GlyphKey {
+            face,
+            ch,
+            size_phys,
+        };
         if let Some(&cached) = self.cache.get(&key) {
             return cached;
         }
 
-        let (metrics, bitmap) = self.font.rasterize(ch, size_phys as f32);
+        let (metrics, bitmap) = self.fonts[face as usize].rasterize(ch, size_phys as f32);
         let w = metrics.width as u32;
         let h = metrics.height as u32;
 
@@ -542,5 +579,30 @@ impl TextPipeline {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.draw(0..6, range);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_geist_faces_parse_and_mono_digits_are_tabular() {
+        let fonts = FontSystem::new();
+        for face in [
+            FontFace::UiRegular,
+            FontFace::UiMedium,
+            FontFace::MonoRegular,
+            FontFace::MonoMedium,
+        ] {
+            let (w, h) = fonts.measure_text("Tempo 120.0", 12.0, face, 2.0);
+            assert!(w > 20.0 && h > 8.0);
+        }
+
+        for mono in [FontFace::MonoRegular, FontFace::MonoMedium] {
+            let (w_zero, _) = fonts.measure_text("000.0", 14.0, mono, 2.0);
+            let (w_one, _) = fonts.measure_text("111.1", 14.0, mono, 2.0);
+            assert!((w_zero - w_one).abs() < 1e-4);
+        }
     }
 }
