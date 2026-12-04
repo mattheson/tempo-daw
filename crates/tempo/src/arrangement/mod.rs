@@ -1,3 +1,4 @@
+mod clip;
 mod ruler;
 mod theme;
 mod timeline;
