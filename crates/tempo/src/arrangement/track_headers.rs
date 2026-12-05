@@ -1,3 +1,4 @@
+use tempo_engine::linear_to_db;
 use tempo_model::{Command, Track, TrackId};
 
 use crate::app::AppState;
@@ -14,17 +15,15 @@ fn track_gain_id(track_id: TrackId) -> ElementId {
 }
 
 fn format_gain_db(gain: f32) -> String {
-    if gain <= 0.001 {
+    let db = linear_to_db(gain);
+    if !db.is_finite() || gain <= 0.001 {
         "\u{2212}\u{221E} dB".to_string()
+    } else if db.abs() < 0.05 {
+        "0.0 dB".to_string()
+    } else if db < 0.0 {
+        format!("\u{2212}{:.1} dB", -db)
     } else {
-        let db = 20.0 * gain.log10();
-        if db.abs() < 0.05 {
-            "0.0 dB".to_string()
-        } else if db < 0.0 {
-            format!("\u{2212}{:.1} dB", -db)
-        } else {
-            format!("+{db:.1} dB")
-        }
+        format!("+{db:.1} dB")
     }
 }
 

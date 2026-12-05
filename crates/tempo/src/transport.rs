@@ -1,4 +1,4 @@
-use tempo_engine::MeterReading;
+use tempo_engine::{MeterReading, db_to_linear};
 use tempo_model::Command;
 
 use crate::app::{AppState, BounceStatus};
@@ -50,8 +50,8 @@ impl MeterBallistics {
     /// Update meter ballistics from raw linear amplitudes over elapsed frame delta `dt_sec`.
     pub fn update(&mut self, reading: MeterReading, dt_sec: f32) {
         let dt = dt_sec.clamp(0.0, 0.1);
-        let decay = 10.0_f32.powf((-METER_FALLOFF_DB_PER_SEC * dt) / 20.0);
-        let hold_decay = 10.0_f32.powf((-PEAK_HOLD_FALLOFF_DB_PER_SEC * dt) / 20.0);
+        let decay = db_to_linear(-METER_FALLOFF_DB_PER_SEC * dt);
+        let hold_decay = db_to_linear(-PEAK_HOLD_FALLOFF_DB_PER_SEC * dt);
 
         self.peak_l = reading.peak_l.max(self.peak_l * decay);
         self.peak_r = reading.peak_r.max(self.peak_r * decay);
@@ -101,11 +101,7 @@ fn update_hold(hold: &mut f32, timer: &mut f32, sample_peak: f32, dt: f32, hold_
 /// Map a linear amplitude to `0.0..=1.0` on a `-60 dBFS .. 0 dBFS` meter scale.
 #[inline]
 pub fn linear_to_meter_norm(linear: f32) -> f32 {
-    if linear <= 1e-4 {
-        return 0.0;
-    }
-    let db = 20.0 * linear.log10();
-    ((db - METER_MIN_DB) / -METER_MIN_DB).clamp(0.0, 1.0)
+    tempo_engine::linear_to_meter_norm(linear, METER_MIN_DB)
 }
 
 #[inline]
@@ -448,7 +444,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     let playhead = app.playhead();
     let (bar, beat, sixteenth) = playhead.bar_beat_sixteenth();
     let pos_label = format!("{bar}.{beat}.{sixteenth}");
-    let elapsed_secs = playhead.to_beats() * (60.0 / project.tempo.bpm.max(1.0));
+    let elapsed_secs = project.tempo.tick_to_seconds(playhead);
     let time_label = format_elapsed_time(elapsed_secs);
     let bpm_num = format!("{:.2}", project.tempo.bpm);
     let master_meter = app.master_meter();

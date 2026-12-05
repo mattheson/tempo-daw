@@ -545,7 +545,7 @@ fn paint_clip_waveform(
         return;
     }
 
-    let samples_per_beat = asset.sample_rate as f64 * (60.0 / project.tempo.bpm);
+    let samples_per_beat = project.tempo.samples_per_beat(asset.sample_rate);
     let spp_logical = (samples_per_beat / vp.px_per_beat as f64) as f32;
     cx.draw_waveform(
         asset_id,

@@ -4,6 +4,8 @@ mod theme;
 mod timeline;
 mod track_headers;
 
+use tempo_engine::MAX_BLOCK_SIZE;
+
 use crate::app::AppState;
 use crate::transport::build_transport_bar;
 use crate::ui::{Align, Div, ElementId, div, text};
@@ -34,7 +36,7 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     } else {
         format!("{:.1} kHz", sample_rate as f32 / 1000.0)
     };
-    let block_ms = 128.0 / sample_rate as f32 * 1000.0;
+    let block_ms = MAX_BLOCK_SIZE as f32 / sample_rate as f32 * 1000.0;
     let snap_label = GridLevels::for_zoom(app.viewport.px_per_beat).snap_label();
 
     let mut bar = div()
@@ -51,7 +53,12 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 .row()
                 .align_items(Align::Center)
                 .gap(4.0)
-                .child(text("128").size(10.5).mono().color(Theme::text_secondary()))
+                .child(
+                    text(format!("{MAX_BLOCK_SIZE}"))
+                        .size(10.5)
+                        .mono()
+                        .color(Theme::text_secondary()),
+                )
                 .child(text("smp").size(10.5).mono().color(Theme::text_tertiary())),
         )
         .child(
@@ -72,7 +79,7 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     if let Some(clip) = app.selected_clip.and_then(|id| project.clip(id)) {
         let (sb, sbeat, s16) = clip.start.bar_beat_sixteenth();
         let (eb, ebeat, e16) = clip.end().bar_beat_sixteenth();
-        let dur_sec = clip.length.to_beats() * (60.0 / project.tempo.bpm.max(1.0));
+        let dur_sec = project.tempo.seconds_between_ticks(clip.start, clip.end());
         let range = format!(
             " · {sb}.{sbeat}.{s16} - {eb}.{ebeat}.{e16} · {dur_sec:.2} s"
         );

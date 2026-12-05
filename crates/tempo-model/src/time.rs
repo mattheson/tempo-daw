@@ -91,8 +91,16 @@ impl TempoMap {
         tick.to_beats() * (60.0 / self.bpm)
     }
 
+    pub fn seconds_between_ticks(&self, start: Tick, end: Tick) -> f64 {
+        self.tick_to_seconds(end) - self.tick_to_seconds(start)
+    }
+
     pub fn seconds_to_tick(&self, seconds: f64) -> Tick {
         Tick::from_beats(seconds * (self.bpm / 60.0))
+    }
+
+    pub fn samples_per_beat(&self, sample_rate: u32) -> f64 {
+        sample_rate as f64 * (60.0 / self.bpm)
     }
 
     pub fn tick_to_samples(&self, tick: Tick, sample_rate: u32) -> u64 {
@@ -101,11 +109,6 @@ impl TempoMap {
 
     pub fn samples_to_tick(&self, samples: u64, sample_rate: u32) -> Tick {
         self.seconds_to_tick(samples as f64 / sample_rate.max(1) as f64)
-    }
-
-    /// Signed sample delta for a tick duration.
-    pub fn tick_delta_to_samples(&self, delta: Tick, sample_rate: u32) -> i64 {
-        (self.tick_to_seconds(delta) * sample_rate as f64).round() as i64
     }
 
     /// Signed sample difference between two quantized absolute timeline positions.
@@ -135,7 +138,12 @@ mod tests {
         // At 120 BPM, 2 beats = 1.0 second = 48,000 samples at 48 kHz.
         assert_eq!(tm.tick_to_samples(Tick::from_beats(2.0), 48_000), 48_000);
         assert_eq!(tm.samples_to_tick(48_000, 48_000), Tick::from_beats(2.0));
-        assert_eq!(tm.tick_delta_to_samples(Tick::from_beats(-1.0), 48_000), -24_000);
+        assert!((tm.samples_per_beat(48_000) - 24_000.0).abs() < 1e-6);
+        assert!((tm.seconds_between_ticks(Tick::BEAT, Tick::from_beats(3.0)) - 1.0).abs() < 1e-9);
+        assert_eq!(
+            tm.samples_between_ticks(Tick::from_beats(2.0), Tick::BEAT, 48_000),
+            -24_000
+        );
     }
 
     #[test]

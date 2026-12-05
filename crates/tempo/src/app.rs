@@ -5,7 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tempo_engine::{
     ArrangementSnapshot, AudioHost, BounceReport, MeterReading, Telemetry, bounce_snapshot_to_wav,
-    default_bounce_range,
+    default_bounce_range, linear_to_db,
 };
 use tempo_model::{
     AudioData, AudioSync, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH,
@@ -141,11 +141,7 @@ impl BounceJob {
                 self.rx = None;
                 match result {
                     Ok(report) => {
-                        let peak_db = if report.peak_linear > 1e-6 {
-                            20.0 * report.peak_linear.log10()
-                        } else {
-                            -120.0
-                        };
+                        let peak_db = linear_to_db(report.peak_linear).max(-120.0);
                         eprintln!(
                             "exported {} ({:.2}s, {} Hz 24-bit stereo, peak {:.1} dBFS)",
                             report.path.display(),

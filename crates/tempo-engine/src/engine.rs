@@ -301,4 +301,106 @@ mod tests {
         }
         assert!(renderer.playhead_samples() >= 2_000 && renderer.playhead_samples() < 3_000);
     }
+
+    #[test]
+    fn repeated_splits_at_non_integer_bpm_null_test_outside_edge_fades() {
+        use tempo_model::{Command, CommandOutcome};
+
+        let sr = 48_000;
+        let bpm = 123.0;
+        let total_frames = 96_000usize; // 2.0 seconds (> 4 beats at 123 BPM)
+
+        // Non-periodic chirp signal so even a 1-sample phase shift yields a large residual.
+        let samples: Vec<f32> = (0..total_frames)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let phase = 2.0 * std::f32::consts::PI * (220.0 * t + 1_100.0 * t * t);
+                0.6 * phase.sin() + 0.25 * (phase * 1.73 + 0.4).cos()
+            })
+            .collect();
+        let asset = Arc::new(AudioData {
+            sample_rate: sr,
+            channels: vec![samples.clone(), samples.clone()],
+            mono_mix: samples,
+        });
+
+        let build_project = || {
+            let mut p = Project::empty(bpm);
+            let tid = p.add_track("Chirp", ColorRgb::new(255, 255, 255), 1.0, false);
+            let aid = p.register_asset(Arc::clone(&asset));
+            let cid = p.add_audio_clip(tid, "chirp", aid, Tick::ZERO, Tick::from_beats(4.0));
+            (p, cid)
+        };
+
+        let (ref_project, _) = build_project();
+        let (mut sliced_project, mut cur_clip) = build_project();
+        let mut split_samples = Vec::new();
+        for step in 1..=12 {
+            let split_tick = Tick::from_beats(step as f64 * 0.25);
+            split_samples.push(sliced_project.tempo.tick_to_samples(split_tick, sr));
+            let CommandOutcome::CreatedClip(right_id) = sliced_project.apply(Command::SplitClip {
+                clip_id: cur_clip,
+                split_at: split_tick,
+            }) else {
+                panic!("expected CreatedClip at step {step}");
+            };
+            cur_clip = right_id;
+        }
+
+        let render_offline = |project: &Project, start_sample: u64, frames: usize| {
+            let snap = ArrangementSnapshot::from_project(project, sr);
+            let mut renderer = AudioRenderer::new(sr, &snap);
+            renderer.start_offline(start_sample);
+            let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+            let mut out = Vec::with_capacity(frames);
+            while out.len() < frames {
+                let n = MAX_BLOCK_SIZE.min(frames - out.len());
+                renderer.render_block(&snap, &mut buf, n, None);
+                out.extend_from_slice(&buf.channel(0)[..n]);
+            }
+            out
+        };
+
+        // 1. Fresh-start render well past the 12th split seam (beat 3.0 + 256 samples):
+        //    no prior seam fades hit the master 5 Hz DC blocker, so PCM must null to < 1e-6.
+        let tail_start = *split_samples.last().unwrap() + 256;
+        let tail_frames = 8_192usize;
+        let ref_tail = render_offline(&ref_project, tail_start, tail_frames);
+        let sliced_tail = render_offline(&sliced_project, tail_start, tail_frames);
+        let tail_max_err = ref_tail
+            .iter()
+            .zip(&sliced_tail)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            tail_max_err < 1e-6,
+            "expected exact PCM null after 12 splits at 123 BPM, tail_max_err={tail_max_err}"
+        );
+
+        // 2. Full continuous render from 0 across all 12 seams: outside each +/-128-sample
+        //    clip-edge fade window, residual stays tiny (only the 5 Hz DC-blocker ring from the
+        //    fade notches, << the >0.2 error a 1-sample phase shift on this chirp would cause).
+        let render_len = ref_project.tempo.tick_to_samples(Tick::from_beats(3.5), sr) as usize;
+        let ref_pcm = render_offline(&ref_project, 0, render_len);
+        let sliced_pcm = render_offline(&sliced_project, 0, render_len);
+        let fade_margin = 128u64;
+        let mut checked = 0usize;
+        let mut max_err = 0.0f32;
+        for idx in 0..render_len {
+            let s = idx as u64;
+            if split_samples
+                .iter()
+                .any(|&seam| s.abs_diff(seam) <= fade_margin)
+            {
+                continue;
+            }
+            max_err = max_err.max((ref_pcm[idx] - sliced_pcm[idx]).abs());
+            checked += 1;
+        }
+        assert!(checked > 70_000);
+        assert!(
+            max_err < 0.005,
+            "expected phase-aligned continuous render across 12 splits at 123 BPM, max_err={max_err}"
+        );
+    }
 }
