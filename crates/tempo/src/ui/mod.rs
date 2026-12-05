@@ -42,6 +42,8 @@ pub fn render_ui_frame<S>(
     interaction.replace_frame_data(hitboxes, handlers);
 
     // 3. Paint: emit painter's-order quads, waveforms, and glyphs.
+    // If the glyph atlas rolls over mid-frame, repaint once so all glyphs reference post-reset UVs.
+    let gen_before = fonts.atlas_generation();
     scene.clear();
     let mut paint_cx = PaintCx::new(
         scene,
@@ -51,4 +53,15 @@ pub fn render_ui_frame<S>(
         scale_factor,
     );
     root.paint(&mut paint_cx);
+    if fonts.atlas_generation() != gen_before {
+        scene.clear();
+        let mut paint_cx = PaintCx::new(
+            scene,
+            fonts,
+            interaction.hovered,
+            interaction.active,
+            scale_factor,
+        );
+        root.paint(&mut paint_cx);
+    }
 }

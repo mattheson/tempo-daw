@@ -60,6 +60,7 @@ pub struct FontSystem {
     shelf_y: u32,
     shelf_h: u32,
     atlas_reset: bool,
+    atlas_generation: u64,
     pending_uploads: Vec<PendingUpload>,
 }
 
@@ -81,8 +82,14 @@ impl FontSystem {
             shelf_y: ATLAS_GUTTER,
             shelf_h: 0,
             atlas_reset: false,
+            atlas_generation: 0,
             pending_uploads: Vec::new(),
         }
+    }
+
+    /// Monotonic counter incremented whenever the glyph atlas clears and repacks from empty.
+    pub fn atlas_generation(&self) -> u64 {
+        self.atlas_generation
     }
 
     fn font(&self, face: FontFace) -> &Font {
@@ -195,6 +202,7 @@ impl FontSystem {
         self.shelf_y = ATLAS_GUTTER;
         self.shelf_h = 0;
         self.atlas_reset = true;
+        self.atlas_generation = self.atlas_generation.wrapping_add(1);
     }
 
     fn get_or_rasterize(&mut self, face: FontFace, ch: char, size_phys: u16) -> CachedGlyph {
@@ -211,7 +219,8 @@ impl FontSystem {
         let w = metrics.width as u32;
         let h = metrics.height as u32;
 
-        let uv_rect = if w > 0 && h > 0 {
+        let max_glyph_dim = ATLAS_SIZE - 2 * ATLAS_GUTTER;
+        let uv_rect = if w > 0 && h > 0 && w <= max_glyph_dim && h <= max_glyph_dim {
             let pos = self.alloc_atlas_rect(w, h).or_else(|| {
                 // Recover from a full atlas by clearing the shelf cache and repacking cleanly.
                 self.reset_atlas();
@@ -606,5 +615,59 @@ mod tests {
             assert_ne!(fonts.font(mono).lookup_glyph_index('\u{2212}'), 0);
             assert_ne!(fonts.font(mono).lookup_glyph_index('\u{221E}'), 0);
         }
+    }
+
+    #[test]
+    fn oversized_glyph_does_not_reset_atlas_and_rollover_bumps_generation() {
+        let mut fonts = FontSystem::new();
+        let mut batch = GlyphBatch::default();
+        let clip = ClipRect::new(0.0, 0.0, 1000.0, 1000.0);
+        fonts.push_text(
+            0.0,
+            0.0,
+            "Tempo",
+            14.0,
+            FontFace::UiRegular,
+            2.0,
+            Color::WHITE,
+            clip,
+            &mut batch,
+        );
+        let gen0 = fonts.atlas_generation();
+
+        // Requesting an unrepresentably huge glyph (> 1022 px) must not wipe the atlas.
+        fonts.push_text(
+            0.0,
+            0.0,
+            "W",
+            1600.0,
+            FontFace::UiRegular,
+            1.0,
+            Color::WHITE,
+            clip,
+            &mut batch,
+        );
+        assert_eq!(fonts.atlas_generation(), gen0);
+        assert!(!fonts.take_atlas_reset());
+
+        // Filling the atlas with large glyphs triggers a clean rollover and bumps generation.
+        for size in (120..300).step_by(4) {
+            fonts.push_text(
+                0.0,
+                0.0,
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                size as f32,
+                FontFace::UiRegular,
+                1.0,
+                Color::WHITE,
+                clip,
+                &mut batch,
+            );
+            if fonts.atlas_generation() > gen0 {
+                break;
+            }
+        }
+        assert!(fonts.atlas_generation() > gen0);
+        assert!(fonts.take_atlas_reset());
     }
 }

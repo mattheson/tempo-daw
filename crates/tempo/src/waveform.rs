@@ -108,6 +108,7 @@ struct AssetMeta {
 }
 
 struct GpuWaveformAsset {
+    data_ptr: usize,
     _pcm_buf: wgpu::Buffer,
     _mip_buf: wgpu::Buffer,
     _meta_buf: wgpu::Buffer,
@@ -363,9 +364,14 @@ impl WaveformPipeline {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         asset_id: AudioAssetId,
-        data: &AudioData,
+        data: &Arc<AudioData>,
     ) {
-        if self.assets.contains_key(&asset_id) {
+        let data_ptr = Arc::as_ptr(data) as usize;
+        if self
+            .assets
+            .get(&asset_id)
+            .is_some_and(|cached| cached.data_ptr == data_ptr)
+        {
             return;
         }
 
@@ -418,7 +424,6 @@ impl WaveformPipeline {
             label: Some("waveform_mip_encoder"),
         });
 
-        let mut param_bufs = Vec::with_capacity(5);
         for k in 0..5 {
             let (src_offset, src_len) = if k == 0 {
                 (0, pcm_len)
@@ -479,8 +484,6 @@ impl WaveformPipeline {
                 cpass.set_bind_group(0, &bg, &[]);
                 cpass.dispatch_workgroups(wg_x, wg_y, 1);
             }
-
-            param_bufs.push(param_buf);
         }
 
         queue.submit([encoder.finish()]);
@@ -507,6 +510,7 @@ impl WaveformPipeline {
         self.assets.insert(
             asset_id,
             GpuWaveformAsset {
+                data_ptr,
                 _pcm_buf: pcm_buf,
                 _mip_buf: mip_buf,
                 _meta_buf: meta_buf,

@@ -92,6 +92,15 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(pa - ba * h);
 }
 
+// Compute exact signed distance from `start_int` to `pcm_len` in integer space before casting to f32.
+fn max_rel_samples(pcm_len: u32, start_int: u32) -> f32 {
+    if start_int < pcm_len {
+        f32(pcm_len - start_int)
+    } else {
+        -f32(start_int - pcm_len)
+    }
+}
+
 // Evaluate (min, max, rms) for one physical pixel column, scaled into physical pixels from center.
 fn eval_column_px(
     col_x_phys: f32,
@@ -104,14 +113,15 @@ fn eval_column_px(
 ) -> vec3<f32> {
     let rel0 = start_frac + (col_x_phys - 0.5) * spp_phys;
     let rel1 = start_frac + (col_x_phys + 0.5) * spp_phys;
-    let max_rel = f32(pcm_len) - f32(start_int);
+    let max_rel = max_rel_samples(pcm_len, start_int);
     let min_rel = -f32(start_int);
     if (rel1 < min_rel || rel0 >= max_rel) {
         return vec3<f32>(0.0, 0.0, 0.0);
     }
 
-    let c0_i = max(0, i32(start_int) + i32(floor(rel0)));
-    let c1_i = min(i32(pcm_len - 1u), max(0, i32(start_int) + i32(ceil(rel1))));
+    let last_idx = i32(pcm_len - 1u);
+    let c0_i = clamp(i32(start_int) + i32(floor(rel0)), 0, last_idx);
+    let c1_i = clamp(i32(start_int) + i32(ceil(rel1)), 0, last_idx);
     let i0 = u32(c0_i);
     let i1 = max(i0, u32(c1_i));
 
@@ -175,10 +185,10 @@ fn eval_column_px(
     return vec3<f32>(lo, hi, rms);
 }
 
-// Clamp the symmetric RMS band inside the column's peak envelope so asymmetric waveforms never overshoot.
+// Clamp the symmetric RMS band strictly inside the column's `[min, max]` peak envelope.
 fn rms_bounds(c: vec3<f32>) -> vec2<f32> {
-    let lo = max(-c.z, min(c.x, 0.0));
-    let hi = min(c.z, max(c.y, 0.0));
+    let lo = clamp(-c.z, c.x, c.y);
+    let hi = clamp(c.z, c.x, c.y);
     return vec2<f32>(lo, hi);
 }
 
@@ -203,7 +213,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let rel0 = w.start_sample_frac + (local_x_phys - 0.5) * spp_phys;
     let rel1 = w.start_sample_frac + (local_x_phys + 0.5) * spp_phys;
     let min_rel = -f32(w.start_sample_int);
-    let max_rel = f32(pcm_len) - f32(w.start_sample_int);
+    let max_rel = max_rel_samples(pcm_len, w.start_sample_int);
     if (rel1 < min_rel || rel0 >= max_rel) {
         discard;
     }
