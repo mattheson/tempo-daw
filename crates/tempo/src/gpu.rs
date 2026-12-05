@@ -464,6 +464,171 @@ impl GpuState {
     }
 }
 
+/// Render a single UI frame headlessly to an offscreen `Rgba8UnormSrgb` texture and write a PNG file.
+pub fn render_offscreen_png<S>(
+    root: &mut impl Element<S>,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    out_path: &std::path::Path,
+) -> Result<(), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| format!("no suitable GPU adapter: {e}"))?;
+
+    let required_limits = adapter.limits();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("tempo_offscreen_device"),
+        required_limits,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("failed to request GPU device: {e}"))?;
+
+    let scale = scale.max(1.0);
+    let phys_w = ((logical_w as f32 * scale).round() as u32).max(1);
+    let phys_h = ((logical_h as f32 * scale).round() as u32).max(1);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen_target"),
+        size: wgpu::Extent3d {
+            width: phys_w,
+            height: phys_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+
+    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("offscreen_uniforms"),
+        size: std::mem::size_of::<FrameUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let uniforms = FrameUniforms {
+        logical_size: [logical_w as f32, logical_h as f32],
+        scale_factor: scale,
+        _pad: 0.0,
+    };
+    queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+    let mut quad_pipeline = QuadPipeline::new(&device, format, &uniform_buf);
+    let mut waveform_pipeline = WaveformPipeline::new(&device, format, &uniform_buf);
+    let mut text_pipeline = TextPipeline::new(&device, format, &uniform_buf);
+    let mut fonts = FontSystem::new();
+    let mut scene = SceneBatch::default();
+    let mut interaction = InteractionState::default();
+
+    render_ui_frame(
+        root,
+        (logical_w as f32, logical_h as f32),
+        scale,
+        &mut interaction,
+        &mut fonts,
+        &mut scene,
+    );
+
+    quad_pipeline.upload_batch(&device, &queue, &uniform_buf, &scene.quads);
+    waveform_pipeline.upload_batch(&device, &queue, &uniform_buf, &scene.waveforms);
+    text_pipeline.upload_atlas_updates(&queue, &mut fonts);
+    text_pipeline.upload_batch(&device, &queue, &uniform_buf, &scene.glyphs);
+
+    let unpadded_bpr = phys_w * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("offscreen_readback"),
+        size: (padded_bpr as u64) * (phys_h as u64),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("offscreen_encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("offscreen_ui_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0056,
+                        g: 0.0060,
+                        b: 0.0070,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+
+        for run in &scene.runs {
+            match run {
+                DrawRun::Quads(range) => quad_pipeline.draw_range(&mut pass, range.clone()),
+                DrawRun::Waveform { asset_id, range } => {
+                    waveform_pipeline.draw_range(&mut pass, *asset_id, range.clone());
+                }
+                DrawRun::Glyphs(range) => text_pipeline.draw_range(&mut pass, range.clone()),
+            }
+        }
+    }
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(phys_h),
+            },
+        },
+        wgpu::Extent3d {
+            width: phys_w,
+            height: phys_h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .map_err(|_| "GPU readback channel closed".to_string())?
+        .map_err(|e| format!("GPU readback map failed: {e}"))?;
+
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| format!("failed to map readback range: {e}"))?;
+    let mut rgba = Vec::with_capacity((phys_w * phys_h * 4) as usize);
+    for row in 0..phys_h as usize {
+        let start = row * padded_bpr as usize;
+        rgba.extend_from_slice(&mapped[start..start + unpadded_bpr as usize]);
+    }
+    drop(mapped);
+    readback.unmap();
+
+    crate::png::write_rgba_png(out_path, phys_w, phys_h, &rgba)
+}
+
 #[cfg(target_os = "macos")]
 fn configure_macos_metal_layer(surface: &wgpu::Surface<'_>) {
     use objc2_quartz_core::{kCAGravityBottomLeft, kCAGravityTopLeft};

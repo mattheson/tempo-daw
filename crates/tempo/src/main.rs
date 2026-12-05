@@ -1,6 +1,7 @@
 mod app;
 mod arrangement;
 mod gpu;
+mod png;
 mod quad;
 mod text;
 mod transport;
@@ -341,6 +342,18 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--screenshot") {
+        let out_path = args.next().unwrap_or_else(|| "tempo-screenshot.png".to_string());
+        let state = AppState::demo();
+        let scale = 2.0;
+        let mut root = build_arrangement_ui(&state, scale);
+        gpu::render_offscreen_png(&mut root, 1280, 760, scale, std::path::Path::new(&out_path))
+            .expect("failed to render screenshot");
+        println!("saved screenshot to {out_path}");
+        return;
+    }
+
     let event_loop = EventLoop::new().unwrap();
     let mut app = App::new();
     event_loop.run_app(&mut app).unwrap();
