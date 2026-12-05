@@ -10,6 +10,8 @@ mod waveform;
 
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+use winit::platform::macos::WindowAttributesExtMacOS;
 use winit::{
     application::ApplicationHandler,
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
@@ -19,7 +21,7 @@ use winit::{
 };
 
 use app::AppState;
-use arrangement::{build_arrangement_ui, timeline_id};
+use arrangement::{STATUS_BAR_HEIGHT, build_arrangement_ui, timeline_id};
 use gpu::GpuState;
 use transport::TRANSPORT_BAR_HEIGHT;
 use ui::{CursorHint, InteractionState, Modifiers, PinchEvent, Rect, ScrollEvent};
@@ -112,8 +114,13 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none() {
             let attrs = WindowAttributes::default()
-                .with_title("Tempo — Arrangement")
+                .with_title("Tempo")
                 .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 760.0));
+            #[cfg(target_os = "macos")]
+            let attrs = attrs
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true)
+                .with_title_hidden(true);
             let window = Arc::new(event_loop.create_window(attrs).unwrap());
             self.gpu = Some(GpuState::new(window, event_loop));
             self.request_redraw();
@@ -158,9 +165,13 @@ impl ApplicationHandler for App {
                 let timeline_h = self
                     .interaction
                     .bounds_of(timeline_id())
-                    .map(|r| (new_h - r.y).max(0.0))
+                    .map(|r| (new_h - r.y - STATUS_BAR_HEIGHT - 1.0 / scale).max(0.0))
                     .unwrap_or_else(|| {
-                        (new_h - TRANSPORT_BAR_HEIGHT - self.state.viewport.ruler_height - 2.0 / scale)
+                        (new_h
+                            - TRANSPORT_BAR_HEIGHT
+                            - self.state.viewport.ruler_height
+                            - STATUS_BAR_HEIGHT
+                            - 3.0 / scale)
                             .max(0.0)
                     });
                 self.state.on_resize(timeline_h);
@@ -195,7 +206,19 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => {
                     let mods = self.current_modifiers();
-                    self.interaction.on_left_press(mods, &mut self.state);
+                    let hit = self.interaction.on_left_press(mods, &mut self.state);
+                    #[cfg(target_os = "macos")]
+                    if !hit
+                        && self
+                            .interaction
+                            .cursor
+                            .is_some_and(|(_, y)| y < TRANSPORT_BAR_HEIGHT)
+                    {
+                        if let Some(gpu) = &self.gpu {
+                            let _ = gpu.window().drag_window();
+                        }
+                    }
+                    let _ = hit;
                     self.sync_cursor();
                     self.request_redraw();
                 }

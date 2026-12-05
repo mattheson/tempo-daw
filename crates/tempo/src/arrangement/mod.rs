@@ -7,11 +7,15 @@ mod track_headers;
 use crate::app::AppState;
 use crate::transport::build_transport_bar;
 use crate::ui::{Align, Div, ElementId, div, text};
+use crate::viewport::GridLevels;
 
+use clip::display_clip_name;
 use ruler::ruler_canvas;
 pub(crate) use theme::Theme;
 use timeline::timeline_canvas;
 use track_headers::track_header_column;
+
+pub const STATUS_BAR_HEIGHT: f32 = 24.0;
 
 pub fn timeline_id() -> ElementId {
     ElementId::new("arrangement_timeline")
@@ -20,6 +24,80 @@ pub fn timeline_id() -> ElementId {
 /// Snap a logical coordinate to the nearest physical pixel edge so 1px hairlines stay crisp.
 pub(crate) fn snap_px(val_logical: f32, scale: f32) -> f32 {
     (val_logical * scale).floor() / scale
+}
+
+fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
+    let project = app.project();
+    let sample_rate = app.sample_rate();
+    let sr_khz = if sample_rate % 1000 == 0 {
+        format!("{} kHz", sample_rate / 1000)
+    } else {
+        format!("{:.1} kHz", sample_rate as f32 / 1000.0)
+    };
+    let block_ms = 128.0 / sample_rate as f32 * 1000.0;
+    let snap_label = GridLevels::for_zoom(app.viewport.px_per_beat).snap_label();
+
+    let mut bar = div()
+        .row()
+        .h(STATUS_BAR_HEIGHT)
+        .fill_w()
+        .p_xy(12.0, 0.0)
+        .align_items(Align::Center)
+        .gap(16.0)
+        .bg(Theme::panel())
+        .child(text(sr_khz).size(10.5).mono().color(Theme::text_secondary()))
+        .child(
+            div()
+                .row()
+                .align_items(Align::Center)
+                .gap(4.0)
+                .child(text("128").size(10.5).mono().color(Theme::text_secondary()))
+                .child(text("smp").size(10.5).mono().color(Theme::text_tertiary())),
+        )
+        .child(
+            div()
+                .row()
+                .align_items(Align::Center)
+                .gap(4.0)
+                .child(
+                    text(format!("{block_ms:.1}"))
+                        .size(10.5)
+                        .mono()
+                        .color(Theme::text_secondary()),
+                )
+                .child(text("ms").size(10.5).mono().color(Theme::text_tertiary())),
+        )
+        .child(div().grow());
+
+    if let Some(clip) = app.selected_clip.and_then(|id| project.clip(id)) {
+        let (sb, sbeat, s16) = clip.start.bar_beat_sixteenth();
+        let (eb, ebeat, e16) = clip.end().bar_beat_sixteenth();
+        let dur_sec = clip.length.to_beats() * (60.0 / project.tempo.bpm.max(1.0));
+        let range = format!(
+            " · {sb}.{sbeat}.{s16} - {eb}.{ebeat}.{e16} · {dur_sec:.2} s"
+        );
+        bar = bar.child(
+            div()
+                .row()
+                .align_items(Align::Center)
+                .child(
+                    text(display_clip_name(&clip.name))
+                        .size(10.5)
+                        .mono()
+                        .color(Theme::text_secondary()),
+                )
+                .child(text(range).size(10.5).mono().color(Theme::text_tertiary())),
+        );
+    }
+
+    bar.child(
+        div()
+            .row()
+            .align_items(Align::Center)
+            .gap(5.0)
+            .child(text("Snap").size(10.5).mono().color(Theme::text_tertiary()))
+            .child(text(snap_label).size(10.5).mono().color(Theme::text_secondary())),
+    )
 }
 
 /// Declarative root view for the Arrangement window.
@@ -32,7 +110,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
     div()
         .col()
         .fill()
-        // Global top transport bar.
+        // Global top transport bar (unified title bar on macOS).
         .child(build_transport_bar(app))
         .child(div().h(px1).fill_w().bg(divider))
         // Ruler row: track-list header corner + divider + interactive beat ruler.
@@ -72,4 +150,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                 .child(div().w(px1).fill_h().bg(divider))
                 .child(timeline_canvas(app)),
         )
+        // Compact bottom status bar.
+        .child(div().h(px1).fill_w().bg(divider))
+        .child(build_status_bar(app))
 }

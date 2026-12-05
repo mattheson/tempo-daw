@@ -188,4 +188,24 @@ impl GridLevels {
         }
         self.major_step
     }
+
+    /// Short musical label for the active snap resolution.
+    pub fn snap_label(&self) -> &'static str {
+        let beats = self.snap_beats();
+        if beats <= 0.13 {
+            "1/32"
+        } else if beats <= 0.26 {
+            "1/16"
+        } else if beats <= 0.51 {
+            "1/8"
+        } else if beats <= 1.01 {
+            "1/4"
+        } else if beats <= 2.01 {
+            "1/2"
+        } else if beats <= 4.01 {
+            "1 bar"
+        } else {
+            "Multi-bar"
+        }
+    }
 }

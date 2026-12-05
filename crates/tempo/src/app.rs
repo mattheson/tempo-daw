@@ -482,6 +482,13 @@ impl AppState {
         self.audio.as_ref().is_some_and(|a| a.is_playing())
     }
 
+    pub fn sample_rate(&self) -> u32 {
+        self.audio
+            .as_ref()
+            .map(|a| a.sample_rate())
+            .unwrap_or(DEFAULT_SAMPLE_RATE)
+    }
+
     pub fn is_animating(&self) -> bool {
         self.meters.is_active() || self.bounce.is_active()
     }

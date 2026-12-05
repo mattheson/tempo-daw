@@ -275,9 +275,9 @@ impl<S> InteractionState<S> {
         self.hovered = None;
     }
 
-    pub fn on_left_press(&mut self, modifiers: Modifiers, state: &mut S) {
+    pub fn on_left_press(&mut self, modifiers: Modifiers, state: &mut S) -> bool {
         let Some((x, y)) = self.cursor else {
-            return;
+            return false;
         };
         let hit = self.hit_test(x, y);
         self.hovered = hit.map(|hb| hb.id);
@@ -303,6 +303,9 @@ impl<S> InteractionState<S> {
                     state,
                 );
             }
+            true
+        } else {
+            false
         }
     }
 

@@ -32,7 +32,7 @@ fn clip_trim_right_id(clip_id: ClipId) -> ElementId {
     ElementId::new(("clip_trim_right", clip_id))
 }
 
-fn display_clip_name(name: &str) -> &str {
+pub(crate) fn display_clip_name(name: &str) -> &str {
     for ext in [".wav", ".mp3", ".flac", ".ogg", ".aif", ".aiff"] {
         if name.len() > ext.len()
             && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
