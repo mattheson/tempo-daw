@@ -6,6 +6,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use tempo_model::{AudioAssetId, AudioData};
 
+use crate::gpu::InstanceBuffer;
 use crate::quad::{ClipRect, Color};
 
 const MIP_SHADER_SRC: &str = include_str!("shaders/waveform_mip.wgsl");
@@ -38,10 +39,6 @@ impl WaveformBatch {
     pub fn clear(&mut self) {
         self.instances.clear();
         self.assets.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.instances.len()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -123,8 +120,7 @@ pub struct WaveformPipeline {
     render_pipeline: wgpu::RenderPipeline,
     global_bgl: wgpu::BindGroupLayout,
     asset_bgl: wgpu::BindGroupLayout,
-    instance_buf: wgpu::Buffer,
-    instance_capacity: usize,
+    instances: InstanceBuffer<WaveformInstance>,
     global_bg: wgpu::BindGroup,
 
     assets: HashMap<AudioAssetId, GpuWaveformAsset>,
@@ -200,8 +196,7 @@ impl WaveformPipeline {
             cache: None,
         });
 
-        let instance_capacity = Self::INITIAL_CAPACITY;
-        let instance_buf = Self::create_instance_buffer(device, instance_capacity);
+        let instances = InstanceBuffer::new(device, "waveform_instances", Self::INITIAL_CAPACITY);
 
         let global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("waveform_global_bgl"),
@@ -266,7 +261,7 @@ impl WaveformPipeline {
         });
 
         let global_bg =
-            Self::create_global_bind_group(device, &global_bgl, uniform_buf, &instance_buf);
+            Self::create_global_bind_group(device, &global_bgl, uniform_buf, instances.buffer());
 
         let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("waveform_render_shader"),
@@ -315,20 +310,10 @@ impl WaveformPipeline {
             render_pipeline,
             global_bgl,
             asset_bgl,
-            instance_buf,
-            instance_capacity,
+            instances,
             global_bg,
             assets: HashMap::new(),
         }
-    }
-
-    fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("waveform_instances"),
-            size: (capacity * std::mem::size_of::<WaveformInstance>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
     }
 
     fn create_global_bind_group(
@@ -526,8 +511,7 @@ impl WaveformPipeline {
         uniform_buf: &wgpu::Buffer,
         batch: &WaveformBatch,
     ) {
-        let count = batch.len();
-        if count == 0 {
+        if batch.instances().is_empty() {
             return;
         }
 
@@ -535,24 +519,14 @@ impl WaveformPipeline {
             self.ensure_asset(device, queue, *id, data);
         }
 
-        if count > self.instance_capacity {
-            while self.instance_capacity < count {
-                self.instance_capacity *= 2;
-            }
-            self.instance_buf = Self::create_instance_buffer(device, self.instance_capacity);
+        if self.instances.upload(device, queue, batch.instances()) {
             self.global_bg = Self::create_global_bind_group(
                 device,
                 &self.global_bgl,
                 uniform_buf,
-                &self.instance_buf,
+                self.instances.buffer(),
             );
         }
-
-        queue.write_buffer(
-            &self.instance_buf,
-            0,
-            bytemuck::cast_slice(batch.instances()),
-        );
     }
 
     pub fn draw_range<'a>(

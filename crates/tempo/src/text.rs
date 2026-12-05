@@ -5,6 +5,7 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 use fontdue::{Font, FontSettings};
 
+use crate::gpu::InstanceBuffer;
 use crate::quad::{ClipRect, Color};
 
 const TEXT_SHADER_SRC: &str = include_str!("shaders/text.wgsl");
@@ -314,8 +315,7 @@ impl GlyphBatch {
 pub struct TextPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    instance_buf: wgpu::Buffer,
-    instance_capacity: usize,
+    instances: InstanceBuffer<GlyphInstance>,
     atlas_tex: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     atlas_sampler: wgpu::Sampler,
@@ -330,8 +330,7 @@ impl TextPipeline {
         target_format: wgpu::TextureFormat,
         uniform_buf: &wgpu::Buffer,
     ) -> Self {
-        let instance_capacity = Self::INITIAL_CAPACITY;
-        let instance_buf = Self::create_instance_buffer(device, instance_capacity);
+        let instances = InstanceBuffer::new(device, "glyph_instances", Self::INITIAL_CAPACITY);
 
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glyph_atlas"),
@@ -401,7 +400,7 @@ impl TextPipeline {
             device,
             &bind_group_layout,
             uniform_buf,
-            &instance_buf,
+            instances.buffer(),
             &atlas_view,
             &atlas_sampler,
         );
@@ -450,22 +449,12 @@ impl TextPipeline {
         Self {
             pipeline,
             bind_group_layout,
-            instance_buf,
-            instance_capacity,
+            instances,
             atlas_tex,
             atlas_view,
             atlas_sampler,
             bind_group,
         }
-    }
-
-    fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("glyph_instances"),
-            size: (capacity * std::mem::size_of::<GlyphInstance>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
     }
 
     fn create_bind_group(
@@ -558,27 +547,16 @@ impl TextPipeline {
         uniform_buf: &wgpu::Buffer,
         batch: &GlyphBatch,
     ) {
-        let count = batch.len();
-        if count == 0 {
-            return;
-        }
-
-        if count > self.instance_capacity {
-            while self.instance_capacity < count {
-                self.instance_capacity *= 2;
-            }
-            self.instance_buf = Self::create_instance_buffer(device, self.instance_capacity);
+        if self.instances.upload(device, queue, batch.as_slice()) {
             self.bind_group = Self::create_bind_group(
                 device,
                 &self.bind_group_layout,
                 uniform_buf,
-                &self.instance_buf,
+                self.instances.buffer(),
                 &self.atlas_view,
                 &self.atlas_sampler,
             );
         }
-
-        queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(batch.as_slice()));
     }
 
     pub fn draw_range<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, range: Range<u32>) {

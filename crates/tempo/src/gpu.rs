@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -10,6 +11,13 @@ use crate::text::{FontSystem, GlyphBatch, TextPipeline};
 use crate::ui::{Element, InteractionState, render_ui_frame};
 use crate::waveform::{WaveformBatch, WaveformPipeline};
 
+const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.0056,
+    g: 0.0060,
+    b: 0.0070,
+    a: 1.0,
+};
+
 /// Shared per-frame screen metrics uniform bound at `@group(0) @binding(0)` by all UI pipelines.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -17,6 +25,58 @@ pub struct FrameUniforms {
     pub logical_size: [f32; 2],
     pub scale_factor: f32,
     pub _pad: f32,
+}
+
+/// Dynamically growing GPU storage buffer for per-frame UI instance data.
+pub struct InstanceBuffer<T: Pod> {
+    label: &'static str,
+    buffer: wgpu::Buffer,
+    capacity: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T: Pod> InstanceBuffer<T> {
+    pub fn new(device: &wgpu::Device, label: &'static str, initial_capacity: usize) -> Self {
+        let capacity = initial_capacity.max(1);
+        let buffer = Self::allocate(device, label, capacity);
+        Self {
+            label,
+            buffer,
+            capacity,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    /// Upload `instances`, growing the storage buffer exponentially if needed.
+    /// Returns `true` when the underlying buffer was reallocated so callers can rebuild bind groups.
+    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[T]) -> bool {
+        if instances.is_empty() {
+            return false;
+        }
+        let mut reallocated = false;
+        if instances.len() > self.capacity {
+            while self.capacity < instances.len() {
+                self.capacity *= 2;
+            }
+            self.buffer = Self::allocate(device, self.label, self.capacity);
+            reallocated = true;
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(instances));
+        reallocated
+    }
+
+    fn allocate(device: &wgpu::Device, label: &'static str, capacity: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (capacity * std::mem::size_of::<T>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
 }
 
 /// Painter's-order run of contiguous instances within one GPU pipeline.
@@ -190,18 +250,138 @@ pub enum RenderOutcome {
     Retry,
 }
 
-pub struct GpuState {
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
-    scale_factor: f32,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+/// Shared UI rendering pipelines, glyph atlas, and scene batch used by both live and offscreen targets.
+struct UiRenderer {
     uniform_buf: wgpu::Buffer,
     quad_pipeline: QuadPipeline,
     waveform_pipeline: WaveformPipeline,
     text_pipeline: TextPipeline,
     fonts: FontSystem,
     scene: SceneBatch,
+}
+
+impl UiRenderer {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame_uniforms"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let quad_pipeline = QuadPipeline::new(device, target_format, &uniform_buf);
+        let waveform_pipeline = WaveformPipeline::new(device, target_format, &uniform_buf);
+        let text_pipeline = TextPipeline::new(device, target_format, &uniform_buf);
+        Self {
+            uniform_buf,
+            quad_pipeline,
+            waveform_pipeline,
+            text_pipeline,
+            fonts: FontSystem::new(),
+            scene: SceneBatch::default(),
+        }
+    }
+
+    fn retain_waveform_assets(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
+        self.waveform_pipeline.retain_assets(keep);
+    }
+
+    /// Lay out `root`, upload GPU batches, and encode the UI render pass targeting `view`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_frame<S>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        logical_size: (f32, f32),
+        scale: f32,
+        root: &mut impl Element<S>,
+        interaction: &mut InteractionState<S>,
+    ) {
+        let uniforms = FrameUniforms {
+            logical_size: [logical_size.0.max(1.0), logical_size.1.max(1.0)],
+            scale_factor: scale.max(1.0),
+            _pad: 0.0,
+        };
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        render_ui_frame(
+            root,
+            logical_size,
+            scale,
+            interaction,
+            &mut self.fonts,
+            &mut self.scene,
+        );
+
+        self.quad_pipeline
+            .upload_batch(device, queue, &self.uniform_buf, &self.scene.quads);
+        self.waveform_pipeline
+            .upload_batch(device, queue, &self.uniform_buf, &self.scene.waveforms);
+        self.text_pipeline
+            .upload_atlas_updates(queue, &mut self.fonts);
+        self.text_pipeline
+            .upload_batch(device, queue, &self.uniform_buf, &self.scene.glyphs);
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ui_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+
+        for run in &self.scene.runs {
+            match run {
+                DrawRun::Quads(range) => self.quad_pipeline.draw_range(&mut pass, range.clone()),
+                DrawRun::Waveform { asset_id, range } => {
+                    self.waveform_pipeline
+                        .draw_range(&mut pass, *asset_id, range.clone());
+                }
+                DrawRun::Glyphs(range) => self.text_pipeline.draw_range(&mut pass, range.clone()),
+            }
+        }
+    }
+}
+
+fn request_adapter_and_device(
+    instance: &wgpu::Instance,
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+    device_label: &'static str,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| format!("no suitable GPU adapter: {e}"))?;
+
+    // Request adapter's native storage buffer limits so long audio files upload without hitting 128 MiB defaults.
+    let required_limits = adapter.limits();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some(device_label),
+        required_limits,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("failed to request GPU device: {e}"))?;
+
+    Ok((adapter, device, queue))
+}
+
+pub struct GpuState {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    scale_factor: f32,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    ui: UiRenderer,
 }
 
 impl GpuState {
@@ -224,22 +404,9 @@ impl GpuState {
                 .expect("failed to create wgpu surface from CAMetalLayer")
         };
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .unwrap();
-
-        // Request adapter's native storage buffer limits so long audio files upload without hitting 128 MiB defaults.
-        let required_limits = adapter.limits();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("tempo_device"),
-            required_limits,
-            ..Default::default()
-        }))
-        .unwrap();
+        let (adapter, device, queue) =
+            request_adapter_and_device(&instance, Some(&surface), "tempo_device")
+                .expect("failed to initialize GPU device");
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -262,16 +429,7 @@ impl GpuState {
         };
         surface.configure(&device, &config);
 
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("frame_uniforms"),
-            size: std::mem::size_of::<FrameUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let quad_pipeline = QuadPipeline::new(&device, config.format, &uniform_buf);
-        let waveform_pipeline = WaveformPipeline::new(&device, config.format, &uniform_buf);
-        let text_pipeline = TextPipeline::new(&device, config.format, &uniform_buf);
+        let ui = UiRenderer::new(&device, config.format);
 
         Self {
             surface,
@@ -279,12 +437,7 @@ impl GpuState {
             scale_factor: scale_factor.max(1.0),
             device,
             queue,
-            uniform_buf,
-            quad_pipeline,
-            waveform_pipeline,
-            text_pipeline,
-            fonts: FontSystem::new(),
-            scene: SceneBatch::default(),
+            ui,
         }
     }
 
@@ -319,7 +472,7 @@ impl GpuState {
     }
 
     pub fn retain_waveform_assets(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
-        self.waveform_pipeline.retain_assets(keep);
+        self.ui.retain_waveform_assets(keep);
     }
 
     /// Render one UI frame. When `sync_with_transaction` is true (during live resize on macOS),
@@ -360,47 +513,10 @@ impl GpuState {
 
         let scale = self.scale_factor();
         // Derive logical viewport from the acquired drawable so uniforms always match the render target.
-        let logical_w = frame.texture.width() as f32 / scale;
-        let logical_h = frame.texture.height() as f32 / scale;
-
-        let uniforms = FrameUniforms {
-            logical_size: [logical_w.max(1.0), logical_h.max(1.0)],
-            scale_factor: scale.max(1.0),
-            _pad: 0.0,
-        };
-        self.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        render_ui_frame(
-            root,
-            (logical_w, logical_h),
-            scale,
-            interaction,
-            &mut self.fonts,
-            &mut self.scene,
+        let logical_size = (
+            frame.texture.width() as f32 / scale,
+            frame.texture.height() as f32 / scale,
         );
-
-        self.quad_pipeline.upload_batch(
-            &self.device,
-            &self.queue,
-            &self.uniform_buf,
-            &self.scene.quads,
-        );
-        self.waveform_pipeline.upload_batch(
-            &self.device,
-            &self.queue,
-            &self.uniform_buf,
-            &self.scene.waveforms,
-        );
-        self.text_pipeline
-            .upload_atlas_updates(&self.queue, &mut self.fonts);
-        self.text_pipeline.upload_batch(
-            &self.device,
-            &self.queue,
-            &self.uniform_buf,
-            &self.scene.glyphs,
-        );
-
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -410,42 +526,16 @@ impl GpuState {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame_encoder"),
             });
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ui_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.0056,
-                            g: 0.0060,
-                            b: 0.0070,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-
-            for run in &self.scene.runs {
-                match run {
-                    DrawRun::Quads(range) => {
-                        self.quad_pipeline.draw_range(&mut pass, range.clone());
-                    }
-                    DrawRun::Waveform { asset_id, range } => {
-                        self.waveform_pipeline
-                            .draw_range(&mut pass, *asset_id, range.clone());
-                    }
-                    DrawRun::Glyphs(range) => {
-                        self.text_pipeline.draw_range(&mut pass, range.clone());
-                    }
-                }
-            }
-        }
+        self.ui.encode_frame(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &view,
+            logical_size,
+            scale,
+            root,
+            interaction,
+        );
 
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
@@ -465,21 +555,8 @@ pub fn render_offscreen_png<S>(
     out_path: &std::path::Path,
 ) -> Result<(), String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        apply_limit_buckets: false,
-    }))
-    .map_err(|e| format!("no suitable GPU adapter: {e}"))?;
-
-    let required_limits = adapter.limits();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("tempo_offscreen_device"),
-        required_limits,
-        ..Default::default()
-    }))
-    .map_err(|e| format!("failed to request GPU device: {e}"))?;
+    let (_adapter, device, queue) =
+        request_adapter_and_device(&instance, None, "tempo_offscreen_device")?;
 
     let scale = scale.max(1.0);
     let phys_w = ((logical_w as f32 * scale).round() as u32).max(1);
@@ -501,39 +578,8 @@ pub fn render_offscreen_png<S>(
         view_formats: &[],
     });
 
-    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("offscreen_uniforms"),
-        size: std::mem::size_of::<FrameUniforms>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let uniforms = FrameUniforms {
-        logical_size: [logical_w as f32, logical_h as f32],
-        scale_factor: scale,
-        _pad: 0.0,
-    };
-    queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-    let mut quad_pipeline = QuadPipeline::new(&device, format, &uniform_buf);
-    let mut waveform_pipeline = WaveformPipeline::new(&device, format, &uniform_buf);
-    let mut text_pipeline = TextPipeline::new(&device, format, &uniform_buf);
-    let mut fonts = FontSystem::new();
-    let mut scene = SceneBatch::default();
+    let mut ui = UiRenderer::new(&device, format);
     let mut interaction = InteractionState::default();
-
-    render_ui_frame(
-        root,
-        (logical_w as f32, logical_h as f32),
-        scale,
-        &mut interaction,
-        &mut fonts,
-        &mut scene,
-    );
-
-    quad_pipeline.upload_batch(&device, &queue, &uniform_buf, &scene.quads);
-    waveform_pipeline.upload_batch(&device, &queue, &uniform_buf, &scene.waveforms);
-    text_pipeline.upload_atlas_updates(&queue, &mut fonts);
-    text_pipeline.upload_batch(&device, &queue, &uniform_buf, &scene.glyphs);
 
     let unpadded_bpr = phys_w * 4;
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -549,36 +595,16 @@ pub fn render_offscreen_png<S>(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("offscreen_encoder"),
     });
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("offscreen_ui_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0056,
-                        g: 0.0060,
-                        b: 0.0070,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-
-        for run in &scene.runs {
-            match run {
-                DrawRun::Quads(range) => quad_pipeline.draw_range(&mut pass, range.clone()),
-                DrawRun::Waveform { asset_id, range } => {
-                    waveform_pipeline.draw_range(&mut pass, *asset_id, range.clone());
-                }
-                DrawRun::Glyphs(range) => text_pipeline.draw_range(&mut pass, range.clone()),
-            }
-        }
-    }
+    ui.encode_frame(
+        &device,
+        &queue,
+        &mut encoder,
+        &view,
+        (logical_w as f32, logical_h as f32),
+        scale,
+        root,
+        &mut interaction,
+    );
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
         wgpu::TexelCopyBufferInfo {

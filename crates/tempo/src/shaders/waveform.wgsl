@@ -94,10 +94,10 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 
 // Compute exact signed distance from `start_int` to `pcm_len` in integer space before casting to f32.
 fn max_rel_samples(pcm_len: u32, start_int: u32) -> f32 {
-    if start_int < pcm_len {
-        f32(pcm_len - start_int)
+    if (start_int < pcm_len) {
+        return f32(pcm_len - start_int);
     } else {
-        -f32(start_int - pcm_len)
+        return -f32(start_int - pcm_len);
     }
 }
 
