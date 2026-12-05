@@ -11,7 +11,6 @@ pub struct Tick(pub i64);
 impl Tick {
     pub const ZERO: Self = Self(0);
     pub const BEAT: Self = Self(PPQN);
-    pub const BAR_4_4: Self = Self(PPQN * 4);
 
     pub fn from_beats(beats: f64) -> Self {
         Self((beats * PPQN as f64).round() as i64)

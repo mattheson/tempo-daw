@@ -31,7 +31,7 @@ pub fn db_to_linear(db: f32) -> f32 {
 #[inline]
 pub fn linear_to_meter_norm(linear: f32, min_db: f32) -> f32 {
     let db = linear_to_db(linear);
-    if !db.is_finite() || min_db >= 0.0 {
+    if !db.is_finite() || !min_db.is_finite() || min_db >= 0.0 {
         return 0.0;
     }
     ((db - min_db) / -min_db).clamp(0.0, 1.0)
@@ -67,5 +67,8 @@ mod tests {
         assert!((linear_to_meter_norm(db_to_linear(-30.0), -60.0) - 0.5).abs() < 1e-5);
         assert_eq!(linear_to_meter_norm(1.0, -60.0), 1.0);
         assert_eq!(linear_to_meter_norm(2.0, -60.0), 1.0);
+        assert_eq!(linear_to_meter_norm(0.5, f32::NAN), 0.0);
+        assert_eq!(linear_to_meter_norm(0.5, f32::NEG_INFINITY), 0.0);
+        assert_eq!(linear_to_meter_norm(0.5, 0.0), 0.0);
     }
 }

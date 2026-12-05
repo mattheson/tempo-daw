@@ -58,8 +58,8 @@ impl AudioData {
             .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
             .ok_or_else(|| format!("no supported audio track in {}", path.display()))?;
 
-        let track_id = track.id;
-        let mut sample_rate = track.codec_params.sample_rate;
+        let mut track_id = track.id;
+        let mut sample_rate = track.codec_params.sample_rate.filter(|&r| r > 0);
         let mut decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| format!("failed to initialize decoder: {e}"))?;
@@ -68,6 +68,7 @@ impl AudioData {
         let mut mono_mix: Vec<f32> = Vec::new();
         let mut sample_buf: Option<SampleBuffer<f32>> = None;
         let mut sample_buf_frames: usize = 0;
+        let mut sample_buf_channels: usize = 0;
 
         loop {
             let packet = match format.next_packet() {
@@ -78,7 +79,21 @@ impl AudioData {
                     break;
                 }
                 Err(SymphoniaError::ResetRequired) => {
-                    decoder.reset();
+                    // Chained containers (e.g. Ogg) expose a new track list and serial on reset.
+                    let Some(next_track) = format
+                        .tracks()
+                        .iter()
+                        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                    else {
+                        break;
+                    };
+                    track_id = next_track.id;
+                    if sample_rate.is_none() {
+                        sample_rate = next_track.codec_params.sample_rate.filter(|&r| r > 0);
+                    }
+                    decoder = symphonia::default::get_codecs()
+                        .make(&next_track.codec_params, &DecoderOptions::default())
+                        .map_err(|e| format!("failed to reinitialize decoder: {e}"))?;
                     continue;
                 }
                 Err(e) => return Err(format!("packet read error: {e}")),
@@ -104,29 +119,36 @@ impl AudioData {
             }
 
             if channels.is_empty() {
-                channels.resize_with(ch_count, Vec::new);
+                // Playback renders mono or stereo (channels 0..2); retain up to 2 channels so
+                // decoded playback and waveform display agree on audible content.
+                channels.resize_with(ch_count.min(2), Vec::new);
             }
 
-            // Reallocate when variable-block-size codecs emit a larger packet than earlier frames.
+            // Reallocate when variable-block-size or variable-channel codecs exceed buffer capacity.
             let needed_frames = decoded.capacity();
-            if sample_buf.is_none() || needed_frames > sample_buf_frames {
+            if sample_buf.is_none()
+                || needed_frames > sample_buf_frames
+                || ch_count != sample_buf_channels
+            {
                 sample_buf = Some(SampleBuffer::<f32>::new(needed_frames as u64, spec));
                 sample_buf_frames = needed_frames;
+                sample_buf_channels = ch_count;
             }
             let buf = sample_buf.as_mut().expect("sample buffer initialized");
             buf.copy_interleaved_ref(decoded);
             let interleaved = buf.samples();
-            let inv_ch = 1.0 / ch_count as f32;
 
             for frame in interleaved.chunks_exact(ch_count) {
-                let mut sum = 0.0f32;
-                for (ch_idx, &sample) in frame.iter().enumerate() {
-                    if ch_idx < channels.len() {
-                        channels[ch_idx].push(sample);
-                    }
-                    sum += sample;
+                let left = frame[0];
+                if channels.len() == 1 {
+                    channels[0].push(left);
+                    mono_mix.push(left);
+                } else {
+                    let right = if ch_count > 1 { frame[1] } else { left };
+                    channels[0].push(left);
+                    channels[1].push(right);
+                    mono_mix.push(0.5 * (left + right));
                 }
-                mono_mix.push(sum * inv_ch);
             }
         }
 

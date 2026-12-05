@@ -113,6 +113,17 @@ fn advance_source_offset(offset: u64, delta: i128, eof: u64) -> u64 {
 }
 
 impl Project {
+    fn clip_asset_info(&self, clip_id: ClipId) -> Option<(u32, u64)> {
+        let asset_id = self.clip(clip_id)?.asset_id?;
+        self.asset(asset_id)
+            .map(|a| (a.sample_rate, a.frame_count() as u64))
+    }
+
+    fn asset_info(&self, asset_id: Option<AudioAssetId>) -> Option<(u32, u64)> {
+        self.asset(asset_id?)
+            .map(|a| (a.sample_rate, a.frame_count() as u64))
+    }
+
     pub fn apply(&mut self, cmd: Command) -> CommandOutcome {
         match cmd {
             Command::ToggleTrackMute(track_id) => {
@@ -220,11 +231,7 @@ impl Project {
                 anchor,
             } => {
                 let tempo = self.tempo.clone();
-                let asset_info = self
-                    .clip(clip_id)
-                    .and_then(|c| c.asset_id)
-                    .and_then(|aid| self.asset(aid))
-                    .map(|a| (a.sample_rate, a.frame_count() as u64));
+                let asset_info = self.clip_asset_info(clip_id);
                 let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
 
                 let Some(clip) = self.clip_mut(clip_id) else {
@@ -236,7 +243,8 @@ impl Project {
                     .map(|a| a.source_offset_samples)
                     .unwrap_or(clip.source_offset_samples);
 
-                let max_start = end - MIN_CLIP_LENGTH;
+                let min_len = MIN_CLIP_LENGTH.min(clip.length);
+                let max_start = end - min_len;
                 // Asset-backed clips cannot extend earlier than sample 0 or past asset EOF.
                 let min_start = if asset_info.is_some() {
                     let available_left = tempo.samples_to_tick(base_offset, sample_rate);
@@ -275,16 +283,10 @@ impl Project {
                 new_length,
             } => {
                 let tempo = self.tempo.clone();
-                let max_length = self.clip(clip_id).and_then(|c| {
-                    let asset = self.asset(c.asset_id?)?;
-                    let remaining = asset
-                        .frame_count()
-                        .saturating_sub(c.source_offset_samples as usize);
-                    Some(
-                        tempo
-                            .samples_to_tick(remaining as u64, asset.sample_rate)
-                            .max(Tick(1)),
-                    )
+                let max_length = self.clip_asset_info(clip_id).and_then(|(sr, total_frames)| {
+                    let offset = self.clip(clip_id)?.source_offset_samples;
+                    let remaining = total_frames.saturating_sub(offset);
+                    Some(tempo.samples_to_tick(remaining, sr).max(Tick(1)))
                 });
                 let Some(clip) = self.clip_mut(clip_id) else {
                     return CommandOutcome::NoOp;
@@ -332,10 +334,7 @@ impl Project {
                     return CommandOutcome::NoOp;
                 }
 
-                let asset_info = src
-                    .asset_id
-                    .and_then(|aid| self.asset(aid))
-                    .map(|a| (a.sample_rate, a.frame_count() as u64));
+                let asset_info = self.asset_info(src.asset_id);
                 let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
                 let delta_samples = self.tempo.samples_between_ticks(src.start, split_at, sample_rate);
                 let eof = asset_info.map(|(_, total)| total).unwrap_or(u64::MAX);
@@ -635,5 +634,24 @@ mod tests {
             direct.clip(c0).unwrap().source_offset_samples,
             repeated.clip(c1).unwrap().source_offset_samples
         );
+    }
+
+    #[test]
+    fn trim_clip_left_on_short_clip_does_not_expand_leftward() {
+        let mut p = Project::empty(120.0);
+        let t0 = p.add_track("short", ColorRgb::new(100, 200, 100), 0.8, false);
+        let c0 = p.add_clip(t0, "tick.wav", Tick::from_beats(2.0), Tick::from_beats(1.0));
+        if let Some(clip) = p.clip_mut(c0) {
+            clip.length = Tick(30);
+            clip.source_offset_samples = 4_000;
+        }
+        let outcome = p.apply(Command::TrimClipLeft {
+            clip_id: c0,
+            new_start: Tick::from_beats(2.0) + Tick(10),
+            anchor: None,
+        });
+        assert_eq!(outcome, CommandOutcome::NoOp);
+        assert_eq!(p.clip(c0).unwrap().start, Tick::from_beats(2.0));
+        assert_eq!(p.clip(c0).unwrap().length, Tick(30));
     }
 }
