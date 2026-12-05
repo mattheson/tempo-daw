@@ -8,11 +8,6 @@ use crate::ui::{Align, CursorHint, Div, ElementId, FontFace, PaintCx, Rect, canv
 
 pub const TRANSPORT_BAR_HEIGHT: f32 = 44.0;
 
-#[cfg(target_os = "macos")]
-const TRAFFIC_LIGHT_SPACER: f32 = 66.0;
-#[cfg(not(target_os = "macos"))]
-const TRAFFIC_LIGHT_SPACER: f32 = 0.0;
-
 const METER_MIN_DB: f32 = -60.0;
 const METER_FALLOFF_DB_PER_SEC: f32 = 30.0;
 const PEAK_HOLD_SECONDS: f32 = 0.65;
@@ -450,14 +445,6 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     let master_meter = app.master_meter();
     let clipped = app.master_clipped();
 
-    let status_text = match app.bounce_status() {
-        BounceStatus::Running => "Exporting",
-        BounceStatus::Finished { .. } => "Exported",
-        BounceStatus::Failed { .. } => "Export failed",
-        BounceStatus::Idle if playing => "Playing",
-        BounceStatus::Idle => "Ready",
-    };
-
     let (export_label, export_bg, export_hover, export_fg) = match app.bounce_status() {
         BounceStatus::Idle => ("Export", btn_idle, btn_hover, Theme::text_secondary()),
         BounceStatus::Running => (
@@ -475,18 +462,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         ),
     };
 
-    let mut left_zone = div()
-        .row()
-        .grow()
-        .fill_h()
-        .align_items(Align::Center)
-        .gap(10.0);
-    if TRAFFIC_LIGHT_SPACER > 0.0 {
-        left_zone = left_zone.child(div().w(TRAFFIC_LIGHT_SPACER));
-    }
-    left_zone = left_zone
-        .child(text("Tempo").size(12.5).medium().color(Theme::text_primary()))
-        .child(text(status_text).size(11.5).color(Theme::text_tertiary()));
+    let left_zone = div().grow().fill_h();
 
     let mut play_btn = div()
         .row()
