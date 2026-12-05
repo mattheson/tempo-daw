@@ -211,7 +211,7 @@ impl Controller {
     }
 
     fn on_scroll(&mut self, pos: (f32, f32), dx: f32, dy: f32, mods: Modifiers) {
-        let zoom_mod = mods.super_key || mods.ctrl || mods.alt;
+        let zoom_mod = mods.command() || mods.alt;
         self.interaction.on_scroll(
             ScrollEvent {
                 x: pos.0,
@@ -245,7 +245,7 @@ impl Controller {
         let timeline_bounds = self.interaction.bounds_of(timeline_id());
 
         let changed = match key_code {
-            KEY_SPACE if !mods.super_key && !mods.ctrl && !mods.alt => {
+            KEY_SPACE if !mods.command() && !mods.alt => {
                 if mods.shift {
                     self.state.continue_from_pause();
                 } else {
@@ -253,11 +253,11 @@ impl Controller {
                 }
                 true
             }
-            KEY_RETURN | KEY_KEYPAD_ENTER if !mods.super_key && !mods.ctrl && !mods.alt => {
+            KEY_RETURN | KEY_KEYPAD_ENTER if !mods.command() && !mods.alt => {
                 self.state.return_to_zero();
                 true
             }
-            KEY_BACKSPACE | KEY_FORWARD_DELETE if !mods.super_key && !mods.ctrl && !mods.alt => {
+            KEY_BACKSPACE | KEY_FORWARD_DELETE if !mods.command() && !mods.alt => {
                 self.state.delete_selected_clip()
             }
             KEY_ESCAPE => self.state.clear_selection(),
@@ -298,7 +298,7 @@ impl Controller {
 }
 
 fn modifiers_empty(m: Modifiers) -> bool {
-    !m.shift && !m.alt && !m.super_key && !m.ctrl
+    !m.shift && !m.alt && !m.command()
 }
 
 fn modifiers_from_flags(flags: NSEventModifierFlags) -> Modifiers {

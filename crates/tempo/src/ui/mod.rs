@@ -9,7 +9,7 @@ pub use element::{
     CursorHint, Element, ElementId, InteractionState, MeasureCx, Modifiers, PaintCx, PinchEvent,
     PrepaintCx, ScrollEvent,
 };
-pub use layout::{Align, Edges, Rect};
+pub use layout::{Align, Edges, Justify, Rect};
 pub use text::text;
 
 use crate::gpu::SceneBatch;

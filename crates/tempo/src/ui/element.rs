@@ -47,6 +47,13 @@ pub struct Modifiers {
     pub ctrl: bool,
 }
 
+impl Modifiers {
+    /// True when the primary platform command modifier (Cmd on macOS or Ctrl) is held.
+    pub fn command(self) -> bool {
+        self.super_key || self.ctrl
+    }
+}
+
 /// Cursor icon hint requested by an interactive element.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CursorHint {

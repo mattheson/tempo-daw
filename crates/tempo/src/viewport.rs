@@ -41,6 +41,11 @@ impl Viewport {
         ((beat - self.scroll_x_beats) * self.px_per_beat as f64) as f32
     }
 
+    /// Screen-space logical X coordinate for a musical beat, given `origin_x`.
+    pub fn beat_to_x(&self, beat: f64, origin_x: f32) -> f32 {
+        origin_x + self.beat_to_local_x(beat)
+    }
+
     /// Convert a screen-space logical X coordinate into a musical beat, given `timeline_origin_x`.
     pub fn x_to_beat(&self, x: f32, timeline_origin_x: f32) -> f64 {
         self.scroll_x_beats + ((x - timeline_origin_x) as f64 / self.px_per_beat as f64)

@@ -616,7 +616,7 @@ impl AppState {
         timeline_bounds: Option<Rect>,
         logical_w: f32,
     ) -> bool {
-        let cmd_mod = modifiers.super_key || modifiers.ctrl;
+        let cmd_mod = modifiers.command();
         if cmd_mod && key.eq_ignore_ascii_case("z") {
             return if modifiers.shift {
                 self.redo()

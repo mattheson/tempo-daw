@@ -126,6 +126,7 @@ pub struct LayoutStyle {
     pub justify: Justify,
     pub width: Size,
     pub height: Size,
+    pub min_width: f32,
     pub padding: Edges,
     pub gap: f32,
     pub scroll_y: f32,
@@ -176,6 +177,59 @@ pub fn arrange_children(
 
     let remaining = (inner_main - fixed_sum - total_gaps).max(0.0);
 
+    // Resolve `Size::Grow` shares, freezing any child whose share falls below its `min_width`.
+    let grow_sizes = if grow_sum > 0.0
+        && style.axis == Axis::Row
+        && child_styles.iter().any(|cs| cs.min_width > 0.0)
+    {
+        let mut sizes = vec![0.0f32; count];
+        let mut frozen = vec![false; count];
+        let mut avail = remaining;
+        let mut active_weight = grow_sum;
+        loop {
+            let mut froze_any = false;
+            for (i, cs) in child_styles.iter().enumerate() {
+                if frozen[i] {
+                    continue;
+                }
+                if let Size::Grow(w) = cs.width {
+                    let weight = w.max(0.0);
+                    let share = if active_weight > 0.0 {
+                        avail * (weight / active_weight)
+                    } else {
+                        0.0
+                    };
+                    if cs.min_width > 0.0 && share < cs.min_width {
+                        let clamped = cs.min_width.min(avail);
+                        sizes[i] = clamped;
+                        frozen[i] = true;
+                        avail = (avail - clamped).max(0.0);
+                        active_weight -= weight;
+                        froze_any = true;
+                    }
+                }
+            }
+            if !froze_any {
+                for (i, cs) in child_styles.iter().enumerate() {
+                    if frozen[i] {
+                        continue;
+                    }
+                    if let Size::Grow(w) = cs.width {
+                        sizes[i] = if active_weight > 0.0 {
+                            avail * (w.max(0.0) / active_weight)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                break;
+            }
+        }
+        Some(sizes)
+    } else {
+        None
+    };
+
     // 2. Place each child sequentially along the main axis.
     let mut out = Vec::with_capacity(count);
     let mut cursor = if grow_sum == 0.0 {
@@ -202,7 +256,9 @@ pub fn arrange_children(
             Size::Px(px) => px,
             Size::Auto => measured_main,
             Size::Grow(w) => {
-                if grow_sum > 0.0 {
+                if let Some(sizes) = &grow_sizes {
+                    sizes[i]
+                } else if grow_sum > 0.0 {
                     remaining * (w.max(0.0) / grow_sum)
                 } else {
                     0.0

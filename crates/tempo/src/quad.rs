@@ -29,6 +29,13 @@ impl Color {
         a: 1.0,
     };
 
+    pub const BLACK: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+
     /// Convert standard 8-bit sRGB color + linear alpha into linear RGBA.
     pub fn srgb(r: u8, g: u8, b: u8, a: f32) -> Self {
         Self {

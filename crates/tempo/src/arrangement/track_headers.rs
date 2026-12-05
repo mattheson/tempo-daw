@@ -2,13 +2,11 @@ use tempo_engine::linear_to_db;
 use tempo_model::{Command, Track, TrackId};
 
 use crate::app::{AppState, MeterBallistics};
-use crate::arrangement::snap_px;
+use crate::arrangement::{COMPACT_TRACK_HEIGHT, snap_px};
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::quad::Color;
 use crate::transport::paint_stereo_meter_vertical;
 use crate::ui::{Align, CursorHint, Div, Edges, ElementId, canvas, div, text};
-
-const COMPACT_TRACK_HEIGHT: f32 = 40.0;
 
 fn track_gain_id(track_id: TrackId) -> ElementId {
     ElementId::new(("track_gain", track_id))
@@ -66,6 +64,150 @@ pub(crate) fn track_header_column<'a>(app: &'a AppState, scale: f32) -> Div<'a, 
         }))
 }
 
+fn track_toggle_pill<'a>(
+    label: &'static str,
+    id_tag: &'static str,
+    track_id: TrackId,
+    engaged: bool,
+    engaged_bg: Color,
+    engaged_hover: Color,
+    engaged_fg: Color,
+    command: Command,
+) -> Div<'a, AppState> {
+    let (bg, hover, active, fg) = if engaged {
+        (
+            engaged_bg,
+            engaged_hover,
+            engaged_bg.mix_oklab(Color::BLACK, 0.14),
+            engaged_fg,
+        )
+    } else {
+        (
+            Theme::pill_idle(),
+            Theme::pill_hover(),
+            Theme::pill_active(),
+            Theme::text_secondary(),
+        )
+    };
+
+    div()
+        .row()
+        .size(20.0, 18.0)
+        .center()
+        .rounded(4.0)
+        .bg(bg)
+        .hover_bg(hover)
+        .active_bg(active)
+        .id((id_tag, track_id))
+        .on_click(move |app: &mut AppState| {
+            app.apply(command.clone());
+        })
+        .child(text(label).size(10.0).medium().color(fg))
+}
+
+fn track_gain_slider<'a>(track_id: TrackId, gain: f32, gain_alpha: f32) -> Div<'a, AppState> {
+    div()
+        .row()
+        .h(14.0)
+        .fill_w()
+        .padding(Edges {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 18.0,
+        })
+        .align_items(Align::Center)
+        .gap(6.0)
+        .child(div().row().h(12.0).fill_w().child(canvas(
+            move |bounds, cx| {
+                let id = track_gain_id(track_id);
+                cx.insert_hitbox(id, bounds);
+                cx.set_cursor(id, CursorHint::EwResize);
+                cx.on_mouse_down(id, move |ev, app: &mut AppState| {
+                    app.begin_undo_gesture();
+                    let next_gain = ((ev.x - ev.bounds.x) / ev.bounds.w.max(1.0)).clamp(0.0, 1.0);
+                    app.apply(Command::SetTrackGain {
+                        track_id,
+                        gain: next_gain,
+                    });
+                });
+                cx.on_drag(id, move |ev, app: &mut AppState| {
+                    if ev.bounds.w <= 0.0 {
+                        return;
+                    }
+                    let next_gain = ((ev.x - ev.bounds.x) / ev.bounds.w).clamp(0.0, 1.0);
+                    app.apply(Command::SetTrackGain {
+                        track_id,
+                        gain: next_gain,
+                    });
+                });
+            },
+            move |bounds, cx| {
+                let id = track_gain_id(track_id);
+                let hot = cx.is_active(id) || cx.is_hovered(id);
+                let rail_y = snap_px(bounds.y + (bounds.h - 2.0) * 0.5, cx.scale_factor);
+                let fill_w = (bounds.w * gain).clamp(0.0, bounds.w);
+
+                // 2px neutral rail + filled gain portion.
+                cx.rounded_rect(
+                    bounds.x,
+                    rail_y,
+                    bounds.w,
+                    2.0,
+                    1.0,
+                    Theme::control_hover(),
+                    0.0,
+                    Color::TRANSPARENT,
+                );
+                if fill_w > 0.0 {
+                    cx.rounded_rect(
+                        bounds.x,
+                        rail_y,
+                        fill_w,
+                        2.0,
+                        1.0,
+                        Theme::text_secondary().with_alpha(gain_alpha),
+                        0.0,
+                        Color::TRANSPARENT,
+                    );
+                }
+
+                // 3x10px thumb; switches to accent on hover/drag.
+                let thumb_x = (bounds.x + fill_w - 1.5)
+                    .clamp(bounds.x, (bounds.right() - 3.0).max(bounds.x));
+                let thumb_y = bounds.y + (bounds.h - 10.0) * 0.5;
+                let thumb_color = if hot {
+                    Theme::accent()
+                } else {
+                    Theme::text_primary().with_alpha(gain_alpha)
+                };
+                cx.rounded_rect(
+                    thumb_x,
+                    thumb_y,
+                    3.0,
+                    10.0,
+                    1.5,
+                    thumb_color,
+                    0.0,
+                    Color::TRANSPARENT,
+                );
+            },
+        )))
+        .child(
+            div()
+                .row()
+                .w(50.0)
+                .align_items(Align::Center)
+                .child(div().fill())
+                .child(
+                    text(format_gain_db(gain))
+                        .size(10.5)
+                        .mono()
+                        .color(Theme::text_tertiary()),
+                ),
+        )
+}
+
 /// Flat track header row: full-height 3px hue strip, index/name/M/S, gain rail + dB readout, and stereo meter.
 fn track_header_row<'a>(
     index: usize,
@@ -81,26 +223,6 @@ fn track_header_row<'a>(
     let track_color = color_from_rgb(track.color, 1.0);
     let compact = height < COMPACT_TRACK_HEIGHT;
 
-    let pill_idle = Theme::pill_idle();
-    let pill_hover = Theme::pill_hover();
-    let pill_active = Theme::pill_active();
-
-    let (mute_bg, mute_hover, mute_fg) = if track.muted {
-        (Theme::text_primary(), Color::WHITE, Theme::panel())
-    } else {
-        (pill_idle, pill_hover, Theme::text_secondary())
-    };
-
-    let (solo_bg, solo_hover, solo_fg) = if track.soloed {
-        (
-            Theme::solo(),
-            Theme::solo().mix_oklab(Color::WHITE, 0.14),
-            Theme::solo_ink(),
-        )
-    } else {
-        (pill_idle, pill_hover, Theme::text_secondary())
-    };
-
     let row_bg = if selected {
         Theme::raised()
     } else {
@@ -113,12 +235,11 @@ fn track_header_row<'a>(
     };
     let strip_alpha = if audible { 1.0 } else { 0.30 };
     let gain_alpha = if audible { 1.0 } else { 0.45 };
-    let db_label = format_gain_db(track.gain);
 
     let pad_y = if compact {
         ((height - 18.0 - px1) * 0.5).max(2.0)
     } else {
-        ((height - 38.0 - px1) * 0.5).max(4.0)
+        ((height - 38.0 - px1) * 0.5).max(0.0)
     };
 
     let mut content = div()
@@ -159,136 +280,30 @@ fn track_header_row<'a>(
                                 .color(name_color),
                         ),
                 )
-                .child(
-                    div()
-                        .row()
-                        .size(20.0, 18.0)
-                        .center()
-                        .rounded(4.0)
-                        .bg(mute_bg)
-                        .hover_bg(mute_hover)
-                        .active_bg(pill_active)
-                        .id(("track_mute", track_id))
-                        .on_click(move |app: &mut AppState| {
-                            app.apply(Command::ToggleTrackMute(track_id));
-                        })
-                        .child(text("M").size(10.0).medium().color(mute_fg)),
-                )
-                .child(
-                    div()
-                        .row()
-                        .size(20.0, 18.0)
-                        .center()
-                        .rounded(4.0)
-                        .bg(solo_bg)
-                        .hover_bg(solo_hover)
-                        .active_bg(pill_active)
-                        .id(("track_solo", track_id))
-                        .on_click(move |app: &mut AppState| {
-                            app.apply(Command::ToggleTrackSolo(track_id));
-                        })
-                        .child(text("S").size(10.0).medium().color(solo_fg)),
-                ),
+                .child(track_toggle_pill(
+                    "M",
+                    "track_mute",
+                    track_id,
+                    track.muted,
+                    Theme::text_primary(),
+                    Color::WHITE,
+                    Theme::panel(),
+                    Command::ToggleTrackMute(track_id),
+                ))
+                .child(track_toggle_pill(
+                    "S",
+                    "track_solo",
+                    track_id,
+                    track.soloed,
+                    Theme::solo(),
+                    Theme::solo().mix_oklab(Color::WHITE, 0.14),
+                    Theme::solo_ink(),
+                    Command::ToggleTrackSolo(track_id),
+                )),
         );
 
     if !compact {
-        content = content.child(
-            div()
-                .row()
-                .h(14.0)
-                .fill_w()
-                .padding(Edges {
-                    top: 0.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 18.0,
-                })
-                .align_items(Align::Center)
-                .gap(6.0)
-                .child(div().row().h(12.0).fill_w().child(canvas(
-                    move |bounds, cx| {
-                        let id = track_gain_id(track_id);
-                        cx.insert_hitbox(id, bounds);
-                        cx.set_cursor(id, CursorHint::EwResize);
-                        cx.on_mouse_down(id, move |ev, app: &mut AppState| {
-                            app.begin_undo_gesture();
-                            let gain =
-                                ((ev.x - ev.bounds.x) / ev.bounds.w.max(1.0)).clamp(0.0, 1.0);
-                            app.apply(Command::SetTrackGain { track_id, gain });
-                        });
-                        cx.on_drag(id, move |ev, app: &mut AppState| {
-                            if ev.bounds.w <= 0.0 {
-                                return;
-                            }
-                            let gain = ((ev.x - ev.bounds.x) / ev.bounds.w).clamp(0.0, 1.0);
-                            app.apply(Command::SetTrackGain { track_id, gain });
-                        });
-                    },
-                    move |bounds, cx| {
-                        let id = track_gain_id(track_id);
-                        let hot = cx.is_active(id) || cx.is_hovered(id);
-                        let rail_y = snap_px(bounds.y + (bounds.h - 2.0) * 0.5, cx.scale_factor);
-                        let fill_w = (bounds.w * track.gain).clamp(0.0, bounds.w);
-
-                        // 2px neutral rail + filled gain portion.
-                        cx.rounded_rect(
-                            bounds.x,
-                            rail_y,
-                            bounds.w,
-                            2.0,
-                            1.0,
-                            Theme::control_hover(),
-                            0.0,
-                            Color::TRANSPARENT,
-                        );
-                        if fill_w > 0.0 {
-                            cx.rounded_rect(
-                                bounds.x,
-                                rail_y,
-                                fill_w,
-                                2.0,
-                                1.0,
-                                Theme::text_secondary().with_alpha(gain_alpha),
-                                0.0,
-                                Color::TRANSPARENT,
-                            );
-                        }
-
-                        // 3x10px thumb; switches to accent on hover/drag.
-                        let thumb_x = (bounds.x + fill_w - 1.5)
-                            .clamp(bounds.x, (bounds.right() - 3.0).max(bounds.x));
-                        let thumb_y = bounds.y + (bounds.h - 10.0) * 0.5;
-                        let thumb_color = if hot {
-                            Theme::accent()
-                        } else {
-                            Theme::text_primary().with_alpha(gain_alpha)
-                        };
-                        cx.rounded_rect(
-                            thumb_x,
-                            thumb_y,
-                            3.0,
-                            10.0,
-                            1.5,
-                            thumb_color,
-                            0.0,
-                            Color::TRANSPARENT,
-                        );
-                    },
-                )))
-                .child(
-                    div()
-                        .row()
-                        .w(50.0)
-                        .align_items(Align::Center)
-                        .child(div().fill())
-                        .child(
-                            text(db_label)
-                                .size(10.5)
-                                .mono()
-                                .color(Theme::text_tertiary()),
-                        ),
-                ),
-        );
+        content = content.child(track_gain_slider(track_id, track.gain, gain_alpha));
     }
 
     div()

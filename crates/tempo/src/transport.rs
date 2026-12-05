@@ -3,11 +3,15 @@ use tempo_model::Command;
 use crate::app::{AppState, BounceStatus, MeterBallistics};
 use crate::arrangement::Theme;
 use crate::quad::{Color, Direction};
-use crate::ui::{Align, CursorHint, Div, ElementId, FontFace, PaintCx, Rect, canvas, div, text};
+use crate::ui::{
+    Align, CursorHint, Div, ElementId, FontFace, Justify, PaintCx, Rect, canvas, div, text,
+};
 
 pub const TRANSPORT_BAR_HEIGHT: f32 = 44.0;
 
 const METER_MIN_DB: f32 = -60.0;
+const METER_HOT_NORM: f32 = 0.84;
+const METER_RED_NORM: f32 = 0.98;
 
 /// Map a linear amplitude to `0.0..=1.0` on a `-60 dBFS .. 0 dBFS` meter scale.
 #[inline]
@@ -17,13 +21,22 @@ pub fn linear_to_meter_norm(linear: f32) -> f32 {
 
 #[inline]
 fn meter_zone_color(norm: f32, alpha: f32) -> Color {
-    if norm >= 0.98 {
+    if norm >= METER_RED_NORM {
         Theme::rec().with_alpha(alpha)
-    } else if norm >= 0.84 {
+    } else if norm >= METER_HOT_NORM {
         Theme::hot().with_alpha(alpha)
     } else {
         Theme::text_primary().with_alpha(alpha)
     }
+}
+
+#[inline]
+fn meter_zones(alpha: f32) -> [(f32, f32, Color); 3] {
+    [
+        (0.0, METER_HOT_NORM, Theme::text_primary().with_alpha(alpha)),
+        (METER_HOT_NORM, METER_RED_NORM, Theme::hot().with_alpha(alpha)),
+        (METER_RED_NORM, 1.0, Theme::rec().with_alpha(alpha)),
+    ]
 }
 
 /// Paint one vertical meter fill split across monochrome (<0.84), amber (0.84..0.98), and red (>=0.98) zones.
@@ -39,12 +52,7 @@ fn paint_meter_bar_vertical(
     if level <= 0.0 {
         return;
     }
-    let zones = [
-        (0.0_f32, 0.84_f32, Theme::text_primary().with_alpha(alpha)),
-        (0.84_f32, 0.98_f32, Theme::hot().with_alpha(alpha)),
-        (0.98_f32, 1.0_f32, Theme::rec().with_alpha(alpha)),
-    ];
-    for (z0, z1, col) in zones {
+    for (z0, z1, col) in meter_zones(alpha) {
         if level <= z0 {
             break;
         }
@@ -71,12 +79,7 @@ fn paint_meter_bar_horizontal(
     if level <= 0.0 {
         return;
     }
-    let zones = [
-        (0.0_f32, 0.84_f32, Theme::text_primary().with_alpha(alpha)),
-        (0.84_f32, 0.98_f32, Theme::hot().with_alpha(alpha)),
-        (0.98_f32, 1.0_f32, Theme::rec().with_alpha(alpha)),
-    ];
-    for (z0, z1, col) in zones {
+    for (z0, z1, col) in meter_zones(alpha) {
         if level <= z0 {
             break;
         }
@@ -95,7 +98,7 @@ pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterB
     let bar_w = ((bounds.w - gap) * 0.5).max(2.0);
     let inner_h = bounds.h.max(1.0);
     let bottom = bounds.y + inner_h;
-    let px1 = (1.0 / cx.scale_factor).max(1.0);
+    let hold_h = 1.0;
 
     let channels = [
         (bounds.x, meter.peak_l, meter.rms_l, meter.hold_l),
@@ -126,14 +129,14 @@ pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterB
         paint_meter_bar_vertical(cx, x, bottom, bar_w, inner_h, peak_n, 0.36);
         paint_meter_bar_vertical(cx, x, bottom, bar_w, inner_h, rms_n, 1.0);
         if hold_n > 0.01 {
-            let y = (bottom - inner_h * hold_n).clamp(bounds.y, bottom - px1);
-            cx.rect(x, y, bar_w, px1, meter_zone_color(hold_n, 1.0));
+            let y = (bottom - inner_h * hold_n).clamp(bounds.y, bottom - hold_h);
+            cx.rect(x, y, bar_w, hold_h, meter_zone_color(hold_n, 1.0));
         }
     }
 }
 
 /// Paint a slim monochrome horizontal stereo meter (used for the master output in the transport bar).
-/// When `clipped` is true, the last 2% latches red until the user clicks the meter to clear it.
+/// When `clipped` is true, the right-edge clip cap (3.5%, min 2.5px) latches red until clicked.
 pub fn paint_stereo_meter_horizontal(
     cx: &mut PaintCx,
     bounds: Rect,
@@ -146,7 +149,7 @@ pub fn paint_stereo_meter_horizontal(
     let y0 = bounds.y + (bounds.h - total_h) * 0.5;
     let inner_w = bounds.w.max(1.0);
     let x0 = bounds.x;
-    let px1 = (1.0 / cx.scale_factor).max(1.0);
+    let hold_w = 1.0;
 
     let channels = [
         (y0, meter.peak_l, meter.rms_l, meter.hold_l),
@@ -172,8 +175,8 @@ pub fn paint_stereo_meter_horizontal(
         paint_meter_bar_horizontal(cx, x0, y, inner_w, bar_h, peak_n, 0.36);
         paint_meter_bar_horizontal(cx, x0, y, inner_w, bar_h, rms_n, 1.0);
         if hold_n > 0.01 {
-            let hx = (x0 + inner_w * hold_n - px1).clamp(x0, x0 + inner_w - px1);
-            cx.rect(hx, y, px1, bar_h, meter_zone_color(hold_n, 1.0));
+            let hx = (x0 + inner_w * hold_n - hold_w).clamp(x0, x0 + inner_w - hold_w);
+            cx.rect(hx, y, hold_w, bar_h, meter_zone_color(hold_n, 1.0));
         }
         if clipped {
             let latch_w = (inner_w * 0.035).max(2.5);
@@ -337,256 +340,212 @@ fn paint_export_icon(cx: &mut PaintCx, bounds: Rect, color: Color) {
     );
 }
 
-/// Top 3-zone transport bar doubling as the unified macOS title bar.
-pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
-    let bar_bg = Theme::raised();
-    let well_bg = Theme::well();
-    let well_border = Theme::line();
-    let btn_idle = Theme::control();
-    let btn_hover = Theme::control_hover();
-    let btn_active = Theme::raised();
+fn transport_icon_button<'a>(
+    id: &'static str,
+    engaged: bool,
+    on_click: impl FnMut(&mut AppState) + 'static,
+    paint_icon: impl Fn(&mut PaintCx, Rect, Color) + 'static,
+) -> Div<'a, AppState> {
     let accent = Theme::accent();
-    let accent_hover = accent.mix_oklab(Color::WHITE, 0.14);
-    let accent_ink = Theme::accent_ink();
-
-    let playing = app.is_playing();
-    let project = app.project();
-    let looping = project.loop_region.enabled;
-    let playhead = app.playhead();
-    let (bar, beat, sixteenth) = playhead.bar_beat_sixteenth();
-    let pos_label = format!("{bar}.{beat}.{sixteenth}");
-    let elapsed_secs = project.tempo.tick_to_seconds(playhead);
-    let time_label = format_elapsed_time(elapsed_secs);
-    let bpm_num = format!("{:.2}", project.tempo.bpm);
-    let master_meter = app.master_meter();
-    let clipped = app.master_clipped();
-
-    let (export_label, export_bg, export_hover, export_fg) = match app.bounce_status() {
-        BounceStatus::Idle => ("Export", btn_idle, btn_hover, Theme::text_secondary()),
-        BounceStatus::Running => (
-            "Exporting",
-            Theme::hot(),
-            Theme::hot().mix_oklab(Color::WHITE, 0.14),
-            Theme::solo_ink(),
-        ),
-        BounceStatus::Finished { .. } => ("Saved", accent, accent_hover, accent_ink),
-        BounceStatus::Failed { .. } => (
-            "Error",
-            Theme::rec(),
-            Theme::rec().mix_oklab(Color::WHITE, 0.14),
-            Color::WHITE,
-        ),
+    let hover_bg = if engaged {
+        accent.mix_oklab(Color::WHITE, 0.14)
+    } else {
+        Theme::control()
+    };
+    let active_bg = if engaged {
+        accent.mix_oklab(Color::BLACK, 0.14)
+    } else {
+        Theme::raised()
     };
 
-    let left_zone = div().fill();
-
-    let mut play_btn = div()
+    let mut btn = div()
         .row()
         .size(26.0, 24.0)
         .center()
         .rounded(5.0)
-        .hover_bg(if playing { accent_hover } else { btn_idle })
-        .active_bg(btn_active)
-        .id("transport_play")
-        .on_click(|app: &mut AppState| {
-            app.toggle_playback();
-        })
+        .hover_bg(hover_bg)
+        .active_bg(active_bg)
+        .id(id)
+        .on_click(on_click)
         .child(div().size(14.0, 14.0).child(canvas(
             |_bounds, _cx| {},
             move |bounds, cx| {
-                let hovered = cx.is_hovered(ElementId::new("transport_play"));
-                let col = if playing {
-                    accent_ink
+                let hovered = cx.is_hovered(ElementId::new(id));
+                let col = if engaged {
+                    Theme::accent_ink()
                 } else if hovered {
                     Theme::text_primary()
                 } else {
                     Theme::text_secondary()
                 };
-                if playing {
-                    paint_stop_icon(cx, bounds, col);
-                } else {
-                    paint_play_icon(cx, bounds, col);
+                paint_icon(cx, bounds, col);
+            },
+        )));
+    if engaged {
+        btn = btn.bg(accent);
+    }
+    btn
+}
+
+fn build_bpm_control<'a>(bpm_num: String) -> Div<'a, AppState> {
+    div().size(74.0, 22.0).child(canvas(
+        move |bounds, cx| {
+            let id = bpm_control_id();
+            cx.insert_hitbox(id, bounds);
+            cx.set_cursor(id, CursorHint::NsResize);
+            cx.on_mouse_down(id, |_ev, app: &mut AppState| {
+                app.begin_undo_gesture();
+            });
+            cx.on_drag(id, move |ev, app: &mut AppState| {
+                let step = if ev.modifiers.shift { 0.05 } else { 0.25 };
+                let next = (app.project().tempo.bpm - ev.dy as f64 * step).clamp(20.0, 400.0);
+                app.apply(Command::SetTempo(next));
+            });
+            cx.on_scroll(id, move |ev, app: &mut AppState| {
+                // Scale by scroll magnitude so trackpad momentum doesn't jump BPM uncontrollably.
+                let sensitivity = if ev.shift { 0.01 } else { 0.05 };
+                let delta = (ev.dy as f64 * sensitivity).clamp(-2.0, 2.0);
+                if delta.abs() > 1e-4 {
+                    let next = (app.project().tempo.bpm + delta).clamp(20.0, 400.0);
+                    app.apply_tempo_scroll(next);
                 }
-            },
-        )));
-    if playing {
-        play_btn = play_btn.bg(accent);
-    }
+            });
+        },
+        move |bounds, cx| {
+            let id = bpm_control_id();
+            let active = cx.is_active(id);
+            let hovered = cx.is_hovered(id);
+            if active || hovered {
+                cx.rounded_rect(
+                    bounds.x,
+                    bounds.y,
+                    bounds.w,
+                    bounds.h,
+                    4.0,
+                    Color::srgb(255, 255, 255, 0.04),
+                    1.0,
+                    if active {
+                        Theme::accent()
+                    } else {
+                        Theme::line2()
+                    },
+                );
+            }
+            let val_color = if active {
+                Theme::accent()
+            } else {
+                Theme::text_primary()
+            };
+            let (vw, vh) = cx
+                .fonts
+                .measure_text(&bpm_num, 12.0, FontFace::MonoRegular, cx.scale_factor);
+            let (uw, uh) = cx
+                .fonts
+                .measure_text("bpm", 10.5, FontFace::UiRegular, cx.scale_factor);
+            let gap = 4.0;
+            let start_x = bounds.x + (bounds.w - (vw + gap + uw)) * 0.5;
+            let vy = bounds.y + (bounds.h - vh) * 0.5;
+            let uy = bounds.y + (bounds.h - uh) * 0.5 + 0.5;
+            cx.draw_text(start_x, vy, &bpm_num, 12.0, FontFace::MonoRegular, val_color);
+            cx.draw_text(
+                start_x + vw + gap,
+                uy,
+                "bpm",
+                10.5,
+                FontFace::UiRegular,
+                Theme::text_tertiary(),
+            );
+        },
+    ))
+}
 
-    let mut loop_btn = div()
-        .row()
-        .size(26.0, 24.0)
-        .center()
-        .rounded(5.0)
-        .hover_bg(if looping { accent_hover } else { btn_idle })
-        .active_bg(btn_active)
-        .id("transport_loop")
-        .on_click(|app: &mut AppState| {
-            app.toggle_loop();
-        })
-        .child(div().size(14.0, 14.0).child(canvas(
-            |_bounds, _cx| {},
-            move |bounds, cx| {
-                let hovered = cx.is_hovered(ElementId::new("transport_loop"));
-                let col = if looping {
-                    accent_ink
-                } else if hovered {
-                    Theme::text_primary()
-                } else {
-                    Theme::text_secondary()
-                };
-                paint_loop_icon(cx, bounds, col);
-            },
-        )));
-    if looping {
-        loop_btn = loop_btn.bg(accent);
-    }
-
-    let lcd = div()
+fn build_lcd<'a>(pos_label: String, time_label: String, bpm_num: String) -> Div<'a, AppState> {
+    div()
         .row()
         .h(30.0)
         .p_xy(12.0, 0.0)
         .align_items(Align::Center)
         .gap(10.0)
         .rounded(7.0)
-        .bg(well_bg)
-        .border(1.0, well_border)
-        .child(
-            div().row().w(56.0).align_items(Align::Center).child(
-                text(pos_label)
-                    .size(14.5)
-                    .mono_medium()
-                    .color(Theme::text_primary()),
-            ),
-        )
-        .child(
-            div().row().w(58.0).align_items(Align::Center).child(
-                text(time_label)
-                    .size(11.0)
-                    .mono()
-                    .color(Theme::text_tertiary()),
-            ),
-        )
-        .child(div().size(1.0, 14.0).bg(Theme::line2()))
-        .child(div().size(74.0, 22.0).child(canvas(
-            move |bounds, cx| {
-                let id = bpm_control_id();
-                cx.insert_hitbox(id, bounds);
-                cx.set_cursor(id, CursorHint::NsResize);
-                cx.on_mouse_down(id, |_ev, app: &mut AppState| {
-                    app.begin_undo_gesture();
-                });
-                cx.on_drag(id, move |ev, app: &mut AppState| {
-                    let step = if ev.modifiers.shift { 0.05 } else { 0.25 };
-                    let next = (app.project().tempo.bpm - ev.dy as f64 * step).clamp(20.0, 400.0);
-                    app.apply(Command::SetTempo(next));
-                });
-                cx.on_scroll(id, move |ev, app: &mut AppState| {
-                    // Scale by scroll magnitude so trackpad momentum doesn't jump BPM uncontrollably.
-                    let sensitivity = if ev.shift { 0.01 } else { 0.05 };
-                    let delta = (ev.dy as f64 * sensitivity).clamp(-2.0, 2.0);
-                    if delta.abs() > 1e-4 {
-                        let next = (app.project().tempo.bpm + delta).clamp(20.0, 400.0);
-                        app.apply_tempo_scroll(next);
-                    }
-                });
-            },
-            move |bounds, cx| {
-                let id = bpm_control_id();
-                let active = cx.is_active(id);
-                let hovered = cx.is_hovered(id);
-                if active || hovered {
-                    cx.rounded_rect(
-                        bounds.x,
-                        bounds.y,
-                        bounds.w,
-                        bounds.h,
-                        4.0,
-                        Color::srgb(255, 255, 255, 0.04),
-                        1.0,
-                        if active {
-                            Theme::accent()
-                        } else {
-                            Theme::line2()
-                        },
-                    );
-                }
-                let val_color = if active {
-                    Theme::accent()
-                } else {
-                    Theme::text_primary()
-                };
-                let (vw, vh) = cx
-                    .fonts
-                    .measure_text(&bpm_num, 12.0, FontFace::MonoRegular, cx.scale_factor);
-                let (uw, uh) = cx
-                    .fonts
-                    .measure_text("bpm", 10.5, FontFace::UiRegular, cx.scale_factor);
-                let gap = 4.0;
-                let start_x = bounds.x + (bounds.w - (vw + gap + uw)) * 0.5;
-                let vy = bounds.y + (bounds.h - vh) * 0.5;
-                let uy = bounds.y + (bounds.h - uh) * 0.5 + 0.5;
-                cx.draw_text(start_x, vy, &bpm_num, 12.0, FontFace::MonoRegular, val_color);
-                cx.draw_text(
-                    start_x + vw + gap,
-                    uy,
-                    "bpm",
-                    10.5,
-                    FontFace::UiRegular,
-                    Theme::text_tertiary(),
-                );
-            },
-        )))
-        .child(div().size(1.0, 14.0).bg(Theme::line2()))
-        .child(text("4/4").size(12.0).mono().color(Theme::text_primary()));
-
-    let center_zone = div()
-        .row()
-        .fill_h()
-        .align_items(Align::Center)
-        .gap(10.0)
+        .bg(Theme::well())
+        .border(1.0, Theme::line())
         .child(
             div()
                 .row()
+                .w(64.0)
                 .align_items(Align::Center)
-                .gap(2.0)
+                .clip()
                 .child(
-                    div()
-                        .row()
-                        .size(26.0, 24.0)
-                        .center()
-                        .rounded(5.0)
-                        .hover_bg(btn_idle)
-                        .active_bg(btn_active)
-                        .id("transport_rtz")
-                        .on_click(|app: &mut AppState| {
-                            app.return_to_zero();
-                        })
-                        .child(div().size(14.0, 14.0).child(canvas(
-                            |_bounds, _cx| {},
-                            move |bounds, cx| {
-                                let hovered = cx.is_hovered(ElementId::new("transport_rtz"));
-                                let col = if hovered {
-                                    Theme::text_primary()
-                                } else {
-                                    Theme::text_secondary()
-                                };
-                                paint_home_icon(cx, bounds, col);
-                            },
-                        ))),
-                )
-                .child(play_btn),
+                    text(pos_label)
+                        .size(14.5)
+                        .mono_medium()
+                        .color(Theme::text_primary()),
+                ),
         )
-        .child(lcd)
-        .child(div().row().align_items(Align::Center).gap(2.0).child(loop_btn));
+        .child(
+            div()
+                .row()
+                .w(64.0)
+                .align_items(Align::Center)
+                .clip()
+                .child(
+                    text(time_label)
+                        .size(11.0)
+                        .mono()
+                        .color(Theme::text_tertiary()),
+                ),
+        )
+        .child(div().size(1.0, 14.0).bg(Theme::line2()))
+        .child(build_bpm_control(bpm_num))
+        .child(div().size(1.0, 14.0).bg(Theme::line2()))
+        .child(text("4/4").size(12.0).mono().color(Theme::text_primary()))
+}
 
-    let right_zone = div()
+fn build_right_zone<'a>(
+    master_meter: MeterBallistics,
+    clipped: bool,
+    bounce_status: &BounceStatus,
+) -> Div<'a, AppState> {
+    let accent = Theme::accent();
+    let (export_label, export_bg, export_hover, export_active, export_fg) = match bounce_status {
+        BounceStatus::Idle => (
+            "Export",
+            Theme::control(),
+            Theme::control_hover(),
+            Theme::raised(),
+            Theme::text_secondary(),
+        ),
+        BounceStatus::Running => (
+            "Exporting",
+            Theme::hot(),
+            Theme::hot().mix_oklab(Color::WHITE, 0.14),
+            Theme::hot().mix_oklab(Color::BLACK, 0.14),
+            Theme::solo_ink(),
+        ),
+        BounceStatus::Finished { .. } => (
+            "Saved",
+            accent,
+            accent.mix_oklab(Color::WHITE, 0.14),
+            accent.mix_oklab(Color::BLACK, 0.14),
+            Theme::accent_ink(),
+        ),
+        BounceStatus::Failed { .. } => (
+            "Error",
+            Theme::rec(),
+            Theme::rec().mix_oklab(Color::WHITE, 0.14),
+            Theme::rec().mix_oklab(Color::BLACK, 0.14),
+            Color::WHITE,
+        ),
+    };
+
+    div()
         .row()
         .fill()
+        .min_w(196.0)
         .align_items(Align::Center)
-        .gap(12.0)
-        .child(div().fill())
-        // Slim monochrome stereo master meter (top 2% red clip latch; click to clear).
+        .justify(Justify::End)
+        .gap(10.0)
+        // Slim monochrome stereo master meter (right-edge red clip latch; click to clear).
         .child(
             div()
                 .row()
@@ -614,7 +573,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 .rounded(5.0)
                 .bg(export_bg)
                 .hover_bg(export_hover)
-                .active_bg(btn_active)
+                .active_bg(export_active)
                 .id("transport_export")
                 .on_click(|app: &mut AppState| {
                     app.start_bounce();
@@ -626,7 +585,64 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                     },
                 )))
                 .child(text(export_label).size(11.5).medium().color(export_fg)),
-        );
+        )
+}
+
+/// Top 3-zone transport bar doubling as the unified macOS title bar.
+pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
+    let playing = app.is_playing();
+    let project = app.project();
+    let looping = project.loop_region.enabled;
+    let playhead = app.playhead();
+    let (bar, beat, sixteenth) = playhead.bar_beat_sixteenth();
+    let pos_label = format!("{bar}.{beat}.{sixteenth}");
+    let time_label = format_elapsed_time(project.tempo.tick_to_seconds(playhead));
+    let bpm_num = format!("{:.2}", project.tempo.bpm);
+
+    let rtz_btn = transport_icon_button(
+        "transport_rtz",
+        false,
+        |app: &mut AppState| app.return_to_zero(),
+        paint_home_icon,
+    );
+    let play_btn = transport_icon_button(
+        "transport_play",
+        playing,
+        |app: &mut AppState| {
+            app.toggle_playback();
+        },
+        move |cx, bounds, col| {
+            if playing {
+                paint_stop_icon(cx, bounds, col);
+            } else {
+                paint_play_icon(cx, bounds, col);
+            }
+        },
+    );
+    let loop_btn = transport_icon_button(
+        "transport_loop",
+        looping,
+        |app: &mut AppState| {
+            app.toggle_loop();
+        },
+        paint_loop_icon,
+    );
+
+    let center_zone = div()
+        .row()
+        .fill_h()
+        .align_items(Align::Center)
+        .gap(10.0)
+        .child(
+            div()
+                .row()
+                .align_items(Align::Center)
+                .gap(2.0)
+                .child(rtz_btn)
+                .child(play_btn),
+        )
+        .child(build_lcd(pos_label, time_label, bpm_num))
+        .child(div().row().align_items(Align::Center).gap(2.0).child(loop_btn));
 
     div()
         .row()
@@ -635,8 +651,78 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         .p_xy(12.0, 0.0)
         .align_items(Align::Center)
         .gap(12.0)
-        .bg(bar_bg)
-        .child(left_zone)
+        .bg(Theme::raised())
+        .child(div().fill())
         .child(center_zone)
-        .child(right_zone)
+        .child(build_right_zone(
+            app.master_meter(),
+            app.master_clipped(),
+            app.bounce_status(),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::SceneBatch;
+    use crate::text::FontSystem;
+    use crate::ui::{InteractionState, render_ui_frame};
+
+    #[test]
+    fn transport_bar_fits_narrow_window_and_centers_when_wide() {
+        let app = AppState::demo_offline();
+        let mut fonts = FontSystem::new();
+        let mut scene = SceneBatch::default();
+
+        // At minimum window width (720px), Export button must stay fully inside the window.
+        let mut narrow_interaction = InteractionState::default();
+        let mut narrow_bar = build_transport_bar(&app);
+        render_ui_frame(
+            &mut narrow_bar,
+            (720.0, TRANSPORT_BAR_HEIGHT),
+            2.0,
+            &mut narrow_interaction,
+            &mut fonts,
+            &mut scene,
+        );
+        let export_bounds = narrow_interaction
+            .bounds_of(ElementId::new("transport_export"))
+            .expect("export button hitbox");
+        let rtz_bounds = narrow_interaction
+            .bounds_of(ElementId::new("transport_rtz"))
+            .expect("rtz button hitbox");
+        assert!(
+            export_bounds.right() <= 720.0,
+            "export right edge {} overflowed 720px window",
+            export_bounds.right()
+        );
+        assert!(
+            rtz_bounds.x >= 80.0,
+            "rtz button x {} encroached on macOS traffic lights",
+            rtz_bounds.x
+        );
+
+        // At 1280px, the center transport cluster should remain horizontally centered.
+        let mut wide_interaction = InteractionState::default();
+        let mut wide_bar = build_transport_bar(&app);
+        render_ui_frame(
+            &mut wide_bar,
+            (1280.0, TRANSPORT_BAR_HEIGHT),
+            2.0,
+            &mut wide_interaction,
+            &mut fonts,
+            &mut scene,
+        );
+        let wide_rtz = wide_interaction
+            .bounds_of(ElementId::new("transport_rtz"))
+            .unwrap();
+        let wide_loop = wide_interaction
+            .bounds_of(ElementId::new("transport_loop"))
+            .unwrap();
+        let center_mid = (wide_rtz.x + wide_loop.right()) * 0.5;
+        assert!(
+            (center_mid - 640.0).abs() < 1.0,
+            "center cluster midpoint {center_mid} drifted from 640.0"
+        );
+    }
 }

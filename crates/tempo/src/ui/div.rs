@@ -64,6 +64,11 @@ impl<'a, S> Div<'a, S> {
         self
     }
 
+    pub fn justify(mut self, justify: Justify) -> Self {
+        self.style.justify = justify;
+        self
+    }
+
     pub fn center(mut self) -> Self {
         self.style.align = Align::Center;
         self.style.justify = Justify::Center;
@@ -72,6 +77,11 @@ impl<'a, S> Div<'a, S> {
 
     pub fn w(mut self, px: f32) -> Self {
         self.style.width = Size::Px(px);
+        self
+    }
+
+    pub fn min_w(mut self, px: f32) -> Self {
+        self.style.min_width = px.max(0.0);
         self
     }
 

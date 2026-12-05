@@ -9,7 +9,7 @@ use tempo_engine::MAX_BLOCK_SIZE;
 use crate::app::AppState;
 use crate::transport::build_transport_bar;
 use crate::ui::{Align, Div, Edges, ElementId, div, text};
-use crate::viewport::GridLevels;
+use crate::viewport::{GridLevels, Viewport};
 
 use clip::display_clip_name;
 use ruler::ruler_canvas;
@@ -18,6 +18,7 @@ use timeline::timeline_canvas;
 use track_headers::track_header_column;
 
 pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+pub(crate) const COMPACT_TRACK_HEIGHT: f32 = 40.0;
 
 pub fn timeline_id() -> ElementId {
     ElementId::new("arrangement_timeline")
@@ -26,6 +27,16 @@ pub fn timeline_id() -> ElementId {
 /// Snap a logical coordinate to the nearest physical pixel edge so 1px hairlines stay crisp.
 pub(crate) fn snap_px(val_logical: f32, scale: f32) -> f32 {
     (val_logical * scale).floor() / scale
+}
+
+pub(crate) fn zoom_from_scroll(vp: &mut Viewport, x: f32, origin_x: f32, dy: f32) {
+    let factor = (1.0 + dy * 0.004).clamp(0.75, 1.35);
+    vp.zoom_at(x, origin_x, factor);
+}
+
+pub(crate) fn zoom_from_pinch(vp: &mut Viewport, x: f32, origin_x: f32, delta: f32) {
+    let factor = (1.0 + delta * 1.4).clamp(0.7, 1.4);
+    vp.zoom_at(x, origin_x, factor);
 }
 
 fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {

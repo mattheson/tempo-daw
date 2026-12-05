@@ -5,7 +5,7 @@ use tempo_model::{
 };
 
 use crate::app::{AppState, ClipDrag, DragKind};
-use crate::arrangement::snap_px;
+use crate::arrangement::{COMPACT_TRACK_HEIGHT, snap_px};
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::quad::{ClipRect, Color};
 use crate::ui::{CursorHint, ElementId, FontFace, PaintCx, PrepaintCx, Rect};
@@ -13,7 +13,6 @@ use crate::viewport::Viewport;
 
 const CLIP_PAD_Y: f32 = 3.0;
 const CLIP_HEADER_H: f32 = 16.0;
-const CLIP_HEADER_MIN_TRACK_H: f32 = 40.0;
 const MAX_TRIM_HANDLE_W: f32 = 7.0;
 
 fn clip_header_id(clip_id: ClipId) -> ElementId {
@@ -33,9 +32,12 @@ fn clip_trim_right_id(clip_id: ClipId) -> ElementId {
 }
 
 pub(crate) fn display_clip_name(name: &str) -> &str {
+    let bytes = name.as_bytes();
     for ext in [".wav", ".mp3", ".flac", ".ogg", ".aif", ".aiff"] {
-        if name.len() > ext.len()
-            && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        let ext_bytes = ext.as_bytes();
+        // Matching an ASCII suffix guarantees `name.len() - ext.len()` is a UTF-8 char boundary.
+        if bytes.len() > ext_bytes.len()
+            && bytes[bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
         {
             return &name[..name.len() - ext.len()];
         }
@@ -50,13 +52,13 @@ pub(crate) fn visible_clip_rect(
     bounds: Rect,
     vp: &Viewport,
 ) -> Option<Rect> {
-    let x0 = bounds.x + vp.beat_to_local_x(clip.start.to_beats());
-    let x1 = bounds.x + vp.beat_to_local_x(clip.end().to_beats());
+    let x0 = vp.beat_to_x(clip.start.to_beats(), bounds.x);
+    let x1 = vp.beat_to_x(clip.end().to_beats(), bounds.x);
     let y = bounds.y + vp.track_local_y(track_idx) + CLIP_PAD_Y;
     let w = (x1 - x0).max(2.0);
     let h = vp.track_height - CLIP_PAD_Y * 2.0;
 
-    if x1 < bounds.x || x0 > bounds.right() || y + h < bounds.y || y > bounds.bottom() {
+    if x0 + w < bounds.x || x0 > bounds.right() || y + h < bounds.y || y > bounds.bottom() {
         None
     } else {
         Some(Rect::new(x0, y, w, h))
@@ -71,7 +73,7 @@ pub(crate) fn prepaint_clip(
     track_height: f32,
     cx: &mut PrepaintCx<AppState>,
 ) {
-    let header_h = if track_height >= CLIP_HEADER_MIN_TRACK_H {
+    let header_h = if track_height >= COMPACT_TRACK_HEIGHT {
         CLIP_HEADER_H.min(rect.h)
     } else {
         rect.h
@@ -110,7 +112,7 @@ fn prepaint_clip_body(
         app.selected_clip = Some(cid);
         app.clear_clip_drag();
         let beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
-        let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
+        let bypass_snap = ev.modifiers.command();
         let tick = app.viewport.snap_tick(beat, bypass_snap);
         app.place_insert_marker(tick);
     });
@@ -176,7 +178,7 @@ fn prepaint_clip_header(
         }
 
         let delta_beats = app.viewport.x_to_beat(ev.x, timeline_origin_x) - drag.grab_beat;
-        let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
+        let bypass_snap = ev.modifiers.command();
         let target_start = app
             .viewport
             .snap_tick(orig_start.to_beats() + delta_beats, bypass_snap);
@@ -243,7 +245,7 @@ fn prepaint_clip_trim_handles(
             return;
         };
         let delta_beats = app.viewport.x_to_beat(ev.x, timeline_origin_x) - drag.grab_beat;
-        let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
+        let bypass_snap = ev.modifiers.command();
         let new_start = app
             .viewport
             .snap_tick(orig_start.to_beats() + delta_beats, bypass_snap);
@@ -297,7 +299,7 @@ fn prepaint_clip_trim_handles(
             return;
         };
         let delta_beats = app.viewport.x_to_beat(ev.x, timeline_origin_x) - drag.grab_beat;
-        let bypass_snap = ev.modifiers.super_key || ev.modifiers.ctrl;
+        let bypass_snap = ev.modifiers.command();
         let target_end = app.viewport.snap_tick(
             (orig_start + orig_length).to_beats() + delta_beats,
             bypass_snap,
@@ -322,16 +324,21 @@ pub(crate) fn paint_clip(
     project: &Project,
     vp: &Viewport,
     selected: bool,
+    active_drag_clip: Option<ClipId>,
     audible: bool,
     outer_clip: ClipRect,
     cx: &mut PaintCx,
 ) {
     let cid = item.id;
-    let header_hot = cx.is_hovered(clip_header_id(cid)) || cx.is_active(clip_header_id(cid));
-    let trim_left_hot =
-        cx.is_hovered(clip_trim_left_id(cid)) || cx.is_active(clip_trim_left_id(cid));
-    let trim_right_hot =
-        cx.is_hovered(clip_trim_right_id(cid)) || cx.is_active(clip_trim_right_id(cid));
+    let is_drag_target = active_drag_clip == Some(cid);
+    let suppress_orig_active = active_drag_clip.is_some() && !is_drag_target;
+    let header_hot = cx.is_hovered(clip_header_id(cid))
+        || (!suppress_orig_active && cx.is_active(clip_header_id(cid)))
+        || is_drag_target;
+    let trim_left_hot = cx.is_hovered(clip_trim_left_id(cid))
+        || (!suppress_orig_active && cx.is_active(clip_trim_left_id(cid)));
+    let trim_right_hot = cx.is_hovered(clip_trim_right_id(cid))
+        || (!suppress_orig_active && cx.is_active(clip_trim_right_id(cid)));
     let hovered = header_hot
         || cx.is_hovered(clip_body_id(cid))
         || cx.is_active(clip_body_id(cid))
@@ -384,7 +391,7 @@ pub(crate) fn paint_clip(
         border_color,
     );
 
-    let show_header = vp.track_height >= CLIP_HEADER_MIN_TRACK_H;
+    let show_header = vp.track_height >= COMPACT_TRACK_HEIGHT;
     let header_h = if show_header { CLIP_HEADER_H } else { 0.0 };
     if show_header {
         let header_ratio = if !audible {
@@ -560,4 +567,42 @@ fn paint_clip_waveform(
         spp_logical,
         item.gain,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempo_model::{Tick, TrackId};
+
+    #[test]
+    fn display_clip_name_handles_utf8_and_case_insensitive_extensions() {
+        assert_eq!(display_clip_name("café.ogg"), "café");
+        assert_eq!(display_clip_name("日本語.flac"), "日本語");
+        assert_eq!(display_clip_name("808_kick.WAV"), "808_kick");
+        assert_eq!(display_clip_name("loop.Aiff"), "loop");
+        assert_eq!(display_clip_name("noext"), "noext");
+        assert_eq!(display_clip_name(".wav"), ".wav");
+        assert_eq!(display_clip_name("café"), "café");
+    }
+
+    #[test]
+    fn visible_clip_rect_respects_clamped_min_width_at_left_edge() {
+        let mut vp = Viewport::new();
+        vp.px_per_beat = 4.0;
+        vp.scroll_x_beats = 10.0;
+        let bounds = Rect::new(100.0, 0.0, 400.0, 200.0);
+        // Clip starts 1px left of bounds.x with raw width 0.25px, clamped to 2.0px -> overlaps bounds.x.
+        let clip = AudioClip {
+            id: ClipId(1),
+            track_id: TrackId(1),
+            name: "tiny".to_string(),
+            asset_id: None,
+            start: Tick::from_beats(9.75),
+            length: Tick::from_beats(0.0625),
+            source_offset_samples: 0,
+            gain: 1.0,
+        };
+        let rect = visible_clip_rect(&clip, 0, bounds, &vp);
+        assert!(rect.is_some(), "min-width clip overlapping left edge should stay visible");
+    }
 }

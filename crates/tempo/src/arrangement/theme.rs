@@ -3,10 +3,8 @@ use tempo_model::ColorRgb;
 use crate::quad::Color;
 
 /// Centralized design tokens for Tempo's neutral graphite chrome and semantic accents.
-#[allow(dead_code)]
 pub struct Theme;
 
-#[allow(dead_code)]
 impl Theme {
     // 6-step neutral graphite surface ramp (darkest recessed -> lightest control hover).
     pub fn well() -> Color {
@@ -85,12 +83,6 @@ impl Theme {
     }
     pub fn label_subtle() -> Color {
         Self::text_disabled()
-    }
-    pub fn card_bg() -> Color {
-        Self::raised()
-    }
-    pub fn card_border() -> Color {
-        Self::line()
     }
     pub fn pill_idle() -> Color {
         Self::control()
