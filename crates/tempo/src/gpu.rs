@@ -1,9 +1,9 @@
+use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use tempo_model::{AudioAssetId, AudioData};
-use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop, window::Window};
 
 use crate::quad::{ClipRect, Color, Corner, Direction, QuadBatch, QuadInstance, QuadPipeline};
 use crate::text::{FontSystem, GlyphBatch, TextPipeline};
@@ -209,9 +209,9 @@ impl SceneBatch {
 }
 
 pub struct GpuState {
-    window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    scale_factor: f32,
     device: wgpu::Device,
     queue: wgpu::Queue,
     uniform_buf: wgpu::Buffer,
@@ -223,14 +223,24 @@ pub struct GpuState {
 }
 
 impl GpuState {
-    pub fn new(window: Arc<Window>, event_loop: &ActiveEventLoop) -> Self {
-        let instance = wgpu::Instance::new(
-            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-                event_loop.owned_display_handle(),
-            )),
-        );
+    /// Create GPU state targeting an existing `CAMetalLayer`.
+    ///
+    /// # Safety
+    /// `layer` must be a valid pointer to a `CAMetalLayer` that remains alive for the lifetime of `GpuState`.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn from_metal_layer(
+        layer: *mut c_void,
+        phys_w: u32,
+        phys_h: u32,
+        scale_factor: f32,
+    ) -> Self {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
 
-        let surface = instance.create_surface(window.clone()).unwrap();
+        let surface = unsafe {
+            instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+                .expect("failed to create wgpu surface from CAMetalLayer")
+        };
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -249,7 +259,6 @@ impl GpuState {
         }))
         .unwrap();
 
-        let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -261,8 +270,8 @@ impl GpuState {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width: phys_w.max(1),
+            height: phys_h.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
@@ -270,8 +279,6 @@ impl GpuState {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&device, &config);
-        #[cfg(target_os = "macos")]
-        configure_macos_metal_layer(&surface);
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame_uniforms"),
@@ -285,9 +292,9 @@ impl GpuState {
         let text_pipeline = TextPipeline::new(&device, config.format, &uniform_buf);
 
         Self {
-            window,
             surface,
             config,
+            scale_factor: scale_factor.max(1.0),
             device,
             queue,
             uniform_buf,
@@ -299,34 +306,34 @@ impl GpuState {
         }
     }
 
-    pub fn window(&self) -> &Window {
-        &self.window
-    }
-
     pub fn wait_idle(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     pub fn scale_factor(&self) -> f32 {
-        self.window.scale_factor() as f32
+        self.scale_factor
     }
 
     pub fn logical_size(&self) -> (f32, f32) {
-        let scale = self.scale_factor();
         (
-            self.config.width as f32 / scale,
-            self.config.height as f32 / scale,
+            self.config.width as f32 / self.scale_factor,
+            self.config.height as f32 / self.scale_factor,
         )
     }
 
-    pub fn resize(&mut self, new_size: PhysicalSize<u32>) {
-        if new_size.width == 0 || new_size.height == 0 {
-            return;
+    /// Reconfigure the surface if physical dimensions changed; returns `true` when reconfigured.
+    pub fn resize(&mut self, phys_w: u32, phys_h: u32, scale_factor: f32) -> bool {
+        self.scale_factor = scale_factor.max(1.0);
+        if phys_w == 0 || phys_h == 0 {
+            return false;
         }
-        self.config.width = new_size.width;
-        self.config.height = new_size.height;
+        if self.config.width == phys_w && self.config.height == phys_h {
+            return false;
+        }
+        self.config.width = phys_w;
+        self.config.height = phys_h;
         self.surface.configure(&self.device, &self.config);
-        self.window.request_redraw();
+        true
     }
 
     pub fn retain_waveform_assets(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
@@ -627,23 +634,6 @@ pub fn render_offscreen_png<S>(
     readback.unmap();
 
     crate::png::write_rgba_png(out_path, phys_w, phys_h, &rgba)
-}
-
-#[cfg(target_os = "macos")]
-fn configure_macos_metal_layer(surface: &wgpu::Surface<'_>) {
-    use objc2_quartz_core::{kCAGravityBottomLeft, kCAGravityTopLeft};
-
-    // SAFETY: Configure properties on the Metal surface's owning CAMetalLayer on the main thread.
-    if let Some(hal_surface) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
-        let layer = hal_surface.render_layer().lock();
-        // Anchor drawable contents to visual top-left instead of stretching when bounds change.
-        let gravity = if layer.contentsAreFlipped() {
-            unsafe { kCAGravityTopLeft }
-        } else {
-            unsafe { kCAGravityBottomLeft }
-        };
-        layer.setContentsGravity(gravity);
-    }
 }
 
 fn set_macos_present_with_transaction(surface: &wgpu::Surface<'_>, enabled: bool) {

@@ -10,7 +10,44 @@ pollster = "1.0.3"
 tempo-engine = { path = "../tempo-engine" }
 tempo-model = { path = "../tempo-model" }
 wgpu = "30.0.2"
-winit = "0.30.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "CAMetalLayer"] }
+objc2 = "0.6.5"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColor"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "NSArray",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSRunLoop",
+    "NSString",
+    "NSURL",
+    "NSUserDefaults",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+    "CADisplayLink",
+    "CALayer",
+    "CAMetalLayer",
+    "CATransaction",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSAppearance",
+    "NSApplication",
+    "NSColor",
+    "NSCursor",
+    "NSDragging",
+    "NSEvent",
+    "NSGraphics",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
