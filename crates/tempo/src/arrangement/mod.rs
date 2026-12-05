@@ -8,7 +8,7 @@ use tempo_engine::MAX_BLOCK_SIZE;
 
 use crate::app::AppState;
 use crate::transport::build_transport_bar;
-use crate::ui::{Align, Div, ElementId, div, text};
+use crate::ui::{Align, Div, Edges, ElementId, div, text};
 use crate::viewport::GridLevels;
 
 use clip::display_clip_name;
@@ -131,7 +131,12 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                         .row()
                         .w(vp.header_width)
                         .fill_h()
-                        .p_xy(10.0, 0.0)
+                        .padding(Edges {
+                            top: 0.0,
+                            right: 10.0,
+                            bottom: 0.0,
+                            left: 13.0,
+                        })
                         .align_items(Align::Center)
                         .bg(Theme::header_bg())
                         .child(text("Tracks").size(11.0).color(Theme::label_muted()))

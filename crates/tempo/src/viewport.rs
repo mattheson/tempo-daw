@@ -25,7 +25,7 @@ impl Viewport {
             scroll_y_px: 0.0,
             px_per_beat: 48.0,
             header_width: 212.0,
-            ruler_height: 36.0,
+            ruler_height: 28.0,
             track_height: 60.0,
         }
     }
