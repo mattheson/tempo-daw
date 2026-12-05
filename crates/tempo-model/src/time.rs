@@ -103,9 +103,17 @@ impl TempoMap {
         self.seconds_to_tick(samples as f64 / sample_rate.max(1) as f64)
     }
 
-    /// Signed sample delta for a tick offset (used when shifting clip `source_offset_samples`).
+    /// Signed sample delta for a tick duration.
     pub fn tick_delta_to_samples(&self, delta: Tick, sample_rate: u32) -> i64 {
         (self.tick_to_seconds(delta) * sample_rate as f64).round() as i64
+    }
+
+    /// Signed sample difference between two quantized absolute timeline positions.
+    /// Telescopes across repeated splits and trims at fixed tempo and sample rate.
+    pub fn samples_between_ticks(&self, start: Tick, end: Tick, sample_rate: u32) -> i128 {
+        let s0 = self.tick_to_samples(start, sample_rate);
+        let s1 = self.tick_to_samples(end, sample_rate);
+        i128::from(s1) - i128::from(s0)
     }
 }
 
@@ -128,5 +136,16 @@ mod tests {
         assert_eq!(tm.tick_to_samples(Tick::from_beats(2.0), 48_000), 48_000);
         assert_eq!(tm.samples_to_tick(48_000, 48_000), Tick::from_beats(2.0));
         assert_eq!(tm.tick_delta_to_samples(Tick::from_beats(-1.0), 48_000), -24_000);
+    }
+
+    #[test]
+    fn endpoint_deltas_compose_without_rounding_drift() {
+        let tm = TempoMap::constant(123.0);
+        let a = Tick::ZERO;
+        let b = Tick::from_beats(0.25);
+        let c = Tick::from_beats(0.5);
+        assert_eq!(tm.samples_between_ticks(a, b, 48_000), 5_854);
+        assert_eq!(tm.samples_between_ticks(b, c, 48_000), 5_853);
+        assert_eq!(tm.samples_between_ticks(a, c, 48_000), 11_707);
     }
 }

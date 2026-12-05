@@ -107,6 +107,11 @@ pub enum CommandOutcome {
     NoOp,
 }
 
+/// Advance a clip's `source_offset_samples` by a signed quantized sample delta, clamping to `[0, eof]`.
+fn advance_source_offset(offset: u64, delta: i128, eof: u64) -> u64 {
+    (i128::from(offset) + delta).clamp(0, i128::from(eof)) as u64
+}
+
 impl Project {
     pub fn apply(&mut self, cmd: Command) -> CommandOutcome {
         match cmd {
@@ -248,14 +253,9 @@ impl Project {
                     max_start
                 };
                 let clamped_start = new_start.max(min_start).min(max_start.max(min_start));
-                let delta_from_anchor = clamped_start - base_start;
-                let delta_samples = tempo.tick_delta_to_samples(delta_from_anchor, sample_rate);
-                let next_offset = (base_offset as i64 + delta_samples).max(0) as u64;
-                let next_offset = if let Some((_, total_frames)) = asset_info {
-                    next_offset.min(total_frames)
-                } else {
-                    next_offset
-                };
+                let delta_samples = tempo.samples_between_ticks(base_start, clamped_start, sample_rate);
+                let eof = asset_info.map(|(_, total)| total).unwrap_or(u64::MAX);
+                let next_offset = advance_source_offset(base_offset, delta_samples, eof);
                 let next_length = end - clamped_start;
 
                 if clamped_start == clip.start
@@ -337,12 +337,9 @@ impl Project {
                     .and_then(|aid| self.asset(aid))
                     .map(|a| (a.sample_rate, a.frame_count() as u64));
                 let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
-                let delta_samples = self.tempo.tick_delta_to_samples(left_len, sample_rate);
-                let mut right_offset =
-                    (src.source_offset_samples as i64 + delta_samples).max(0) as u64;
-                if let Some((_, total_frames)) = asset_info {
-                    right_offset = right_offset.min(total_frames);
-                }
+                let delta_samples = self.tempo.samples_between_ticks(src.start, split_at, sample_rate);
+                let eof = asset_info.map(|(_, total)| total).unwrap_or(u64::MAX);
+                let right_offset = advance_source_offset(src.source_offset_samples, delta_samples, eof);
 
                 let right_id = ClipId(self.alloc_id());
                 if let Some(left) = self.clip_mut(clip_id) {
@@ -484,5 +481,159 @@ mod tests {
         assert_eq!(right.start, Tick::from_beats(3.0));
         assert_eq!(right.length, Tick::from_beats(5.0));
         assert_eq!(right.source_offset_samples, 72_000);
+    }
+
+    #[test]
+    fn split_clip_is_independent_of_split_history() {
+        fn setup() -> (Project, ClipId) {
+            let mut p = Project::empty(123.0);
+            let t = p.add_track("test", ColorRgb::new(198, 92, 232), 0.8, false);
+            let c = p.add_clip(t, "test.wav", Tick::ZERO, Tick::from_beats(16.0));
+            (p, c)
+        }
+        fn split(p: &mut Project, clip_id: ClipId, beat: f64) -> ClipId {
+            match p.apply(Command::SplitClip {
+                clip_id,
+                split_at: Tick::from_beats(beat),
+            }) {
+                CommandOutcome::CreatedClip(id) => id,
+                other => panic!("expected CreatedClip, got {other:?}"),
+            }
+        }
+
+        // Direct half-beat split vs. two sequential quarter-beat splits at 123 BPM / 48 kHz.
+        let (mut direct, a) = setup();
+        let a = split(&mut direct, a, 0.5);
+
+        let (mut repeated, mut b) = setup();
+        b = split(&mut repeated, b, 0.25);
+        b = split(&mut repeated, b, 0.5);
+
+        let a_clip = direct.clip(a).unwrap();
+        let b_clip = repeated.clip(b).unwrap();
+        assert_eq!(a_clip.start, b_clip.start);
+        assert_eq!(a_clip.length, b_clip.length);
+        assert_eq!(a_clip.source_offset_samples, 11_707);
+        assert_eq!(a_clip.source_offset_samples, b_clip.source_offset_samples);
+
+        // 32 quarter-beat splits must match a single direct 8-beat split with zero cumulative drift.
+        let (mut direct_8, d8) = setup();
+        let d8 = split(&mut direct_8, d8, 8.0);
+        let (mut sliced_32, mut cur) = setup();
+        for step in 1..=32 {
+            cur = split(&mut sliced_32, cur, step as f64 * 0.25);
+        }
+        assert_eq!(
+            direct_8.clip(d8).unwrap().source_offset_samples,
+            sliced_32.clip(cur).unwrap().source_offset_samples
+        );
+    }
+
+    #[test]
+    fn split_clip_asset_backed_uses_asset_rate_and_clamps_eof() {
+        use std::sync::Arc;
+        use crate::audio::AudioData;
+
+        fn setup_44k(frames: usize) -> (Project, ClipId) {
+            let mut p = Project::empty(123.0);
+            let t = p.add_track("stem", ColorRgb::new(74, 178, 238), 0.8, false);
+            let asset = p.register_asset(Arc::new(AudioData {
+                sample_rate: 44_100,
+                channels: vec![vec![0.0; frames]; 2],
+                mono_mix: vec![0.0; frames],
+            }));
+            let CommandOutcome::CreatedClip(cid) = p.apply(Command::AddAudioClip {
+                track_id: t,
+                name: "stem.wav".to_string(),
+                asset_id: asset,
+                start: Tick::ZERO,
+                length: Tick::from_beats(4.0),
+            }) else {
+                panic!("expected CreatedClip");
+            };
+            (p, cid)
+        }
+
+        // 44.1 kHz asset with plenty of frames: repeated splits match direct split.
+        let (mut direct, a) = setup_44k(100_000);
+        let CommandOutcome::CreatedClip(a) = direct.apply(Command::SplitClip {
+            clip_id: a,
+            split_at: Tick::from_beats(0.5),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+        let (mut repeated, b) = setup_44k(100_000);
+        let CommandOutcome::CreatedClip(b) = repeated.apply(Command::SplitClip {
+            clip_id: b,
+            split_at: Tick::from_beats(0.25),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+        let CommandOutcome::CreatedClip(b) = repeated.apply(Command::SplitClip {
+            clip_id: b,
+            split_at: Tick::from_beats(0.5),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+        assert_eq!(
+            direct.clip(a).unwrap().source_offset_samples,
+            repeated.clip(b).unwrap().source_offset_samples
+        );
+
+        // Short asset (8,000 frames): forward splits past EOF clamp identically.
+        let (mut short_direct, sa) = setup_44k(8_000);
+        let CommandOutcome::CreatedClip(sa) = short_direct.apply(Command::SplitClip {
+            clip_id: sa,
+            split_at: Tick::from_beats(0.5),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+        let (mut short_rep, sb) = setup_44k(8_000);
+        let CommandOutcome::CreatedClip(sb) = short_rep.apply(Command::SplitClip {
+            clip_id: sb,
+            split_at: Tick::from_beats(0.25),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+        let CommandOutcome::CreatedClip(sb) = short_rep.apply(Command::SplitClip {
+            clip_id: sb,
+            split_at: Tick::from_beats(0.5),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+        assert_eq!(short_direct.clip(sa).unwrap().source_offset_samples, 8_000);
+        assert_eq!(short_rep.clip(sb).unwrap().source_offset_samples, 8_000);
+    }
+
+    #[test]
+    fn trim_clip_left_is_independent_of_trim_history() {
+        let mut direct = Project::empty(123.0);
+        let t0 = direct.add_track("test", ColorRgb::new(198, 92, 232), 0.8, false);
+        let c0 = direct.add_clip(t0, "test.wav", Tick::ZERO, Tick::from_beats(8.0));
+        direct.apply(Command::TrimClipLeft {
+            clip_id: c0,
+            new_start: Tick::from_beats(0.5),
+            anchor: None,
+        });
+
+        let mut repeated = Project::empty(123.0);
+        let t1 = repeated.add_track("test", ColorRgb::new(198, 92, 232), 0.8, false);
+        let c1 = repeated.add_clip(t1, "test.wav", Tick::ZERO, Tick::from_beats(8.0));
+        repeated.apply(Command::TrimClipLeft {
+            clip_id: c1,
+            new_start: Tick::from_beats(0.25),
+            anchor: None,
+        });
+        repeated.apply(Command::TrimClipLeft {
+            clip_id: c1,
+            new_start: Tick::from_beats(0.5),
+            anchor: None,
+        });
+
+        assert_eq!(direct.clip(c0).unwrap().source_offset_samples, 11_707);
+        assert_eq!(
+            direct.clip(c0).unwrap().source_offset_samples,
+            repeated.clip(c1).unwrap().source_offset_samples
+        );
     }
 }
