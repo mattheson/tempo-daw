@@ -28,7 +28,7 @@ impl Rect {
     }
 
     pub fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
     }
 
     pub fn inset(self, edges: Edges) -> Self {
@@ -55,24 +55,6 @@ pub struct Edges {
 }
 
 impl Edges {
-    #[allow(dead_code)]
-    pub const ZERO: Self = Self {
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-        left: 0.0,
-    };
-
-    #[allow(dead_code)]
-    pub fn all(v: f32) -> Self {
-        Self {
-            top: v,
-            right: v,
-            bottom: v,
-            left: v,
-        }
-    }
-
     pub fn xy(horizontal: f32, vertical: f32) -> Self {
         Self {
             top: vertical,

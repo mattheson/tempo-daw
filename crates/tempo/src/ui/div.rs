@@ -64,12 +64,6 @@ impl<'a, S> Div<'a, S> {
         self
     }
 
-    #[allow(dead_code)]
-    pub fn justify(mut self, justify: Justify) -> Self {
-        self.style.justify = justify;
-        self
-    }
-
     pub fn center(mut self) -> Self {
         self.style.align = Align::Center;
         self.style.justify = Justify::Center;
@@ -105,18 +99,6 @@ impl<'a, S> Div<'a, S> {
     pub fn fill(mut self) -> Self {
         self.style.width = Size::FILL;
         self.style.height = Size::FILL;
-        self
-    }
-
-    pub fn grow(mut self) -> Self {
-        self.style.width = Size::FILL;
-        self.style.height = Size::FILL;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn p(mut self, px: f32) -> Self {
-        self.style.padding = Edges::all(px);
         self
     }
 
@@ -283,15 +265,16 @@ impl<S> Element<S> for Div<'_, S> {
         );
         if let Some(id) = self.id {
             cx.insert_hitbox(id, self.bounds);
+            let h = cx.handlers_mut(id);
             if let Some(cb) = self.on_click.take() {
-                cx.insert_click_boxed(id, cb);
-                cx.set_cursor(id, crate::ui::element::CursorHint::Pointer);
+                h.on_click = Some(cb);
+                h.cursor = crate::ui::element::CursorHint::Pointer;
             }
             if let Some(cb) = self.on_scroll.take() {
-                cx.insert_scroll_boxed(id, cb);
+                h.on_scroll = Some(cb);
             }
             if let Some(cb) = self.on_middle_drag.take() {
-                cx.insert_middle_drag_boxed(id, cb);
+                h.on_middle_drag = Some(cb);
             }
         }
         if self.clip_children {
@@ -309,7 +292,7 @@ impl<S> Element<S> for Div<'_, S> {
         let active = self.id.is_some_and(|id| cx.is_active(id));
         let hovered = self.id.is_some_and(|id| cx.is_hovered(id));
 
-        let fill = if active && self.active_bg.is_some() {
+        let fill = if active && hovered && self.active_bg.is_some() {
             self.active_bg
         } else if hovered && self.hover_bg.is_some() {
             self.hover_bg
@@ -342,10 +325,9 @@ impl<S> Element<S> for Div<'_, S> {
     }
 }
 
-/// Layout-participating element with custom `prepaint` and `paint` callbacks.
+/// Layout-participating element with custom `prepaint` and `paint` callbacks (clipped to bounds).
 pub struct Canvas<S, Prepaint, Paint> {
     style: LayoutStyle,
-    clip: bool,
     bounds: Rect,
     prepaint_fn: Prepaint,
     paint_fn: Paint,
@@ -366,25 +348,10 @@ where
             height: Size::FILL,
             ..Default::default()
         },
-        clip: true,
         bounds: Rect::default(),
         prepaint_fn,
         paint_fn,
         _state: PhantomData,
-    }
-}
-
-impl<S, Prepaint, Paint> Canvas<S, Prepaint, Paint> {
-    #[allow(dead_code)]
-    pub fn w(mut self, px: f32) -> Self {
-        self.style.width = Size::Px(px);
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn h(mut self, px: f32) -> Self {
-        self.style.height = Size::Px(px);
-        self
     }
 }
 
@@ -414,22 +381,14 @@ where
     }
 
     fn prepaint(&mut self, cx: &mut PrepaintCx<S>) {
-        if self.clip {
-            cx.push_clip(self.bounds);
-        }
+        cx.push_clip(self.bounds);
         (self.prepaint_fn)(self.bounds, cx);
-        if self.clip {
-            cx.pop_clip();
-        }
+        cx.pop_clip();
     }
 
     fn paint(&mut self, cx: &mut PaintCx) {
-        if self.clip {
-            cx.push_clip(self.bounds);
-        }
+        cx.push_clip(self.bounds);
         (self.paint_fn)(self.bounds, cx);
-        if self.clip {
-            cx.pop_clip();
-        }
+        cx.pop_clip();
     }
 }

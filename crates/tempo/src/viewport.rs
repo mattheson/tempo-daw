@@ -54,7 +54,7 @@ impl Viewport {
     /// Visible beat range `[start_beat, end_beat]` for a timeline of width `timeline_w`.
     pub fn visible_beats(&self, timeline_w: f32) -> (f64, f64) {
         let start = self.scroll_x_beats.max(0.0);
-        let end = self.scroll_x_beats + (timeline_w.max(1.0) as f64 / self.px_per_beat as f64);
+        let end = start + (timeline_w.max(1.0) as f64 / self.px_per_beat as f64);
         (start, end)
     }
 
@@ -65,17 +65,22 @@ impl Viewport {
 
     /// Pan horizontally and vertically by deltas in logical pixels.
     pub fn pan(&mut self, dx_px: f32, dy_px: f32, num_tracks: usize, timeline_h: f32) {
-        self.scroll_x_beats =
-            (self.scroll_x_beats - (dx_px as f64 / self.px_per_beat as f64)).max(0.0);
-
-        let max_scroll_y = self.max_scroll_y(num_tracks, timeline_h);
-        self.scroll_y_px = (self.scroll_y_px - dy_px).clamp(0.0, max_scroll_y);
+        if dx_px.is_finite() {
+            self.scroll_x_beats =
+                (self.scroll_x_beats - (dx_px as f64 / self.px_per_beat as f64)).max(0.0);
+        }
+        if dy_px.is_finite() {
+            let max_scroll_y = self.max_scroll_y(num_tracks, timeline_h);
+            self.scroll_y_px = (self.scroll_y_px - dy_px).clamp(0.0, max_scroll_y);
+        }
     }
 
     /// Pan horizontally without disturbing vertical scroll (used by the top beat ruler).
     pub fn pan_horizontal(&mut self, dx_px: f32) {
-        self.scroll_x_beats =
-            (self.scroll_x_beats - (dx_px as f64 / self.px_per_beat as f64)).max(0.0);
+        if dx_px.is_finite() {
+            self.scroll_x_beats =
+                (self.scroll_x_beats - (dx_px as f64 / self.px_per_beat as f64)).max(0.0);
+        }
     }
 
     /// Clamp vertical scroll after window resizes so tracks never float off-screen.
@@ -101,13 +106,17 @@ impl Viewport {
         if bypass {
             raw
         } else {
-            let step = tempo_model::Tick::from_beats(GridLevels::for_zoom(self.px_per_beat).snap_beats());
+            let step =
+                tempo_model::Tick::from_beats(GridLevels::for_zoom(self.px_per_beat).snap_beats());
             raw.snap_to(step)
         }
     }
 
     /// Zoom horizontally by `factor` while keeping the beat under `cursor_x` pinned.
     pub fn zoom_at(&mut self, cursor_x: f32, timeline_origin_x: f32, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 || !cursor_x.is_finite() {
+            return;
+        }
         let anchor_x = (cursor_x - timeline_origin_x).max(0.0);
         let beat_under_cursor =
             self.scroll_x_beats + (anchor_x as f64 / self.px_per_beat as f64);
@@ -131,7 +140,16 @@ pub struct GridLevels {
 }
 
 impl GridLevels {
+    /// Minimum pixel spacing for a subdivision to become active for snapping (`alpha >= 0.25`).
+    const SUB_ACTIVE_PX: f32 = 16.5;
+
     pub fn for_zoom(px_per_beat: f32) -> Self {
+        let px_per_beat = if px_per_beat.is_finite() {
+            px_per_beat.max(Viewport::MIN_PX_PER_BEAT)
+        } else {
+            Viewport::MIN_PX_PER_BEAT
+        };
+
         let mut major_bars = 1.0;
         while major_bars * Viewport::BEATS_PER_BAR as f32 * px_per_beat < 44.0 {
             major_bars *= 2.0;
@@ -151,18 +169,24 @@ impl GridLevels {
             None
         };
 
+        // Pick the finest subdivision already past the snap visibility threshold so zooming in
+        // never replaces a visible coarser grid with an invisible finer one.
         let sub_step = if major_bars == 1.0 {
             let candidates = [0.125, 0.25, 0.5];
-            let mut chosen = None;
+            let mut active_choice = None;
+            let mut fading_choice = None;
             for step in candidates {
                 let px = step as f32 * px_per_beat;
-                if px >= 12.0 {
+                if px >= Self::SUB_ACTIVE_PX {
                     let alpha = ((px - 12.0) / 18.0).clamp(0.0, 1.0);
-                    chosen = Some((step, alpha));
+                    active_choice = Some((step, alpha));
                     break;
+                } else if px >= 12.0 && fading_choice.is_none() {
+                    let alpha = ((px - 12.0) / 18.0).clamp(0.0, 1.0);
+                    fading_choice = Some((step, alpha));
                 }
             }
-            chosen
+            active_choice.or(fading_choice)
         } else {
             None
         };
@@ -200,12 +224,49 @@ impl GridLevels {
             "1/8"
         } else if beats <= 1.01 {
             "1/4"
-        } else if beats <= 2.01 {
-            "1/2"
         } else if beats <= 4.01 {
             "1 bar"
         } else {
             "Multi-bar"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_resolution_is_monotonic_across_zoom_range() {
+        let mut prev_snap = f64::INFINITY;
+        for px in 4..=480 {
+            let levels = GridLevels::for_zoom(px as f32);
+            let snap = levels.snap_beats();
+            assert!(
+                snap <= prev_snap,
+                "snap regressed at px_per_beat={px}: prev={prev_snap}, now={snap}"
+            );
+            prev_snap = snap;
+        }
+        // Default zoom (48 px/beat) snaps to 1/8 note rather than regressing to 1/4.
+        assert_eq!(GridLevels::for_zoom(48.0).snap_beats(), 0.5);
+        assert_eq!(GridLevels::for_zoom(48.0).snap_label(), "1/8");
+    }
+
+    #[test]
+    fn zoom_and_grid_guard_non_finite_and_non_positive_inputs() {
+        let mut vp = Viewport::new();
+        let before = (vp.px_per_beat, vp.scroll_x_beats);
+        vp.zoom_at(100.0, 0.0, f32::NAN);
+        vp.zoom_at(100.0, 0.0, -2.0);
+        vp.zoom_at(100.0, 0.0, 0.0);
+        assert_eq!((vp.px_per_beat, vp.scroll_x_beats), before);
+
+        let levels_zero = GridLevels::for_zoom(0.0);
+        let levels_neg = GridLevels::for_zoom(-10.0);
+        let levels_nan = GridLevels::for_zoom(f32::NAN);
+        assert!(levels_zero.major_step >= 4.0);
+        assert_eq!(levels_neg.major_step, levels_zero.major_step);
+        assert_eq!(levels_nan.major_step, levels_zero.major_step);
     }
 }

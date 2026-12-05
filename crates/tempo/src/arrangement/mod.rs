@@ -74,7 +74,7 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                 )
                 .child(text("ms").size(10.5).mono().color(Theme::text_tertiary())),
         )
-        .child(div().grow());
+        .child(div().fill());
 
     if let Some(clip) = app.selected_clip.and_then(|id| project.clip(id)) {
         let (sb, sbeat, s16) = clip.start.bar_beat_sixteenth();
@@ -140,7 +140,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                         .align_items(Align::Center)
                         .bg(Theme::header_bg())
                         .child(text("Tracks").size(11.0).color(Theme::label_muted()))
-                        .child(div().grow())
+                        .child(div().fill())
                         .child(
                             text(format!("{}", project.tracks.len()))
                                 .size(10.5)
@@ -157,7 +157,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
         .child(
             div()
                 .row()
-                .grow()
+                .fill()
                 .child(track_header_column(app, scale))
                 .child(div().w(px1).fill_h().bg(divider))
                 .child(timeline_canvas(app)),

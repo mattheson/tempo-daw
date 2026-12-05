@@ -121,22 +121,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             // Up-pointing triangle.
             d = sd_triangle(local, vec2<f32>(0.0, -hy), vec2<f32>(hx, hy), vec2<f32>(-hx, hy));
         }
-    } else if (kind == 2u) {
-        let hx = half_size.x;
-        let hy = half_size.y;
-        if (param == 0u) {
-            // Top-left corner right triangle.
-            d = sd_triangle(local, vec2<f32>(-hx, -hy), vec2<f32>(hx, -hy), vec2<f32>(-hx, hy));
-        } else if (param == 1u) {
-            // Top-right corner right triangle.
-            d = sd_triangle(local, vec2<f32>(-hx, -hy), vec2<f32>(hx, -hy), vec2<f32>(hx, hy));
-        } else if (param == 2u) {
-            // Bottom-left corner right triangle.
-            d = sd_triangle(local, vec2<f32>(-hx, -hy), vec2<f32>(hx, hy), vec2<f32>(-hx, hy));
-        } else {
-            // Bottom-right corner right triangle.
-            d = sd_triangle(local, vec2<f32>(hx, -hy), vec2<f32>(hx, hy), vec2<f32>(-hx, hy));
-        }
     } else {
         let radius = clamp(q.style.x * s, 0.0, min(half_size.x, half_size.y));
         let inner_half = half_size - vec2<f32>(radius);

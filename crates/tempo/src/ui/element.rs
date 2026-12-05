@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tempo_model::{AudioAssetId, AudioData};
 
 use crate::gpu::SceneBatch;
-use crate::quad::{ClipRect, Color, Corner, Direction};
+use crate::quad::{ClipRect, Color, Direction};
 use crate::text::{FontFace, FontSystem};
 use crate::ui::fnv::FnvHasher;
 use crate::ui::layout::{LayoutStyle, Rect};
@@ -32,9 +32,9 @@ impl Hitbox {
     pub fn contains(self, x: f32, y: f32) -> bool {
         self.bounds.contains(x, y)
             && x >= self.clip.min_x
-            && x <= self.clip.max_x
+            && x < self.clip.max_x
             && y >= self.clip.min_y
-            && y <= self.clip.max_y
+            && y < self.clip.max_y
     }
 }
 
@@ -121,16 +121,47 @@ impl<S> Default for ElementHandlers<S> {
     }
 }
 
-/// Minimum pointer travel in logical pixels before a press transitions into a drag.
+/// Shared hierarchical clip stack used by `PrepaintCx` and `PaintCx`.
+struct ClipStack {
+    stack: Vec<ClipRect>,
+}
+
+impl ClipStack {
+    fn new() -> Self {
+        Self {
+            stack: vec![ClipRect::UNCLIPPED],
+        }
+    }
+
+    fn current(&self) -> ClipRect {
+        *self.stack.last().unwrap_or(&ClipRect::UNCLIPPED)
+    }
+
+    fn push(&mut self, rect: Rect) {
+        let next = self.current().intersect(rect.to_clip_rect());
+        self.stack.push(next);
+    }
+
+    fn pop(&mut self) {
+        debug_assert!(self.stack.len() > 1, "unbalanced ClipStack::pop");
+        if self.stack.len() > 1 {
+            self.stack.pop();
+        }
+    }
+}
+
+/// Minimum pointer travel in logical pixels before a draggable press transitions into a drag.
 const DRAG_THRESHOLD_PX: f32 = 3.0;
 
 /// Pointer hover, capture, and element-local event dispatch state across frames.
 pub struct InteractionState<S> {
     pub cursor: Option<(f32, f32)>,
-    pub hovered: Option<ElementId>,
-    pub active: Option<ElementId>,
-    pub middle_active: Option<ElementId>,
-    pub drag_origin: Option<(f32, f32)>,
+    pub(crate) hovered: Option<ElementId>,
+    pub(crate) active: Option<ElementId>,
+    middle_active: Option<ElementId>,
+    active_bounds: Option<Rect>,
+    middle_active_bounds: Option<Rect>,
+    drag_origin: Option<(f32, f32)>,
     dragging: bool,
     hitboxes: Vec<Hitbox>,
     handlers: HashMap<ElementId, ElementHandlers<S>>,
@@ -143,6 +174,8 @@ impl<S> Default for InteractionState<S> {
             hovered: None,
             active: None,
             middle_active: None,
+            active_bounds: None,
+            middle_active_bounds: None,
             drag_origin: None,
             dragging: false,
             hitboxes: Vec::new(),
@@ -172,9 +205,7 @@ impl<S> InteractionState<S> {
             .iter()
             .rev()
             .copied()
-            .find(|hb| {
-                hb.contains(x, y) && self.handlers.get(&hb.id).is_some_and(&pred)
-            })
+            .find(|hb| hb.contains(x, y) && self.handlers.get(&hb.id).is_some_and(&pred))
     }
 
     /// Look up the arranged bounds of a registered hitbox from the previous frame.
@@ -186,13 +217,36 @@ impl<S> InteractionState<S> {
             .map(|hb| hb.bounds)
     }
 
-    fn bounds_for(&self, id: ElementId) -> Rect {
-        self.bounds_of(id).unwrap_or_default()
+    fn active_has_drag_handler(&self) -> bool {
+        self.active
+            .and_then(|id| self.handlers.get(&id))
+            .is_some_and(|h| h.on_drag.is_some())
+    }
+
+    fn compute_hovered(&self) -> Option<ElementId> {
+        // Suppress hover bleed onto unrelated widgets during active drags and middle-mouse pan.
+        if self.middle_active.is_some() || (self.active.is_some() && self.active_has_drag_handler())
+        {
+            return None;
+        }
+        let hit = self
+            .cursor
+            .and_then(|(x, y)| self.hit_test(x, y))
+            .map(|hb| hb.id);
+        match self.active {
+            Some(active_id) => (hit == Some(active_id)).then_some(active_id),
+            None => hit,
+        }
     }
 
     /// Active cursor hint for the current active or hovered element.
     pub fn cursor_hint(&self) -> CursorHint {
         if let Some(id) = self.active {
+            if let Some(h) = self.handlers.get(&id) {
+                return h.cursor;
+            }
+        }
+        if let Some(id) = self.middle_active {
             if let Some(h) = self.handlers.get(&id) {
                 return h.cursor;
             }
@@ -210,7 +264,7 @@ impl<S> InteractionState<S> {
         let prev = self.cursor.unwrap_or(pos);
         let prev_hovered = self.hovered;
         self.cursor = Some(pos);
-        self.hovered = self.hit_test(pos.0, pos.1).map(|hb| hb.id);
+        self.hovered = self.compute_hovered();
 
         let dx = pos.0 - prev.0;
         let dy = pos.1 - prev.1;
@@ -218,7 +272,8 @@ impl<S> InteractionState<S> {
         let mut dirty = self.hovered != prev_hovered;
 
         if let Some(id) = self.active {
-            if !self.dragging {
+            let has_drag = self.active_has_drag_handler();
+            if has_drag && !self.dragging {
                 if let Some((ox, oy)) = self.drag_origin {
                     let dist_sq = (pos.0 - ox) * (pos.0 - ox) + (pos.1 - oy) * (pos.1 - oy);
                     if dist_sq >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
@@ -227,7 +282,10 @@ impl<S> InteractionState<S> {
                 }
             }
             if self.dragging && moved {
-                let bounds = self.bounds_for(id);
+                let bounds = self
+                    .bounds_of(id)
+                    .or(self.active_bounds)
+                    .unwrap_or_default();
                 if let Some(cb) = self.handlers.get_mut(&id).and_then(|h| h.on_drag.as_mut()) {
                     cb(
                         PointerEvent {
@@ -246,7 +304,10 @@ impl<S> InteractionState<S> {
         }
         if let Some(id) = self.middle_active {
             if moved {
-                let bounds = self.bounds_for(id);
+                let bounds = self
+                    .bounds_of(id)
+                    .or(self.middle_active_bounds)
+                    .unwrap_or_default();
                 if let Some(cb) = self
                     .handlers
                     .get_mut(&id)
@@ -271,7 +332,10 @@ impl<S> InteractionState<S> {
     }
 
     pub fn on_cursor_left(&mut self) {
-        self.cursor = None;
+        // Keep last cursor during an active drag so dragging past the window border doesn't drop deltas.
+        if self.active.is_none() && self.middle_active.is_none() {
+            self.cursor = None;
+        }
         self.hovered = None;
     }
 
@@ -280,10 +344,11 @@ impl<S> InteractionState<S> {
             return false;
         };
         let hit = self.hit_test(x, y);
-        self.hovered = hit.map(|hb| hb.id);
         self.active = hit.map(|hb| hb.id);
+        self.active_bounds = hit.map(|hb| hb.bounds);
         self.drag_origin = Some((x, y));
         self.dragging = false;
+        self.hovered = self.compute_hovered();
 
         if let Some(hb) = hit {
             if let Some(cb) = self
@@ -310,8 +375,10 @@ impl<S> InteractionState<S> {
     }
 
     pub fn on_left_release(&mut self, state: &mut S) {
-        let hit = self.cursor.and_then(|(x, y)| self.hit_test(x, y)).map(|hb| hb.id);
-        self.hovered = hit;
+        let hit = self
+            .cursor
+            .and_then(|(x, y)| self.hit_test(x, y))
+            .map(|hb| hb.id);
         let prev_active = self.active;
         let was_dragging = self.dragging;
         let clicked = match (prev_active, hit) {
@@ -319,8 +386,10 @@ impl<S> InteractionState<S> {
             _ => None,
         };
         self.active = None;
+        self.active_bounds = None;
         self.drag_origin = None;
         self.dragging = false;
+        self.hovered = self.compute_hovered();
 
         if let Some(id) = prev_active {
             if let Some(cb) = self
@@ -342,13 +411,16 @@ impl<S> InteractionState<S> {
         let Some((x, y)) = self.cursor else {
             return;
         };
-        self.middle_active = self
-            .hit_test_matching(x, y, |h| h.on_middle_drag.is_some())
-            .map(|hb| hb.id);
+        let hit = self.hit_test_matching(x, y, |h| h.on_middle_drag.is_some());
+        self.middle_active = hit.map(|hb| hb.id);
+        self.middle_active_bounds = hit.map(|hb| hb.bounds);
+        self.hovered = self.compute_hovered();
     }
 
     pub fn on_middle_release(&mut self) {
         self.middle_active = None;
+        self.middle_active_bounds = None;
+        self.hovered = self.compute_hovered();
     }
 
     pub fn on_scroll(&mut self, mut ev: ScrollEvent, state: &mut S) {
@@ -380,12 +452,34 @@ impl<S> InteractionState<S> {
     pub(crate) fn replace_frame_data(
         &mut self,
         hitboxes: Vec<Hitbox>,
-        handlers: HashMap<ElementId, ElementHandlers<S>>,
+        mut handlers: HashMap<ElementId, ElementHandlers<S>>,
     ) {
+        // Retain captured pointer handlers across frames even if the element scrolls off-screen
+        // or shrinks below its visual hitbox threshold mid-drag.
+        for captured_id in [self.active, self.middle_active].into_iter().flatten() {
+            if !handlers.contains_key(&captured_id) {
+                if let Some(old_handlers) = self.handlers.remove(&captured_id) {
+                    handlers.insert(captured_id, old_handlers);
+                }
+            }
+        }
+
         self.hitboxes = hitboxes;
         self.handlers = handlers;
+
+        if let Some(id) = self.active {
+            if let Some(b) = self.bounds_of(id) {
+                self.active_bounds = Some(b);
+            }
+        }
+        if let Some(id) = self.middle_active {
+            if let Some(b) = self.bounds_of(id) {
+                self.middle_active_bounds = Some(b);
+            }
+        }
+
         // Re-evaluate hover against this frame's hitboxes so scroll updates hover immediately.
-        self.hovered = self.cursor.and_then(|(x, y)| self.hit_test(x, y)).map(|hb| hb.id);
+        self.hovered = self.compute_hovered();
     }
 }
 
@@ -393,7 +487,7 @@ impl<S> InteractionState<S> {
 pub struct PrepaintCx<S> {
     hitboxes: Vec<Hitbox>,
     handlers: HashMap<ElementId, ElementHandlers<S>>,
-    clip_stack: Vec<ClipRect>,
+    clips: ClipStack,
 }
 
 impl<S> PrepaintCx<S> {
@@ -401,75 +495,59 @@ impl<S> PrepaintCx<S> {
         Self {
             hitboxes: Vec::with_capacity(64),
             handlers: HashMap::with_capacity(32),
-            clip_stack: vec![ClipRect::UNCLIPPED],
+            clips: ClipStack::new(),
         }
-    }
-
-    pub fn current_clip(&self) -> ClipRect {
-        *self.clip_stack.last().unwrap_or(&ClipRect::UNCLIPPED)
     }
 
     pub fn push_clip(&mut self, rect: Rect) {
-        let next = self.current_clip().intersect(rect.to_clip_rect());
-        self.clip_stack.push(next);
+        self.clips.push(rect);
     }
 
     pub fn pop_clip(&mut self) {
-        if self.clip_stack.len() > 1 {
-            self.clip_stack.pop();
-        }
+        self.clips.pop();
     }
 
     pub fn insert_hitbox(&mut self, id: ElementId, bounds: Rect) {
-        let clip = self.current_clip();
+        let clip = self.clips.current();
         if !clip.is_empty() && bounds.w > 0.0 && bounds.h > 0.0 {
+            debug_assert!(
+                !self.hitboxes.iter().any(|hb| hb.id == id),
+                "duplicate hitbox ElementId registered in same frame"
+            );
             self.hitboxes.push(Hitbox { id, bounds, clip });
         }
     }
 
+    pub(crate) fn handlers_mut(&mut self, id: ElementId) -> &mut ElementHandlers<S> {
+        self.handlers.entry(id).or_default()
+    }
+
     pub fn on_mouse_down(&mut self, id: ElementId, f: impl FnMut(PointerEvent, &mut S) + 'static) {
-        self.handlers.entry(id).or_default().on_mouse_down = Some(Box::new(f));
+        self.handlers_mut(id).on_mouse_down = Some(Box::new(f));
     }
 
     pub fn on_mouse_up(&mut self, id: ElementId, f: impl FnMut(&mut S) + 'static) {
-        self.handlers.entry(id).or_default().on_mouse_up = Some(Box::new(f));
+        self.handlers_mut(id).on_mouse_up = Some(Box::new(f));
     }
 
     pub fn set_cursor(&mut self, id: ElementId, cursor: CursorHint) {
-        self.handlers.entry(id).or_default().cursor = cursor;
+        self.handlers_mut(id).cursor = cursor;
     }
 
     pub fn on_drag(&mut self, id: ElementId, f: impl FnMut(PointerEvent, &mut S) + 'static) {
-        self.handlers.entry(id).or_default().on_drag = Some(Box::new(f));
+        self.handlers_mut(id).on_drag = Some(Box::new(f));
     }
 
     pub fn on_middle_drag(&mut self, id: ElementId, f: impl FnMut(PointerEvent, &mut S) + 'static) {
-        self.handlers.entry(id).or_default().on_middle_drag = Some(Box::new(f));
-    }
-
-    #[allow(dead_code)]
-    pub fn on_click(&mut self, id: ElementId, f: impl FnMut(&mut S) + 'static) {
-        self.handlers.entry(id).or_default().on_click = Some(Box::new(f));
+        self.handlers_mut(id).on_middle_drag = Some(Box::new(f));
     }
 
     pub fn on_scroll(&mut self, id: ElementId, f: impl FnMut(ScrollEvent, &mut S) + 'static) {
-        self.handlers.entry(id).or_default().on_scroll = Some(Box::new(f));
+        self.handlers_mut(id).on_scroll = Some(Box::new(f));
     }
 
     pub fn on_pinch(&mut self, id: ElementId, f: impl FnMut(PinchEvent, &mut S) + 'static) {
-        self.handlers.entry(id).or_default().on_pinch = Some(Box::new(f));
-    }
-
-    pub(crate) fn insert_click_boxed(&mut self, id: ElementId, f: ClickHandler<S>) {
-        self.handlers.entry(id).or_default().on_click = Some(f);
-    }
-
-    pub(crate) fn insert_scroll_boxed(&mut self, id: ElementId, f: ScrollHandler<S>) {
-        self.handlers.entry(id).or_default().on_scroll = Some(f);
-    }
-
-    pub(crate) fn insert_middle_drag_boxed(&mut self, id: ElementId, f: PointerHandler<S>) {
-        self.handlers.entry(id).or_default().on_middle_drag = Some(f);
+        self.handlers_mut(id).on_pinch = Some(Box::new(f));
     }
 
     pub fn finish(self) -> (Vec<Hitbox>, HashMap<ElementId, ElementHandlers<S>>) {
@@ -490,7 +568,7 @@ pub struct PaintCx<'a> {
     pub scale_factor: f32,
     hovered: Option<ElementId>,
     active: Option<ElementId>,
-    clip_stack: Vec<ClipRect>,
+    clips: ClipStack,
 }
 
 impl<'a> PaintCx<'a> {
@@ -507,23 +585,20 @@ impl<'a> PaintCx<'a> {
             scale_factor,
             hovered,
             active,
-            clip_stack: vec![ClipRect::UNCLIPPED],
+            clips: ClipStack::new(),
         }
     }
 
     pub fn current_clip(&self) -> ClipRect {
-        *self.clip_stack.last().unwrap_or(&ClipRect::UNCLIPPED)
+        self.clips.current()
     }
 
     pub fn push_clip(&mut self, rect: Rect) {
-        let next = self.current_clip().intersect(rect.to_clip_rect());
-        self.clip_stack.push(next);
+        self.clips.push(rect);
     }
 
     pub fn pop_clip(&mut self) {
-        if self.clip_stack.len() > 1 {
-            self.clip_stack.pop();
-        }
+        self.clips.pop();
     }
 
     pub fn is_hovered(&self, id: ElementId) -> bool {
@@ -536,11 +611,6 @@ impl<'a> PaintCx<'a> {
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color) {
         let clip = self.current_clip();
-        self.scene.rect(x, y, w, h, fill, clip);
-    }
-
-    #[allow(dead_code)]
-    pub fn rect_clipped(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, clip: ClipRect) {
         self.scene.rect(x, y, w, h, fill, clip);
     }
 
@@ -574,39 +644,15 @@ impl<'a> PaintCx<'a> {
         border_color: Color,
         clip: ClipRect,
     ) {
+        let clip = self.current_clip().intersect(clip);
         self.scene
             .rounded_rect(x, y, w, h, radius, fill, border_width, border_color, clip);
     }
 
-    #[allow(dead_code)]
     pub fn triangle(&mut self, x: f32, y: f32, w: f32, h: f32, dir: Direction, fill: Color) {
         let clip = self.current_clip();
         self.scene
             .triangle(x, y, w, h, dir, fill, 0.0, Color::TRANSPARENT, clip);
-    }
-
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn triangle_bordered(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        dir: Direction,
-        fill: Color,
-        border_width: f32,
-        border_color: Color,
-    ) {
-        let clip = self.current_clip();
-        self.scene
-            .triangle(x, y, w, h, dir, fill, border_width, border_color, clip);
-    }
-
-    #[allow(dead_code)]
-    pub fn wedge(&mut self, x: f32, y: f32, w: f32, h: f32, corner: Corner, fill: Color) {
-        let clip = self.current_clip();
-        self.scene
-            .wedge(x, y, w, h, corner, fill, 0.0, Color::TRANSPARENT, clip);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -624,6 +670,7 @@ impl<'a> PaintCx<'a> {
         samples_per_logical_px: f32,
         gain: f32,
     ) {
+        let clip = self.current_clip().intersect(clip);
         self.scene.waveform(
             asset_id,
             asset,
@@ -674,6 +721,7 @@ impl<'a> PaintCx<'a> {
         color: Color,
         clip: ClipRect,
     ) {
+        let clip = self.current_clip().intersect(clip);
         let range = self.fonts.push_text(
             x,
             y,
@@ -699,3 +747,61 @@ pub trait Element<S> {
 }
 
 pub type AnyElement<'a, S> = Box<dyn Element<S> + 'a>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_drag_survives_frame_culling() {
+        let mut inter = InteractionState::<i32>::default();
+        let mut state = 0i32;
+        let id = ElementId::new("drag_target");
+
+        let mut pp = PrepaintCx::new();
+        pp.insert_hitbox(id, Rect::new(0.0, 0.0, 40.0, 20.0));
+        pp.on_drag(id, |ev, s: &mut i32| *s += ev.dx as i32);
+        let (hb, h) = pp.finish();
+        inter.replace_frame_data(hb, h);
+
+        inter.on_cursor_moved((10.0, 10.0), Modifiers::default(), &mut state);
+        assert!(inter.on_left_press(Modifiers::default(), &mut state));
+        inter.on_cursor_moved((20.0, 10.0), Modifiers::default(), &mut state);
+        assert_eq!(state, 10);
+
+        // Next frame culls the element completely (empty hitboxes/handlers).
+        inter.replace_frame_data(Vec::new(), HashMap::new());
+        inter.on_cursor_moved((35.0, 10.0), Modifiers::default(), &mut state);
+        assert_eq!(state, 25);
+    }
+
+    #[test]
+    fn click_only_button_tolerates_jitter_and_suppresses_hover_bleed() {
+        let mut inter = InteractionState::<i32>::default();
+        let mut state = 0i32;
+        let btn = ElementId::new("btn");
+        let other = ElementId::new("other");
+
+        let mut pp = PrepaintCx::new();
+        pp.insert_hitbox(btn, Rect::new(0.0, 0.0, 40.0, 24.0));
+        pp.handlers_mut(btn).on_click = Some(Box::new(|s: &mut i32| *s += 1));
+        pp.insert_hitbox(other, Rect::new(50.0, 0.0, 40.0, 24.0));
+        let (hb, h) = pp.finish();
+        inter.replace_frame_data(hb, h);
+
+        inter.on_cursor_moved((10.0, 12.0), Modifiers::default(), &mut state);
+        assert!(inter.on_left_press(Modifiers::default(), &mut state));
+        // Move 8px inside the button (> 3px drag threshold): click must still fire.
+        inter.on_cursor_moved((18.0, 12.0), Modifiers::default(), &mut state);
+        inter.on_left_release(&mut state);
+        assert_eq!(state, 1);
+
+        // Press and drag onto `other`: hover must not bleed onto `other` and click must cancel.
+        inter.on_cursor_moved((10.0, 12.0), Modifiers::default(), &mut state);
+        assert!(inter.on_left_press(Modifiers::default(), &mut state));
+        inter.on_cursor_moved((60.0, 12.0), Modifiers::default(), &mut state);
+        assert_eq!(inter.hovered, None);
+        inter.on_left_release(&mut state);
+        assert_eq!(state, 1);
+    }
+}

@@ -462,7 +462,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         ),
     };
 
-    let left_zone = div().grow().fill_h();
+    let left_zone = div().fill();
 
     let mut play_btn = div()
         .row()
@@ -671,11 +671,10 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
 
     let right_zone = div()
         .row()
-        .grow()
-        .fill_h()
+        .fill()
         .align_items(Align::Center)
         .gap(12.0)
-        .child(div().grow())
+        .child(div().fill())
         // Slim monochrome stereo master meter (top 2% red clip latch; click to clear).
         .child(
             div()

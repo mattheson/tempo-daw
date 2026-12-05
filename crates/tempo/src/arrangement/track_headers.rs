@@ -123,7 +123,7 @@ fn track_header_row<'a>(
 
     let mut content = div()
         .col()
-        .grow()
+        .fill()
         .padding(Edges {
             top: pad_y,
             right: 8.0,
@@ -149,7 +149,7 @@ fn track_header_row<'a>(
                 .child(
                     div()
                         .row()
-                        .grow()
+                        .fill()
                         .align_items(Align::Center)
                         .clip()
                         .child(
@@ -205,7 +205,7 @@ fn track_header_row<'a>(
                 })
                 .align_items(Align::Center)
                 .gap(6.0)
-                .child(div().row().h(12.0).grow().child(canvas(
+                .child(div().row().h(12.0).fill_w().child(canvas(
                     move |bounds, cx| {
                         let id = track_gain_id(track_id);
                         cx.insert_hitbox(id, bounds);
@@ -280,7 +280,7 @@ fn track_header_row<'a>(
                         .row()
                         .w(50.0)
                         .align_items(Align::Center)
-                        .child(div().grow())
+                        .child(div().fill())
                         .child(
                             text(db_label)
                                 .size(10.5)
@@ -299,8 +299,7 @@ fn track_header_row<'a>(
         .child(
             div()
                 .row()
-                .grow()
-                .fill_w()
+                .fill()
                 // Full-height 3px track hue strip flush with the window edge.
                 .child(div().w(3.0).fill_h().bg(track_color.with_alpha(strip_alpha)))
                 .child(content)

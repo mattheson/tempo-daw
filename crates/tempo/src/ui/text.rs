@@ -24,7 +24,6 @@ pub fn text<'a>(content: impl Into<Cow<'a, str>>) -> Text<'a> {
     }
 }
 
-#[allow(dead_code)]
 impl<'a> Text<'a> {
     pub fn size(mut self, px: f32) -> Self {
         self.font_size = px;
@@ -43,11 +42,6 @@ impl<'a> Text<'a> {
 
     pub fn mono_medium(mut self) -> Self {
         self.face = FontFace::MonoMedium;
-        self
-    }
-
-    pub fn face(mut self, face: FontFace) -> Self {
-        self.face = face;
         self
     }
 

@@ -144,22 +144,11 @@ impl ClipRect {
 
 /// Orientation for directional triangle SDF primitives (`shape_kind = 1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum Direction {
     Right = 0,
     Down = 1,
     Left = 2,
     Up = 3,
-}
-
-/// Right-angle corner for right-triangle wedge SDF primitives (`shape_kind = 2`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum Corner {
-    TopLeft = 0,
-    TopRight = 1,
-    BottomLeft = 2,
-    BottomRight = 3,
 }
 
 /// GPU quad instance matching `QuadInstance` in `shaders/quad.wgsl` (80 bytes, 16-byte aligned).
