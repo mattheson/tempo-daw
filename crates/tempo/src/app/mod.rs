@@ -1,266 +1,28 @@
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+mod bounce;
+mod meters;
+mod undo;
 
-use tempo_engine::{
-    ArrangementSnapshot, AudioHost, BounceReport, MeterReading, Telemetry, bounce_snapshot_to_wav,
-    default_bounce_range, linear_to_db,
-};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tempo_engine::AudioHost;
 use tempo_model::{
     AudioData, AudioSync, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH,
     Project, Tick,
 };
 
-use crate::transport::MeterBallistics;
 use crate::ui::{Modifiers, Rect};
 use crate::viewport::Viewport;
 
-const MAX_UNDO_HISTORY: usize = 100;
-const BOUNCE_FEEDBACK_SECS: f32 = 3.0;
+pub use bounce::BounceStatus;
+pub use meters::MeterBallistics;
+use bounce::BounceJob;
+use meters::MeterBank;
+use undo::{UndoEntry, UndoHistory};
 
-#[derive(Clone)]
-struct UndoEntry {
-    project: Project,
-    selected_clip: Option<ClipId>,
-}
-
-#[derive(Default)]
-struct UndoHistory {
-    undo_stack: Vec<UndoEntry>,
-    redo_stack: Vec<UndoEntry>,
-    in_undo_gesture: bool,
-    pending_gesture_entry: Option<UndoEntry>,
-}
-
-impl UndoHistory {
-    fn begin_gesture(&mut self) {
-        self.finish_gesture();
-        self.in_undo_gesture = true;
-    }
-
-    fn finish_gesture(&mut self) {
-        self.in_undo_gesture = false;
-        if let Some(entry) = self.pending_gesture_entry.take() {
-            self.push(entry);
-        }
-    }
-
-    fn should_capture(&self, undoable: bool) -> bool {
-        undoable && (!self.in_undo_gesture || self.pending_gesture_entry.is_none())
-    }
-
-    fn record_pre_edit(&mut self, entry: UndoEntry) {
-        if self.in_undo_gesture {
-            self.pending_gesture_entry.get_or_insert(entry);
-        } else {
-            self.push(entry);
-        }
-    }
-
-    fn push(&mut self, entry: UndoEntry) {
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(entry);
-        self.redo_stack.clear();
-    }
-
-    fn undo(&mut self, capture: impl FnOnce() -> UndoEntry) -> Option<UndoEntry> {
-        let prev = self.undo_stack.pop()?;
-        self.redo_stack.push(capture());
-        Some(prev)
-    }
-
-    fn redo(&mut self, capture: impl FnOnce() -> UndoEntry) -> Option<UndoEntry> {
-        let next = self.redo_stack.pop()?;
-        self.undo_stack.push(capture());
-        Some(next)
-    }
-}
-
-/// UI status for background offline `.wav` exports.
-#[derive(Clone, Debug)]
-pub enum BounceStatus {
-    Idle,
-    Running,
-    Finished { at: Instant },
-    Failed { at: Instant },
-}
-
-struct BounceJob {
-    status: BounceStatus,
-    rx: Option<Receiver<Result<BounceReport, String>>>,
-}
-
-impl BounceJob {
-    fn new() -> Self {
-        Self {
-            status: BounceStatus::Idle,
-            rx: None,
-        }
-    }
-
-    /// Launch an offline 24-bit stereo `.wav` bounce on a background thread using `AudioRenderer`.
-    fn start(&mut self, project: &Project, sample_rate: u32) -> bool {
-        if matches!(self.status, BounceStatus::Running) {
-            return false;
-        }
-        let Some((start, end)) = default_bounce_range(project) else {
-            eprintln!("bounce skipped: nothing to export");
-            self.status = BounceStatus::Failed { at: Instant::now() };
-            return true;
-        };
-
-        let start_sample = project.tempo.tick_to_samples(start, sample_rate);
-        let end_sample = project.tempo.tick_to_samples(end, sample_rate);
-        let snapshot = ArrangementSnapshot::from_project(project, sample_rate);
-
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let out_path = PathBuf::from("exports").join(format!("tempo-bounce-{ts}.wav"));
-
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
-        self.status = BounceStatus::Running;
-
-        std::thread::spawn(move || {
-            let result = bounce_snapshot_to_wav(&snapshot, start_sample, end_sample, &out_path);
-            let _ = tx.send(result);
-        });
-        true
-    }
-
-    /// Drain a finished export and expire the transient SAVED/ERR indicator.
-    fn poll(&mut self, now: Instant) -> bool {
-        let mut changed = false;
-        if let Some(rx) = &self.rx {
-            if let Ok(result) = rx.try_recv() {
-                self.rx = None;
-                match result {
-                    Ok(report) => {
-                        let peak_db = linear_to_db(report.peak_linear).max(-120.0);
-                        eprintln!(
-                            "exported {} ({:.2}s, {} Hz 24-bit stereo, peak {:.1} dBFS)",
-                            report.path.display(),
-                            report.duration_seconds(),
-                            report.sample_rate,
-                            peak_db,
-                        );
-                        self.status = BounceStatus::Finished { at: now };
-                    }
-                    Err(err) => {
-                        eprintln!("bounce failed: {err}");
-                        self.status = BounceStatus::Failed { at: now };
-                    }
-                }
-                changed = true;
-            }
-        }
-        match self.status {
-            BounceStatus::Finished { at } | BounceStatus::Failed { at }
-                if now.duration_since(at).as_secs_f32() >= BOUNCE_FEEDBACK_SECS =>
-            {
-                self.status = BounceStatus::Idle;
-                changed = true;
-            }
-            _ => {}
-        }
-        changed
-    }
-
-    fn status(&self) -> &BounceStatus {
-        &self.status
-    }
-
-    fn is_active(&self) -> bool {
-        !matches!(self.status, BounceStatus::Idle)
-    }
-}
-
-struct MeterBank {
-    track_meters: Vec<MeterBallistics>,
-    master_meter: MeterBallistics,
-    master_clipped: bool,
-    last_tick: Instant,
-}
-
-impl MeterBank {
-    fn new(track_count: usize) -> Self {
-        Self {
-            track_meters: vec![MeterBallistics::default(); track_count],
-            master_meter: MeterBallistics::default(),
-            master_clipped: false,
-            last_tick: Instant::now(),
-        }
-    }
-
-    fn dt_since(&mut self, now: Instant) -> f32 {
-        let dt_sec = now.duration_since(self.last_tick).as_secs_f32();
-        self.last_tick = now;
-        dt_sec
-    }
-
-    fn resize(&mut self, track_count: usize) {
-        if self.track_meters.len() != track_count {
-            self.track_meters
-                .resize(track_count, MeterBallistics::default());
-        }
-    }
-
-    /// Update track/master ballistics from the audio thread's latest atomic readings.
-    fn update_from_telemetry(
-        &mut self,
-        telemetry: &Telemetry,
-        track_count: usize,
-        dt_sec: f32,
-    ) -> bool {
-        self.resize(track_count);
-        for (idx, meter) in self.track_meters.iter_mut().enumerate() {
-            meter.update(telemetry.take_track_meter(idx), dt_sec);
-        }
-        self.master_meter
-            .update(telemetry.take_master_meter(), dt_sec);
-        if telemetry.take_clipped() {
-            self.master_clipped = true;
-            return true;
-        }
-        false
-    }
-
-    fn update_silent(&mut self, track_count: usize, dt_sec: f32) {
-        self.resize(track_count);
-        for meter in &mut self.track_meters {
-            meter.update(MeterReading::default(), dt_sec);
-        }
-        self.master_meter.update(MeterReading::default(), dt_sec);
-    }
-
-    fn track(&self, track_idx: usize) -> MeterBallistics {
-        self.track_meters
-            .get(track_idx)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    fn master(&self) -> MeterBallistics {
-        self.master_meter
-    }
-
-    fn master_clipped(&self) -> bool {
-        self.master_clipped
-    }
-
-    fn clear_master_clip(&mut self) {
-        self.master_clipped = false;
-    }
-
-    fn is_active(&self) -> bool {
-        self.master_meter.is_active() || self.track_meters.iter().any(MeterBallistics::is_active)
-    }
-}
+/// Window within which consecutive BPM scroll ticks coalesce into one undo entry.
+const SCROLL_UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct SessionCursor {
@@ -320,7 +82,9 @@ pub struct AppState {
     cursor: SessionCursor,
     audio: Option<AudioHost>,
     audio_dirty: bool,
+    audio_seek_dirty: bool,
     undo: UndoHistory,
+    last_scroll_tempo_at: Option<Instant>,
     bounce: BounceJob,
     active_drag: Option<ActiveDrag>,
 }
@@ -356,7 +120,9 @@ impl AppState {
             cursor: SessionCursor::default(),
             audio,
             audio_dirty: false,
+            audio_seek_dirty: false,
             undo: UndoHistory::default(),
+            last_scroll_tempo_at: None,
             bounce: BounceJob::new(),
             active_drag: None,
         }
@@ -381,6 +147,7 @@ impl AppState {
 
     /// Begin a continuous drag gesture so all intermediate edits coalesce into one undo step.
     pub fn begin_undo_gesture(&mut self) {
+        self.last_scroll_tempo_at = None;
         self.undo.begin_gesture();
     }
 
@@ -393,6 +160,24 @@ impl AppState {
 
     /// Apply a `Command` to the project and schedule lock-free audio engine synchronization.
     pub fn apply(&mut self, cmd: Command) -> CommandOutcome {
+        self.last_scroll_tempo_at = None;
+        self.apply_inner(cmd)
+    }
+
+    /// Apply a tempo scroll increment while coalescing rapid trackpad scroll events into one undo entry.
+    pub fn apply_tempo_scroll(&mut self, next_bpm: f64) -> CommandOutcome {
+        let now = Instant::now();
+        let continuing = self
+            .last_scroll_tempo_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= SCROLL_UNDO_COALESCE_WINDOW);
+        if !continuing {
+            self.undo.begin_gesture();
+        }
+        self.last_scroll_tempo_at = Some(now);
+        self.apply_inner(Command::SetTempo(next_bpm))
+    }
+
+    fn apply_inner(&mut self, cmd: Command) -> CommandOutcome {
         let effects = cmd.effects();
         let pre_edit = if self.undo.should_capture(effects.undoable) {
             Some(self.capture_undo_entry())
@@ -411,8 +196,10 @@ impl AppState {
                     self.audio_dirty = true;
                 }
                 AudioSync::SnapshotAndSeek => {
+                    // Defer Seek until after SwapSnapshot flushes so the audio thread
+                    // never seeks with a new BPM against an old-tempo snapshot.
                     self.audio_dirty = true;
-                    self.sync_audio_playhead();
+                    self.audio_seek_dirty = true;
                 }
             }
         }
@@ -420,6 +207,7 @@ impl AppState {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.last_scroll_tempo_at = None;
         self.undo.finish_gesture();
         let project = &self.project;
         let selected_clip = self.selected_clip;
@@ -434,6 +222,7 @@ impl AppState {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.last_scroll_tempo_at = None;
         self.undo.finish_gesture();
         let project = &self.project;
         let selected_clip = self.selected_clip;
@@ -456,7 +245,7 @@ impl AppState {
         self.audio_dirty = true;
 
         if (self.project.tempo.bpm - prev_bpm).abs() > 1e-6 {
-            self.sync_audio_playhead();
+            self.audio_seek_dirty = true;
         }
     }
 
@@ -464,22 +253,15 @@ impl AppState {
         let clamped = tick.max(Tick::ZERO);
         if clamped != self.cursor.playhead {
             self.cursor.playhead = clamped;
-            self.sync_audio_playhead();
-        }
-    }
-
-    fn sync_audio_playhead(&mut self) {
-        if let Some(audio) = self.audio.as_mut() {
-            audio.seek_tick(self.cursor.playhead, &self.project.tempo);
+            self.audio_seek_dirty = true;
+            if !self.audio_dirty {
+                self.flush_audio_sync();
+            }
         }
     }
 
     pub fn start_bounce(&mut self) -> bool {
-        let sample_rate = self
-            .audio
-            .as_ref()
-            .map(|a| a.sample_rate())
-            .unwrap_or(DEFAULT_SAMPLE_RATE);
+        let sample_rate = self.sample_rate();
         let Self {
             project, bounce, ..
         } = self;
@@ -514,6 +296,9 @@ impl AppState {
     }
 
     pub fn clear_master_clip(&mut self) {
+        if let Some(audio) = &self.audio {
+            let _ = audio.telemetry().take_clipped();
+        }
         self.meters.clear_master_clip();
     }
 
@@ -547,6 +332,7 @@ impl AppState {
 
     pub fn end_drag(&mut self) {
         self.active_drag = None;
+        self.last_scroll_tempo_at = None;
         self.undo.finish_gesture();
     }
 
@@ -594,34 +380,25 @@ impl AppState {
 
     /// Start playback from `insert_marker`, or stop back to `insert_marker` (saving the stop position).
     pub fn toggle_playback(&mut self) -> bool {
-        self.flush_audio_sync();
-        if self.is_playing() {
-            self.stop_to_insert_marker();
-            false
-        } else {
-            let start = self.cursor.insert_marker;
-            self.cursor.playhead = start;
-            if let Some(audio) = self.audio.as_mut() {
-                audio.seek_tick(start, &self.project.tempo);
-                audio.play();
-                audio.is_playing()
-            } else {
-                false
-            }
-        }
+        self.toggle_playback_from(self.cursor.insert_marker)
     }
 
     /// Resume playback from where it last stopped, or stop if already playing.
     pub fn continue_from_pause(&mut self) -> bool {
+        self.toggle_playback_from(self.cursor.paused_playhead)
+    }
+
+    fn toggle_playback_from(&mut self, start: Tick) -> bool {
         self.flush_audio_sync();
         if self.is_playing() {
             self.stop_to_insert_marker();
             false
         } else {
-            let start = self.cursor.paused_playhead;
             self.cursor.playhead = start;
             if let Some(audio) = self.audio.as_mut() {
-                audio.seek_tick(start, &self.project.tempo);
+                if !audio.seek_tick(start, &self.project.tempo) {
+                    self.audio_seek_dirty = true;
+                }
                 audio.play();
                 audio.is_playing()
             } else {
@@ -644,50 +421,55 @@ impl AppState {
         self.seek_ruler(Tick::ZERO);
     }
 
-    /// Push any pending project edits to the audio thread and reclaim dropped snapshots.
+    /// Push pending project edits (and dependent seeks) to the audio thread in order, reclaiming drops.
     pub fn flush_audio_sync(&mut self) {
         let Some(audio) = self.audio.as_mut() else {
             self.audio_dirty = false;
+            self.audio_seek_dirty = false;
             return;
         };
         if self.audio_dirty {
             if audio.sync_project(&self.project) {
                 self.audio_dirty = false;
+            } else {
+                // Retry next frame before sending any dependent seek.
+                return;
             }
         } else {
             audio.drain_drops();
         }
+        if self.audio_seek_dirty && audio.seek_tick(self.cursor.playhead, &self.project.tempo) {
+            self.audio_seek_dirty = false;
+        }
     }
 
     /// Pull 120 Hz interpolated playhead, atomic meters, and background bounce status.
-    pub fn sync_from_audio(&mut self) -> bool {
+    pub fn sync_from_audio(&mut self) {
         let now = Instant::now();
-        let dt_sec = self.meters.dt_since(now);
+        if let Some(at) = self.last_scroll_tempo_at {
+            if now.saturating_duration_since(at) > SCROLL_UNDO_COALESCE_WINDOW {
+                self.last_scroll_tempo_at = None;
+                self.undo.finish_gesture();
+            }
+        }
 
-        let mut changed = self.bounce.poll(now);
+        let dt_sec = self.meters.dt_since(now);
+        let _ = self.bounce.poll(now);
 
         let track_count = self.project.tracks.len();
         let Some(audio) = self.audio.as_mut() else {
             self.meters.update_silent(track_count, dt_sec);
-            return changed;
+            return;
         };
 
         if audio.is_playing() {
-            let next = audio.playhead_tick(&self.project.tempo, &self.project.loop_region);
-            if next != self.cursor.playhead {
-                self.cursor.playhead = next;
-                changed = true;
-            }
+            self.cursor.playhead =
+                audio.playhead_tick(&self.project.tempo, &self.project.loop_region);
         }
 
         let telemetry = audio.telemetry();
-        if self
-            .meters
-            .update_from_telemetry(telemetry, track_count, dt_sec)
-        {
-            changed = true;
-        }
-        changed || self.is_animating()
+        self.meters
+            .update_from_telemetry(telemetry, track_count, dt_sec);
     }
 
     pub fn on_resize(&mut self, timeline_h: f32) {
@@ -696,11 +478,16 @@ impl AppState {
     }
 
     pub fn delete_selected_clip(&mut self) -> bool {
-        let Some(clip_id) = self.selected_clip.take() else {
+        let Some(clip_id) = self.selected_clip else {
             return false;
         };
-        self.clear_clip_drag();
-        self.apply(Command::DeleteClip(clip_id)) != CommandOutcome::NoOp
+        // Apply before clearing selection so the captured undo entry preserves `selected_clip`.
+        let deleted = self.apply(Command::DeleteClip(clip_id)) != CommandOutcome::NoOp;
+        if deleted {
+            self.selected_clip = None;
+            self.clear_clip_drag();
+        }
+        deleted
     }
 
     pub fn duplicate_selected_clip(&mut self) -> bool {
@@ -760,22 +547,30 @@ impl AppState {
             }
         };
 
-        if self.project.tracks.is_empty() {
-            return false;
-        }
-
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("audio")
             .to_string();
+        self.insert_decoded_audio(name, audio, cursor, timeline_bounds)
+    }
+
+    fn insert_decoded_audio(
+        &mut self,
+        name: String,
+        audio: Arc<AudioData>,
+        cursor: Option<(f32, f32)>,
+        timeline_bounds: Option<Rect>,
+    ) -> bool {
+        if self.project.tracks.is_empty() {
+            return false;
+        }
+
         let duration_ticks = self
             .project
             .tempo
             .seconds_to_tick(audio.duration_seconds())
             .max(MIN_CLIP_LENGTH);
-        let asset_id = self.project.register_asset(audio);
-
         let (track_idx, start_tick) = match (cursor, timeline_bounds) {
             (Some((cx, cy)), Some(tb)) if tb.contains(cx, cy) => {
                 let row = self
@@ -787,18 +582,28 @@ impl AppState {
             }
             _ => (0, self.cursor.playhead),
         };
-
         let track_id = self.project.tracks[track_idx].id;
-        if let CommandOutcome::CreatedClip(clip_id) = self.apply(Command::AddAudioClip {
+
+        // Capture undo state before registering the asset so Undo drops the imported asset cleanly.
+        self.last_scroll_tempo_at = None;
+        let pre_edit = self.undo.should_capture(true).then(|| self.capture_undo_entry());
+        let asset_id = self.project.register_asset(audio);
+        let outcome = self.project.apply(Command::AddAudioClip {
             track_id,
             name,
             asset_id,
             start: start_tick,
             length: duration_ticks,
-        }) {
+        });
+        if let CommandOutcome::CreatedClip(clip_id) = outcome {
+            if let Some(entry) = pre_edit {
+                self.undo.record_pre_edit(entry);
+            }
+            self.audio_dirty = true;
             self.selected_clip = Some(clip_id);
             true
         } else {
+            self.project.prune_unused_assets();
             false
         }
     }
@@ -862,71 +667,58 @@ impl AppState {
 mod tests {
     use super::*;
 
-    fn entry(bpm: f64, selected_clip: Option<ClipId>) -> UndoEntry {
-        UndoEntry {
-            project: Project::empty(bpm),
-            selected_clip,
-        }
+    #[test]
+    fn undo_delete_restores_clip_and_selection() {
+        let mut app = AppState::demo_offline();
+        let clip_id = app.project().clips[0].id;
+        app.selected_clip = Some(clip_id);
+
+        assert!(app.delete_selected_clip());
+        assert_eq!(app.selected_clip, None);
+        assert!(app.project().clip(clip_id).is_none());
+
+        assert!(app.undo());
+        assert_eq!(app.selected_clip, Some(clip_id));
+        assert!(app.project().clip(clip_id).is_some());
     }
 
     #[test]
-    fn single_undo_redo_restores_snapshots() {
-        let mut history = UndoHistory::default();
-        history.push(entry(120.0, None));
+    fn undo_imported_audio_does_not_leak_asset_in_project() {
+        let mut app = AppState::demo_offline();
+        let audio = Arc::new(AudioData {
+            sample_rate: 48_000,
+            channels: vec![vec![0.25; 4800]],
+            mono_mix: vec![0.25; 4800],
+        });
 
-        let restored = history
-            .undo(|| entry(140.0, Some(ClipId(7))))
-            .expect("undo entry");
-        assert_eq!(restored.project.tempo.bpm, 120.0);
-        assert_eq!(restored.selected_clip, None);
-        assert!(history.undo_stack.is_empty());
-        assert_eq!(history.redo_stack.len(), 1);
+        assert!(app.insert_decoded_audio("drop.wav".to_string(), audio, None, None));
+        let added_clip = app.selected_clip.expect("new clip selected");
+        let asset_id = app.project().clip(added_clip).unwrap().asset_id.unwrap();
+        assert!(app.project().asset(asset_id).is_some());
 
-        let redone = history
-            .redo(|| entry(120.0, None))
-            .expect("redo entry");
-        assert_eq!(redone.project.tempo.bpm, 140.0);
-        assert_eq!(redone.selected_clip, Some(ClipId(7)));
-        assert_eq!(history.undo_stack.len(), 1);
-        assert!(history.redo_stack.is_empty());
+        // Undoing the import removes both the clip and the registered asset.
+        assert!(app.undo());
+        assert!(app.project().clip(added_clip).is_none());
+        assert!(app.project().asset(asset_id).is_none());
     }
 
     #[test]
-    fn gesture_coalesces_edits_into_one_entry() {
-        let mut history = UndoHistory::default();
-        history.begin_gesture();
-        assert!(history.should_capture(true));
-        history.record_pre_edit(entry(120.0, None));
-        assert!(!history.should_capture(true));
-        history.finish_gesture();
+    fn deleting_imported_clip_prunes_unused_asset_from_active_project() {
+        let mut app = AppState::demo_offline();
+        let audio = Arc::new(AudioData {
+            sample_rate: 48_000,
+            channels: vec![vec![0.25; 4800]],
+            mono_mix: vec![0.25; 4800],
+        });
+        assert!(app.insert_decoded_audio("temp.wav".to_string(), audio, None, None));
+        let clip_id = app.selected_clip.unwrap();
+        let asset_id = app.project().clip(clip_id).unwrap().asset_id.unwrap();
 
-        assert_eq!(history.undo_stack.len(), 1);
-        assert_eq!(history.undo_stack[0].project.tempo.bpm, 120.0);
-    }
+        assert!(app.delete_selected_clip());
+        assert!(app.project().asset(asset_id).is_none());
 
-    #[test]
-    fn new_edit_clears_redo_stack() {
-        let mut history = UndoHistory::default();
-        history.push(entry(120.0, None));
-        assert!(history.undo(|| entry(130.0, None)).is_some());
-        assert_eq!(history.redo_stack.len(), 1);
-
-        history.push(entry(140.0, None));
-        assert!(history.redo_stack.is_empty());
-    }
-
-    #[test]
-    fn undo_history_is_capped() {
-        let mut history = UndoHistory::default();
-        for i in 0..MAX_UNDO_HISTORY + 25 {
-            history.push(entry(100.0 + i as f64, None));
-        }
-
-        assert_eq!(history.undo_stack.len(), MAX_UNDO_HISTORY);
-        assert_eq!(history.undo_stack.first().unwrap().project.tempo.bpm, 125.0);
-        assert_eq!(
-            history.undo_stack.last().unwrap().project.tempo.bpm,
-            100.0 + (MAX_UNDO_HISTORY + 24) as f64
-        );
+        // Undo restores the clip along with its asset cleanly.
+        assert!(app.undo());
+        assert!(app.project().asset(asset_id).is_some());
     }
 }

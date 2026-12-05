@@ -1,11 +1,11 @@
 use tempo_engine::linear_to_db;
 use tempo_model::{Command, Track, TrackId};
 
-use crate::app::AppState;
+use crate::app::{AppState, MeterBallistics};
 use crate::arrangement::snap_px;
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::quad::Color;
-use crate::transport::{MeterBallistics, paint_stereo_meter_vertical};
+use crate::transport::paint_stereo_meter_vertical;
 use crate::ui::{Align, CursorHint, Div, Edges, ElementId, canvas, div, text};
 
 const COMPACT_TRACK_HEIGHT: f32 = 40.0;

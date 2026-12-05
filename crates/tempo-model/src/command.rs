@@ -357,6 +357,7 @@ impl Project {
                 let before = self.clips.len();
                 self.clips.retain(|c| c.id != clip_id);
                 if self.clips.len() != before {
+                    self.prune_unused_assets();
                     CommandOutcome::Applied
                 } else {
                     CommandOutcome::NoOp

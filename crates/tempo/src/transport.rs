@@ -1,7 +1,6 @@
-use tempo_engine::{MeterReading, db_to_linear};
 use tempo_model::Command;
 
-use crate::app::{AppState, BounceStatus};
+use crate::app::{AppState, BounceStatus, MeterBallistics};
 use crate::arrangement::Theme;
 use crate::quad::{Color, Direction};
 use crate::ui::{Align, CursorHint, Div, ElementId, FontFace, PaintCx, Rect, canvas, div, text};
@@ -9,89 +8,6 @@ use crate::ui::{Align, CursorHint, Div, ElementId, FontFace, PaintCx, Rect, canv
 pub const TRANSPORT_BAR_HEIGHT: f32 = 44.0;
 
 const METER_MIN_DB: f32 = -60.0;
-const METER_FALLOFF_DB_PER_SEC: f32 = 30.0;
-const PEAK_HOLD_SECONDS: f32 = 0.65;
-const PEAK_HOLD_FALLOFF_DB_PER_SEC: f32 = 18.0;
-
-/// UI-side ballistic smoothing state for one stereo channel pair (peak, RMS, and peak hold).
-#[derive(Clone, Copy, Debug)]
-pub struct MeterBallistics {
-    pub peak_l: f32,
-    pub peak_r: f32,
-    pub rms_l: f32,
-    pub rms_r: f32,
-    pub hold_l: f32,
-    pub hold_r: f32,
-    hold_timer_l: f32,
-    hold_timer_r: f32,
-}
-
-impl Default for MeterBallistics {
-    fn default() -> Self {
-        Self {
-            peak_l: 0.0,
-            peak_r: 0.0,
-            rms_l: 0.0,
-            rms_r: 0.0,
-            hold_l: 0.0,
-            hold_r: 0.0,
-            hold_timer_l: 0.0,
-            hold_timer_r: 0.0,
-        }
-    }
-}
-
-impl MeterBallistics {
-    /// Update meter ballistics from raw linear amplitudes over elapsed frame delta `dt_sec`.
-    pub fn update(&mut self, reading: MeterReading, dt_sec: f32) {
-        let dt = dt_sec.clamp(0.0, 0.1);
-        let decay = db_to_linear(-METER_FALLOFF_DB_PER_SEC * dt);
-        let hold_decay = db_to_linear(-PEAK_HOLD_FALLOFF_DB_PER_SEC * dt);
-
-        self.peak_l = reading.peak_l.max(self.peak_l * decay);
-        self.peak_r = reading.peak_r.max(self.peak_r * decay);
-        self.rms_l = reading.rms_l.max(self.rms_l * decay);
-        self.rms_r = reading.rms_r.max(self.rms_r * decay);
-
-        update_hold(&mut self.hold_l, &mut self.hold_timer_l, reading.peak_l, dt, hold_decay);
-        update_hold(&mut self.hold_r, &mut self.hold_timer_r, reading.peak_r, dt, hold_decay);
-
-        // Flush below -66 dB so idle meters settle cleanly to zero.
-        if self.peak_l < 5e-4 {
-            self.peak_l = 0.0;
-        }
-        if self.peak_r < 5e-4 {
-            self.peak_r = 0.0;
-        }
-        if self.rms_l < 5e-4 {
-            self.rms_l = 0.0;
-        }
-        if self.rms_r < 5e-4 {
-            self.rms_r = 0.0;
-        }
-        if self.hold_l < 5e-4 {
-            self.hold_l = 0.0;
-        }
-        if self.hold_r < 5e-4 {
-            self.hold_r = 0.0;
-        }
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.peak_l > 0.0 || self.peak_r > 0.0 || self.hold_l > 0.0 || self.hold_r > 0.0
-    }
-}
-
-fn update_hold(hold: &mut f32, timer: &mut f32, sample_peak: f32, dt: f32, hold_decay: f32) {
-    if sample_peak >= *hold {
-        *hold = sample_peak;
-        *timer = PEAK_HOLD_SECONDS;
-    } else if *timer > 0.0 {
-        *timer = (*timer - dt).max(0.0);
-    } else {
-        *hold *= hold_decay;
-    }
-}
 
 /// Map a linear amplitude to `0.0..=1.0` on a `-60 dBFS .. 0 dBFS` meter scale.
 #[inline]
@@ -566,17 +482,12 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
                     app.apply(Command::SetTempo(next));
                 });
                 cx.on_scroll(id, move |ev, app: &mut AppState| {
-                    let step = if ev.shift { 0.1 } else { 1.0 };
-                    let dir = if ev.dy > 0.0 {
-                        1.0
-                    } else if ev.dy < 0.0 {
-                        -1.0
-                    } else {
-                        0.0
-                    };
-                    if dir != 0.0 {
-                        let next = (app.project().tempo.bpm + dir * step).clamp(20.0, 400.0);
-                        app.apply(Command::SetTempo(next));
+                    // Scale by scroll magnitude so trackpad momentum doesn't jump BPM uncontrollably.
+                    let sensitivity = if ev.shift { 0.01 } else { 0.05 };
+                    let delta = (ev.dy as f64 * sensitivity).clamp(-2.0, 2.0);
+                    if delta.abs() > 1e-4 {
+                        let next = (app.project().tempo.bpm + delta).clamp(20.0, 400.0);
+                        app.apply_tempo_scroll(next);
                     }
                 });
             },

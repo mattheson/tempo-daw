@@ -241,6 +241,12 @@ impl Project {
         self.assets.get(&id)
     }
 
+    /// Drop any registered assets no longer referenced by any clip in this project.
+    pub fn prune_unused_assets(&mut self) {
+        self.assets
+            .retain(|id, _| self.clips.iter().any(|c| c.asset_id == Some(*id)));
+    }
+
     pub fn add_track(&mut self, name: impl Into<String>, color: ColorRgb, gain: f32, muted: bool) -> TrackId {
         let id = TrackId(self.alloc_id());
         let gain = if gain.is_finite() {
