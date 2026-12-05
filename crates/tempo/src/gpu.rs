@@ -208,6 +208,14 @@ impl SceneBatch {
     }
 }
 
+/// Result of attempting to acquire and present a surface frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderOutcome {
+    Presented,
+    Occluded,
+    Retry,
+}
+
 pub struct GpuState {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -342,13 +350,12 @@ impl GpuState {
 
     /// Render one UI frame. When `sync_with_transaction` is true (during live resize on macOS),
     /// synchronizes Metal presentation with AppKit's active CoreAnimation transaction for this frame only.
-    /// Returns `false` if the surface is occluded or unavailable.
     pub fn render<S>(
         &mut self,
         root: &mut impl Element<S>,
         interaction: &mut InteractionState<S>,
         sync_with_transaction: bool,
-    ) -> bool {
+    ) -> RenderOutcome {
         if sync_with_transaction {
             set_macos_present_with_transaction(&self.surface, true);
         }
@@ -361,15 +368,19 @@ impl GpuState {
                     set_macos_present_with_transaction(&self.surface, false);
                 }
                 self.surface.configure(&self.device, &self.config);
-                return false;
+                return RenderOutcome::Retry;
             }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => {
+            wgpu::CurrentSurfaceTexture::Occluded => {
                 if sync_with_transaction {
                     set_macos_present_with_transaction(&self.surface, false);
                 }
-                return false;
+                return RenderOutcome::Occluded;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Validation => {
+                if sync_with_transaction {
+                    set_macos_present_with_transaction(&self.surface, false);
+                }
+                return RenderOutcome::Retry;
             }
         };
 
@@ -467,7 +478,7 @@ impl GpuState {
         if sync_with_transaction {
             set_macos_present_with_transaction(&self.surface, false);
         }
-        true
+        RenderOutcome::Presented
     }
 }
 

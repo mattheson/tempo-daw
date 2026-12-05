@@ -327,14 +327,26 @@ pub struct AppState {
 
 impl AppState {
     pub fn demo() -> Self {
+        Self::demo_with_audio(true)
+    }
+
+    pub fn demo_offline() -> Self {
+        Self::demo_with_audio(false)
+    }
+
+    fn demo_with_audio(start_audio: bool) -> Self {
         let project = Project::demo();
         let track_count = project.tracks.len();
-        let audio = match AudioHost::start(&project) {
-            Ok(host) => Some(host),
-            Err(err) => {
-                eprintln!("audio disabled: {err}");
-                None
+        let audio = if start_audio {
+            match AudioHost::start(&project) {
+                Ok(host) => Some(host),
+                Err(err) => {
+                    eprintln!("audio disabled: {err}");
+                    None
+                }
             }
+        } else {
+            None
         };
         Self {
             project,

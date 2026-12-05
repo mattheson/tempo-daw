@@ -20,7 +20,7 @@ fn main() {
         let out_path = args
             .next()
             .unwrap_or_else(|| "tempo-screenshot.png".to_string());
-        let state = AppState::demo();
+        let state = AppState::demo_offline();
         let scale = 2.0;
         let mut root = build_arrangement_ui(&state, scale);
         gpu::render_offscreen_png(

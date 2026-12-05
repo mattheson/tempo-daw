@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -24,7 +24,7 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CALayerDelegate, CAMetalLayer, C
 
 use crate::app::AppState;
 use crate::arrangement::{STATUS_BAR_HEIGHT, build_arrangement_ui, timeline_id};
-use crate::gpu::GpuState;
+use crate::gpu::{GpuState, RenderOutcome};
 use crate::transport::TRANSPORT_BAR_HEIGHT;
 use crate::ui::{CursorHint, InteractionState, Modifiers, PinchEvent, Rect, ScrollEvent};
 
@@ -53,7 +53,6 @@ struct Controller {
     gpu: GpuState,
     interaction: InteractionState<AppState>,
     state: AppState,
-    modifiers: Modifiers,
     last_cursor: CursorHint,
     occluded: bool,
     needs_redraw: bool,
@@ -66,7 +65,6 @@ impl Controller {
             gpu,
             interaction: InteractionState::default(),
             state: AppState::demo(),
-            modifiers: Modifiers::default(),
             last_cursor: CursorHint::Default,
             occluded: false,
             needs_redraw: true,
@@ -76,12 +74,6 @@ impl Controller {
 
     fn set_display_link(&mut self, link: Retained<CADisplayLink>) {
         self.display_link = Some(link);
-    }
-
-    fn pause_display_link(&self) {
-        if let Some(link) = &self.display_link {
-            link.setPaused(true);
-        }
     }
 
     fn sync_display_link(&self) {
@@ -145,7 +137,7 @@ impl Controller {
         self.needs_redraw = false;
         self.state.flush_audio_sync();
         self.state.sync_from_audio();
-        let presented = {
+        let outcome = {
             let project = self.state.project();
             self.gpu
                 .retain_waveform_assets(|id| project.asset(id).is_some());
@@ -154,8 +146,10 @@ impl Controller {
             self.gpu
                 .render(&mut root, &mut self.interaction, sync_with_transaction)
         };
-        if !presented {
-            self.occluded = true;
+        match outcome {
+            RenderOutcome::Presented => self.occluded = false,
+            RenderOutcome::Occluded => self.occluded = true,
+            RenderOutcome::Retry => self.needs_redraw = true,
         }
         self.sync_cursor(false);
         self.sync_display_link();
@@ -167,7 +161,6 @@ impl Controller {
         mods: Modifiers,
         click_count: isize,
     ) -> TitlebarAction {
-        self.modifiers = mods;
         self.interaction.on_cursor_moved(pos, mods, &mut self.state);
         let hit = self.interaction.on_left_press(mods, &mut self.state);
         self.sync_cursor(false);
@@ -195,8 +188,14 @@ impl Controller {
         self.request_redraw();
     }
 
+    fn on_resign_key(&mut self) {
+        self.interaction.on_left_release(&mut self.state);
+        self.interaction.on_middle_release();
+        self.state.end_drag();
+        self.request_redraw();
+    }
+
     fn on_cursor_moved(&mut self, pos: (f32, f32), mods: Modifiers) {
-        self.modifiers = mods;
         let dirty = self.interaction.on_cursor_moved(pos, mods, &mut self.state);
         self.sync_cursor(false);
         if dirty {
@@ -206,12 +205,12 @@ impl Controller {
 
     fn on_cursor_left(&mut self) {
         self.interaction.on_cursor_left();
-        self.sync_cursor(false);
+        // Reset cached cursor hint without overwriting AppKit's window-edge resize cursors.
+        self.last_cursor = CursorHint::Default;
         self.request_redraw();
     }
 
     fn on_scroll(&mut self, pos: (f32, f32), dx: f32, dy: f32, mods: Modifiers) {
-        self.modifiers = mods;
         let zoom_mod = mods.super_key || mods.ctrl || mods.alt;
         self.interaction.on_scroll(
             ScrollEvent {
@@ -242,7 +241,6 @@ impl Controller {
     }
 
     fn handle_key(&mut self, key_code: u16, chars: Option<&str>, mods: Modifiers) -> bool {
-        self.modifiers = mods;
         let (logical_w, _) = self.gpu.logical_size();
         let timeline_bounds = self.interaction.bounds_of(timeline_id());
 
@@ -368,6 +366,11 @@ define_class!(
             }
         }
 
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            self.ivars().controller.borrow_mut().on_cursor_left();
+        }
+
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
             let pos = self.convert_window_point(sender.draggingLocation());
@@ -420,6 +423,7 @@ define_class!(
         fn view_did_change_backing_properties(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidChangeBackingProperties] };
             self.update_drawable_size(self.bounds().size);
+            self.ivars().metal_layer.setNeedsDisplay();
         }
 
         #[unsafe(method(cursorUpdate:))]
@@ -511,11 +515,11 @@ define_class!(
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
             if event.buttonNumber() == 2 {
-                self.ivars()
-                    .controller
-                    .borrow_mut()
-                    .interaction
-                    .on_middle_press();
+                let pos = self.convert_window_point(event.locationInWindow());
+                let mods = modifiers_from_flags(event.modifierFlags());
+                let mut ctrl = self.ivars().controller.borrow_mut();
+                ctrl.on_cursor_moved(pos, mods);
+                ctrl.interaction.on_middle_press();
             }
         }
 
@@ -553,12 +557,6 @@ define_class!(
             let pos = self.convert_window_point(event.locationInWindow());
             let delta = event.magnification() as f32;
             self.ivars().controller.borrow_mut().on_pinch(pos, delta);
-        }
-
-        #[unsafe(method(flagsChanged:))]
-        fn flags_changed(&self, event: &NSEvent) {
-            self.ivars().controller.borrow_mut().modifiers =
-                modifiers_from_flags(event.modifierFlags());
         }
 
         #[unsafe(method(performKeyEquivalent:))]
@@ -658,9 +656,7 @@ impl TempoView {
     fn render_in_transaction(&self) {
         let bounds = self.bounds();
         self.update_drawable_size(bounds.size);
-        let mut ctrl = self.ivars().controller.borrow_mut();
-        ctrl.pause_display_link();
-        ctrl.render_frame(true);
+        self.ivars().controller.borrow_mut().render_frame(true);
     }
 
     fn convert_window_point(&self, window_pt: NSPoint) -> (f32, f32) {
@@ -705,7 +701,6 @@ fn pasteboard_file_paths(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<Pat
 
 struct WindowDelegateIvars {
     controller: Rc<RefCell<Controller>>,
-    metal_layer: Retained<CAMetalLayer>,
 }
 
 define_class!(
@@ -750,42 +745,30 @@ define_class!(
             ctrl.request_redraw();
         }
 
-        #[unsafe(method(windowDidChangeBackingProperties:))]
-        fn window_did_change_backing_properties(&self, notification: &NSNotification) {
-            let Some(obj) = notification.object() else {
-                return;
-            };
-            let Ok(window) = obj.downcast::<NSWindow>() else {
-                return;
-            };
-            let scale = window.backingScaleFactor().max(1.0);
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            self.ivars().metal_layer.setContentsScale(scale);
-            CATransaction::commit();
-            self.ivars().metal_layer.setNeedsDisplay();
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            self.ivars().controller.borrow_mut().on_resign_key();
         }
     }
 );
 
 impl TempoWindowDelegate {
-    fn new(
-        mtm: MainThreadMarker,
-        controller: Rc<RefCell<Controller>>,
-        metal_layer: Retained<CAMetalLayer>,
-    ) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(WindowDelegateIvars {
-            controller,
-            metal_layer,
-        });
+    fn new(mtm: MainThreadMarker, controller: Rc<RefCell<Controller>>) -> Retained<Self> {
+        let this = mtm
+            .alloc::<Self>()
+            .set_ivars(WindowDelegateIvars { controller });
         unsafe { msg_send![super(this), init] }
     }
+}
+
+struct AppDelegateIvars {
+    controller: RefCell<Weak<RefCell<Controller>>>,
 }
 
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = ()]
+    #[ivars = AppDelegateIvars]
     struct TempoAppDelegate;
 
     unsafe impl NSObjectProtocol for TempoAppDelegate {}
@@ -798,13 +781,26 @@ define_class!(
         ) -> bool {
             true
         }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            if let Some(ctrl) = self.ivars().controller.borrow().upgrade() {
+                ctrl.borrow_mut().shutdown();
+            }
+        }
     }
 );
 
 impl TempoAppDelegate {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = mtm.alloc::<Self>().set_ivars(());
+        let this = mtm.alloc::<Self>().set_ivars(AppDelegateIvars {
+            controller: RefCell::new(Weak::new()),
+        });
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn set_controller(&self, controller: &Rc<RefCell<Controller>>) {
+        *self.ivars().controller.borrow_mut() = Rc::downgrade(controller);
     }
 }
 
@@ -893,13 +889,16 @@ pub fn run() {
         | NSWindowStyleMask::Resizable
         | NSWindowStyleMask::FullSizeContentView;
     let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
+        let win = NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
             content_rect,
             style,
             NSBackingStoreType::Buffered,
             false,
-        )
+        );
+        // Rust owns `Retained<NSWindow>`; disable AppKit's extra release on close.
+        win.setReleasedWhenClosed(false);
+        win
     };
     window.setTitle(ns_string!("Tempo"));
     window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
@@ -938,6 +937,7 @@ pub fn run() {
         )
     };
     let controller = Rc::new(RefCell::new(Controller::new(gpu)));
+    app_delegate.set_controller(&controller);
 
     let content_view = window.contentView().expect("NSWindow has a contentView");
     let content_bounds = content_view.bounds();
@@ -952,7 +952,7 @@ pub fn run() {
     display_link.setPaused(true);
     controller.borrow_mut().set_display_link(display_link);
 
-    let win_delegate = TempoWindowDelegate::new(mtm, controller.clone(), metal_layer.clone());
+    let win_delegate = TempoWindowDelegate::new(mtm, controller.clone());
     window.setDelegate(Some(ProtocolObject::from_ref(&*win_delegate)));
 
     window.makeKeyAndOrderFront(None);
