@@ -64,7 +64,11 @@ pub fn bounce_snapshot_to_wav(
     let data_bytes = total_frames
         .checked_mul(block_align as u64)
         .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n.checked_add(36).is_some())
         .ok_or_else(|| "bounce exceeds 4 GiB RIFF WAV limit".to_string())?;
+    let byte_rate = sample_rate
+        .checked_mul(block_align as u32)
+        .ok_or_else(|| "sample rate overflows WAV byte rate".to_string())?;
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -73,52 +77,71 @@ pub fn bounce_snapshot_to_wav(
         }
     }
 
-    let file =
-        File::create(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
-    let mut writer = BufWriter::new(file);
+    // Write to a sibling temporary path and rename only after flushing so failed exports
+    // never leave a truncated WAV at the destination path.
+    let tmp_path = temp_bounce_path(path);
+    let write_res = (|| -> Result<f32, String> {
+        let file = File::create(&tmp_path)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
+        let mut writer = BufWriter::new(file);
 
-    write_wav_header(&mut writer, sample_rate, num_channels, 24, data_bytes)
-        .map_err(|e| format!("failed to write WAV header: {e}"))?;
+        write_wav_header(&mut writer, sample_rate, num_channels, 24, byte_rate, data_bytes)
+            .map_err(|e| format!("failed to write WAV header: {e}"))?;
 
-    let mut renderer = AudioRenderer::new(sample_rate, snapshot);
-    renderer.start_offline(start_sample);
+        let mut renderer = AudioRenderer::new(sample_rate, snapshot);
+        renderer.start_offline(start_sample);
 
-    let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
-    let mut remaining = total_frames;
-    let mut peak_linear = 0.0f32;
-    let mut pcm_chunk = [0u8; MAX_BLOCK_SIZE * 6];
+        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut remaining = total_frames;
+        let mut peak_linear = 0.0f32;
+        let mut pcm_chunk = [0u8; MAX_BLOCK_SIZE * 6];
 
-    while remaining > 0 {
-        let frames = (remaining as usize).min(MAX_BLOCK_SIZE);
-        renderer.render_block(snapshot, &mut buf, frames, None);
+        while remaining > 0 {
+            let frames = (remaining as usize).min(MAX_BLOCK_SIZE);
+            renderer.render_block(snapshot, &mut buf, frames, None);
 
-        let left = buf.channel(0);
-        let right = buf.channel(1);
-        for i in 0..frames {
-            let l = left[i].clamp(-1.0, 1.0);
-            let r = right[i].clamp(-1.0, 1.0);
-            peak_linear = peak_linear.max(l.abs()).max(r.abs());
+            let left = buf.channel(0);
+            let right = buf.channel(1);
+            for i in 0..frames {
+                let l = left[i].clamp(-1.0, 1.0);
+                let r = right[i].clamp(-1.0, 1.0);
+                peak_linear = peak_linear.max(l.abs()).max(r.abs());
 
-            let l24 = float_to_i24(l).to_le_bytes();
-            let r24 = float_to_i24(r).to_le_bytes();
-            let base = i * 6;
-            pcm_chunk[base] = l24[0];
-            pcm_chunk[base + 1] = l24[1];
-            pcm_chunk[base + 2] = l24[2];
-            pcm_chunk[base + 3] = r24[0];
-            pcm_chunk[base + 4] = r24[1];
-            pcm_chunk[base + 5] = r24[2];
+                let l24 = float_to_i24(l).to_le_bytes();
+                let r24 = float_to_i24(r).to_le_bytes();
+                let base = i * 6;
+                pcm_chunk[base] = l24[0];
+                pcm_chunk[base + 1] = l24[1];
+                pcm_chunk[base + 2] = l24[2];
+                pcm_chunk[base + 3] = r24[0];
+                pcm_chunk[base + 4] = r24[1];
+                pcm_chunk[base + 5] = r24[2];
+            }
+
+            writer
+                .write_all(&pcm_chunk[..frames * 6])
+                .map_err(|e| format!("failed to write PCM audio: {e}"))?;
+            remaining -= frames as u64;
         }
 
         writer
-            .write_all(&pcm_chunk[..frames * 6])
-            .map_err(|e| format!("failed to write PCM audio: {e}"))?;
-        remaining -= frames as u64;
-    }
+            .flush()
+            .map_err(|e| format!("failed to flush WAV file: {e}"))?;
+        Ok(peak_linear)
+    })();
 
-    writer
-        .flush()
-        .map_err(|e| format!("failed to flush WAV file: {e}"))?;
+    let peak_linear = match write_res {
+        Ok(peak) => peak,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to finalize {}: {err}", path.display()));
+    }
 
     Ok(BounceReport {
         path: path.to_path_buf(),
@@ -126,6 +149,15 @@ pub fn bounce_snapshot_to_wav(
         frames: total_frames,
         peak_linear,
     })
+}
+
+fn temp_bounce_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("tempo-bounce.wav"));
+    name.push(".tmp");
+    path.with_file_name(name)
 }
 
 /// Convenience wrapper compiling `project` into an `ArrangementSnapshot` and bouncing `[start, end)`.
@@ -153,11 +185,11 @@ fn write_wav_header<W: Write>(
     sample_rate: u32,
     num_channels: u16,
     bits_per_sample: u16,
+    byte_rate: u32,
     data_bytes: u32,
 ) -> std::io::Result<()> {
     let block_align = num_channels * (bits_per_sample / 8);
-    let byte_rate = sample_rate * block_align as u32;
-    let riff_size = 36u32.saturating_add(data_bytes);
+    let riff_size = data_bytes + 36;
 
     w.write_all(b"RIFF")?;
     w.write_all(&riff_size.to_le_bytes())?;

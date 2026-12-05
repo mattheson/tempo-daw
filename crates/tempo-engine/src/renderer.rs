@@ -3,7 +3,7 @@ use tempo_model::TrackId;
 
 use crate::snapshot::{ArrangementSnapshot, SnapshotClip};
 use crate::telemetry::{MAX_METER_TRACKS, Telemetry, measure_stereo_block};
-use crate::transport::Transport;
+use crate::transport::{Transport, TransportSlice};
 
 const GAIN_SMOOTH_MS: f32 = 5.0;
 const PAN_SMOOTH_MS: f32 = 5.0;
@@ -16,6 +16,8 @@ struct SeekCrossfade {
     old_pos: u64,
     elapsed: usize,
     total: usize,
+    /// When set (loop wrap), outgoing tail excludes clips that begin at or after this sample.
+    max_clip_start: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -25,14 +27,24 @@ struct TrackSmootherSlot {
     pan: Smoother,
 }
 
+struct TrackMixBlock<'a> {
+    gains: &'a [f32],
+    pan_l: &'a [f32],
+    pan_r: &'a [f32],
+}
+
 /// Pure, zero-alloc, pull-based audio renderer shared by realtime playback, unit tests, and offline bounce.
 pub struct AudioRenderer {
     sample_rate: u32,
     transport: Transport,
+    /// Slots kept aligned 1:1 with `snapshot.tracks[0..active_slot_count]` by `sync_snapshot`.
     track_slots: Vec<TrackSmootherSlot>,
+    scratch_slots: Vec<TrackSmootherSlot>,
+    active_slot_count: usize,
     track_gain_block: Vec<f32>,
     track_pan_l_block: Vec<f32>,
     track_pan_r_block: Vec<f32>,
+    xfade_gain_block: Vec<f32>,
     track_buf: AudioBuffer,
     xfade_buf: AudioBuffer,
     play_fade: Smoother,
@@ -45,21 +57,22 @@ pub struct AudioRenderer {
 impl AudioRenderer {
     pub fn new(sample_rate: u32, initial_snapshot: &ArrangementSnapshot) -> Self {
         let sr = sample_rate.max(1) as f32;
-        let mut track_slots = Vec::with_capacity(MAX_METER_TRACKS);
-        for i in 0..MAX_METER_TRACKS {
-            if let Some(track) = initial_snapshot.tracks.get(i) {
-                track_slots.push(TrackSmootherSlot {
-                    track_id: Some(track.id),
-                    gain: Smoother::new(sr, GAIN_SMOOTH_MS, track.effective_gain),
-                    pan: Smoother::new(sr, PAN_SMOOTH_MS, track.pan),
-                });
-            } else {
-                track_slots.push(TrackSmootherSlot {
-                    track_id: None,
-                    gain: Smoother::new(sr, GAIN_SMOOTH_MS, 0.0),
-                    pan: Smoother::new(sr, PAN_SMOOTH_MS, 0.0),
-                });
-            }
+        let empty_slot = TrackSmootherSlot {
+            track_id: None,
+            gain: Smoother::new(sr, GAIN_SMOOTH_MS, 0.0),
+            pan: Smoother::new(sr, PAN_SMOOTH_MS, 0.0),
+        };
+        let mut track_slots = vec![empty_slot; MAX_METER_TRACKS];
+        let scratch_slots = vec![empty_slot; MAX_METER_TRACKS];
+        let active_slot_count = initial_snapshot.tracks.len().min(MAX_METER_TRACKS);
+        for (slot, track) in track_slots
+            .iter_mut()
+            .zip(initial_snapshot.tracks.iter())
+            .take(active_slot_count)
+        {
+            slot.track_id = Some(track.id);
+            slot.gain.reset(track.effective_gain);
+            slot.pan.reset(track.pan);
         }
 
         let mut transport = Transport::default();
@@ -76,9 +89,12 @@ impl AudioRenderer {
             sample_rate,
             transport,
             track_slots,
+            scratch_slots,
+            active_slot_count,
             track_gain_block: vec![0.0; MAX_BLOCK_SIZE],
             track_pan_l_block: vec![0.0; MAX_BLOCK_SIZE],
             track_pan_r_block: vec![0.0; MAX_BLOCK_SIZE],
+            xfade_gain_block: vec![0.0; MAX_BLOCK_SIZE],
             track_buf: AudioBuffer::stereo(MAX_BLOCK_SIZE),
             xfade_buf: AudioBuffer::stereo(MAX_BLOCK_SIZE),
             play_fade: Smoother::new(sr, PLAY_FADE_MS, 0.0),
@@ -97,6 +113,14 @@ impl AudioRenderer {
         self.transport.playhead_samples
     }
 
+    pub fn render_pos(&self) -> u64 {
+        self.transport.render_pos
+    }
+
+    pub fn restore_render_pos(&mut self, pos: u64) {
+        self.transport.render_pos = pos;
+    }
+
     pub fn is_playing(&self) -> bool {
         self.transport.is_playing
     }
@@ -113,7 +137,7 @@ impl AudioRenderer {
         self.play_fade.set_target(1.0);
         // Crossfade seamlessly if Play arrives before a Pause fade-out tail finishes.
         if tail_active && prev_pos != self.transport.render_pos {
-            self.start_crossfade(prev_pos);
+            self.start_crossfade(prev_pos, false, None);
         }
     }
 
@@ -138,22 +162,24 @@ impl AudioRenderer {
     }
 
     /// Begin an overlap crossfade from `old_pos` into the current `render_pos`.
-    pub fn start_crossfade(&mut self, old_pos: u64) {
-        if let Some(existing) = self.seek_xfade {
-            // If a crossfade just started, keep the original outgoing tail fading out smoothly
-            // rather than jumping the outgoing stream during rapid ruler scrubbing.
-            if existing.elapsed < existing.total / 2 {
-                return;
+    /// When `force` is false (rapid ruler scrubbing), an already-fresh crossfade is preserved.
+    pub fn start_crossfade(&mut self, old_pos: u64, force: bool, max_clip_start: Option<u64>) {
+        if !force {
+            if let Some(existing) = self.seek_xfade {
+                if existing.elapsed < existing.total / 2 {
+                    return;
+                }
             }
         }
         self.seek_xfade = Some(SeekCrossfade {
             old_pos,
             elapsed: 0,
             total: self.seek_xfade_frames,
+            max_clip_start,
         });
     }
 
-    /// Update per-track smoothers (matched by `TrackId`) and loop settings from a new snapshot.
+    /// Align per-track smoothers 1:1 with `snapshot.tracks` (preserving state by `TrackId`) and update loop bounds.
     pub fn sync_snapshot(&mut self, snapshot: &ArrangementSnapshot) {
         self.transport.set_loop(
             snapshot.loop_start_sample,
@@ -161,14 +187,16 @@ impl AudioRenderer {
             snapshot.loop_enabled,
         );
         let snap_now = !self.is_audible();
+        let prev_count = self.active_slot_count;
+        self.scratch_slots[..prev_count].copy_from_slice(&self.track_slots[..prev_count]);
 
-        // Update existing slots by TrackId and allocate free slots for newly created tracks.
-        for track in &snapshot.tracks {
-            if let Some(slot) = self
-                .track_slots
-                .iter_mut()
+        let next_count = snapshot.tracks.len().min(self.track_slots.len());
+        for (i, track) in snapshot.tracks.iter().take(next_count).enumerate() {
+            if let Some(prev) = self.scratch_slots[..prev_count]
+                .iter()
                 .find(|s| s.track_id == Some(track.id))
             {
+                let mut slot = *prev;
                 if snap_now {
                     slot.gain.reset(track.effective_gain);
                     slot.pan.reset(track.pan);
@@ -176,23 +204,20 @@ impl AudioRenderer {
                     slot.gain.set_target(track.effective_gain);
                     slot.pan.set_target(track.pan);
                 }
-            } else if let Some(free) = self.track_slots.iter_mut().find(|s| s.track_id.is_none()) {
-                free.track_id = Some(track.id);
-                free.gain.reset(track.effective_gain);
-                free.pan.reset(track.pan);
+                self.track_slots[i] = slot;
+            } else {
+                let slot = &mut self.track_slots[i];
+                slot.track_id = Some(track.id);
+                slot.gain.reset(track.effective_gain);
+                slot.pan.reset(track.pan);
             }
         }
-
-        // Release slots belonging to deleted tracks so their TrackId slots can be reused.
-        for slot in &mut self.track_slots {
-            if let Some(id) = slot.track_id {
-                if !snapshot.tracks.iter().any(|t| t.id == id) {
-                    slot.track_id = None;
-                    slot.gain.reset(0.0);
-                    slot.pan.reset(0.0);
-                }
-            }
+        for slot in &mut self.track_slots[next_count..prev_count] {
+            slot.track_id = None;
+            slot.gain.reset(0.0);
+            slot.pan.reset(0.0);
         }
+        self.active_slot_count = next_count;
     }
 
     /// Render up to `MAX_BLOCK_SIZE` planar stereo frames into `out`.
@@ -210,19 +235,17 @@ impl AudioRenderer {
             return;
         }
 
-        let should_render = self.is_audible();
-        if !should_render {
+        if !self.is_audible() {
             self.seek_xfade = None;
             // Snap smoothers to target while paused so mute/gain edits never leak a burst on Play.
-            for track in &snapshot.tracks {
-                if let Some(slot) = self
-                    .track_slots
-                    .iter_mut()
-                    .find(|s| s.track_id == Some(track.id))
-                {
-                    slot.gain.reset(track.effective_gain);
-                    slot.pan.reset(track.pan);
-                }
+            for (slot, track) in self
+                .track_slots
+                .iter_mut()
+                .take(self.active_slot_count)
+                .zip(snapshot.tracks.iter())
+            {
+                slot.gain.reset(track.effective_gain);
+                slot.pan.reset(track.pan);
             }
             let (out_l, out_r) = out.stereo_mut(frames);
             let rep_l = self.sanitizer.process_channel(0, out_l);
@@ -236,50 +259,43 @@ impl AudioRenderer {
             return;
         }
 
-        let (slices, next_pos) = if self.transport.is_playing {
-            self.transport.split_block(self.transport.render_pos, frames)
-        } else {
-            let end = self.transport.render_pos + frames as u64;
-            (
-                [
-                    Some(crate::transport::TransportSlice {
-                        start_sample: self.transport.render_pos,
-                        out_offset: 0,
-                        frames,
-                    }),
-                    None,
-                ],
-                end,
-            )
-        };
+        let mut cur_pos = self.transport.render_pos;
+        let mut out_offset = 0;
+        while out_offset < frames {
+            let remaining = frames - out_offset;
+            let (slice, next_pos) = if self.transport.is_playing {
+                self.transport.next_slice(cur_pos, remaining)
+            } else {
+                (
+                    TransportSlice {
+                        start_sample: cur_pos,
+                        frames: remaining,
+                        wrapped_loop: false,
+                    },
+                    cur_pos + remaining as u64,
+                )
+            };
 
-        if let Some(s0) = slices[0] {
             self.render_monotonic_slice(
                 snapshot,
-                s0.start_sample,
-                s0.out_offset,
-                s0.frames,
+                slice.start_sample,
+                out_offset,
+                slice.frames,
                 out,
                 telemetry,
             );
-            let hit_loop_end = self.transport.is_playing
-                && self.transport.loop_enabled
-                && s0.start_sample + s0.frames as u64 == self.transport.loop_end;
-            if slices[1].is_some() || hit_loop_end {
-                // Overlap-crossfade seamlessly from loop_end into loop_start at the wrap sample.
-                self.start_crossfade(self.transport.loop_end);
+            if slice.wrapped_loop {
+                // Crossfade only clips already sounding before `loop_end` so clips starting
+                // right at `loop_end` never bleed into a silent loop region.
+                self.start_crossfade(
+                    self.transport.loop_end,
+                    true,
+                    Some(self.transport.loop_end),
+                );
             }
-        }
 
-        if let Some(s1) = slices[1] {
-            self.render_monotonic_slice(
-                snapshot,
-                s1.start_sample,
-                s1.out_offset,
-                s1.frames,
-                out,
-                telemetry,
-            );
+            out_offset += slice.frames;
+            cur_pos = next_pos;
         }
 
         // Apply master play/pause de-click fade.
@@ -290,9 +306,9 @@ impl AudioRenderer {
             out_r[i] *= g;
         }
 
-        self.transport.render_pos = next_pos;
+        self.transport.render_pos = cur_pos;
         if self.transport.is_playing {
-            self.transport.playhead_samples = next_pos;
+            self.transport.playhead_samples = cur_pos;
         }
 
         let (out_l, out_r) = out.stereo_mut(frames);
@@ -325,19 +341,34 @@ impl AudioRenderer {
         let xfade_frames = xfade
             .map(|xf| (xf.total - xf.elapsed).min(slice_frames))
             .unwrap_or(0);
+        if let Some(xf) = xfade {
+            let inv_total = 1.0 / xf.total as f32;
+            for i in 0..xfade_frames {
+                let t = (xf.elapsed + i) as f32 * inv_total;
+                self.xfade_gain_block[i] = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+            }
+        }
 
         for (track_idx, track) in snapshot.tracks.iter().enumerate() {
-            // Advance per-track gain and pan smoothers once per slice.
-            if let Some(slot) = self
-                .track_slots
-                .iter_mut()
-                .find(|s| s.track_id == Some(track.id))
-            {
-                for i in 0..slice_frames {
-                    self.track_gain_block[i] = slot.gain.next();
-                    let (pl, pr) = constant_power_pan(slot.pan.next());
-                    self.track_pan_l_block[i] = pl;
-                    self.track_pan_r_block[i] = pr;
+            // Advance per-track gain and pan smoothers once per slice (avoiding trig at steady pan).
+            if let Some(slot) = self.track_slots[..self.active_slot_count].get_mut(track_idx) {
+                if slot.gain.is_settled() {
+                    self.track_gain_block[..slice_frames].fill(slot.gain.current());
+                } else {
+                    for g in &mut self.track_gain_block[..slice_frames] {
+                        *g = slot.gain.next();
+                    }
+                }
+                if slot.pan.is_settled() {
+                    let (pl, pr) = constant_power_pan(slot.pan.current());
+                    self.track_pan_l_block[..slice_frames].fill(pl);
+                    self.track_pan_r_block[..slice_frames].fill(pr);
+                } else {
+                    for i in 0..slice_frames {
+                        let (pl, pr) = constant_power_pan(slot.pan.next());
+                        self.track_pan_l_block[i] = pl;
+                        self.track_pan_r_block[i] = pr;
+                    }
                 }
             } else {
                 let (pl, pr) = constant_power_pan(track.pan);
@@ -346,13 +377,25 @@ impl AudioRenderer {
                 self.track_pan_r_block[..slice_frames].fill(pr);
             }
 
+            let track_clips = &snapshot.clips[track.clip_range.clone()];
+            if track_clips.is_empty() {
+                continue;
+            }
+
             let mut track_has_new = false;
             let mut track_has_old = false;
+            let mix_block = TrackMixBlock {
+                gains: &self.track_gain_block[..slice_frames],
+                pan_l: &self.track_pan_l_block[..slice_frames],
+                pan_r: &self.track_pan_r_block[..slice_frames],
+            };
+            let xfade_mix_block = TrackMixBlock {
+                gains: &self.track_gain_block[..xfade_frames],
+                pan_l: &self.track_pan_l_block[..xfade_frames],
+                pan_r: &self.track_pan_r_block[..xfade_frames],
+            };
 
-            for clip in &snapshot.clips {
-                if clip.track_index != track_idx {
-                    continue;
-                }
+            for clip in track_clips {
                 if clip.end_sample > slice_start && clip.start_sample < slice_end {
                     if !track_has_new {
                         self.track_buf.clear(slice_frames);
@@ -361,19 +404,22 @@ impl AudioRenderer {
                     mix_clip_into_stereo(
                         clip,
                         slice_start,
-                        0,
                         slice_frames,
-                        &self.track_gain_block[..slice_frames],
-                        &self.track_pan_l_block[..slice_frames],
-                        &self.track_pan_r_block[..slice_frames],
+                        &mix_block,
                         self.clip_fade_frames,
                         &mut self.track_buf,
                     );
                 }
                 if let Some(xf) = xfade {
+                    let excluded = xf
+                        .max_clip_start
+                        .is_some_and(|limit| clip.start_sample >= limit);
                     let old_start = xf.old_pos;
                     let old_end = old_start + xfade_frames as u64;
-                    if xfade_frames > 0 && clip.end_sample > old_start && clip.start_sample < old_end
+                    if !excluded
+                        && xfade_frames > 0
+                        && clip.end_sample > old_start
+                        && clip.start_sample < old_end
                     {
                         if !track_has_old {
                             self.xfade_buf.clear(xfade_frames);
@@ -382,11 +428,8 @@ impl AudioRenderer {
                         mix_clip_into_stereo(
                             clip,
                             old_start,
-                            0,
                             xfade_frames,
-                            &self.track_gain_block[..xfade_frames],
-                            &self.track_pan_l_block[..xfade_frames],
-                            &self.track_pan_r_block[..xfade_frames],
+                            &xfade_mix_block,
                             self.clip_fade_frames,
                             &mut self.xfade_buf,
                         );
@@ -401,23 +444,20 @@ impl AudioRenderer {
                 self.track_buf.clear(slice_frames);
             }
 
-            if let Some(xf) = xfade {
+            if xfade_frames > 0 {
                 let (tr_l, tr_r) = self.track_buf.stereo_mut(xfade_frames);
-                let inv_total = 1.0 / xf.total as f32;
                 if track_has_old {
                     let old_l = self.xfade_buf.channel(0);
                     let old_r = self.xfade_buf.channel(1);
                     for i in 0..xfade_frames {
-                        let t = (xf.elapsed + i) as f32 * inv_total;
-                        let fade_in = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                        let fade_in = self.xfade_gain_block[i];
                         let fade_out = 1.0 - fade_in;
                         tr_l[i] = tr_l[i] * fade_in + old_l[i] * fade_out;
                         tr_r[i] = tr_r[i] * fade_in + old_r[i] * fade_out;
                     }
                 } else {
                     for i in 0..xfade_frames {
-                        let t = (xf.elapsed + i) as f32 * inv_total;
-                        let fade_in = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                        let fade_in = self.xfade_gain_block[i];
                         tr_l[i] *= fade_in;
                         tr_r[i] *= fade_in;
                     }
@@ -468,7 +508,7 @@ fn constant_power_pan(pan: f32) -> (f32, f32) {
 
 #[inline]
 fn sample_channel_lerp(channel: &[f32], pos: f64) -> f32 {
-    if pos < 0.0 || channel.is_empty() {
+    if !(pos >= 0.0) || channel.is_empty() {
         return 0.0;
     }
     let idx = pos as usize;
@@ -481,15 +521,11 @@ fn sample_channel_lerp(channel: &[f32], pos: f64) -> f32 {
     s0 + (s1 - s0) * frac
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mix_clip_into_stereo(
     clip: &SnapshotClip,
     slice_start: u64,
-    out_offset: usize,
     slice_frames: usize,
-    track_gains: &[f32],
-    pan_l: &[f32],
-    pan_r: &[f32],
+    mix: &TrackMixBlock<'_>,
     clip_fade_frames: u64,
     out: &mut AudioBuffer,
 ) {
@@ -512,22 +548,21 @@ fn mix_clip_into_stereo(
         &channels[0]
     };
 
-    let (out_l, out_r) = out.stereo_mut(out_offset + slice_frames);
+    let (out_l, out_r) = out.stereo_mut(slice_frames);
     let start_i = (overlap_start - slice_start) as usize;
     let end_i = (overlap_end - slice_start) as usize;
 
     for i in start_i..end_i {
-        let out_i = out_offset + i;
         let abs_sample = slice_start + i as u64;
         let frame_in_clip = abs_sample - clip.start_sample;
         let src_pos = clip.source_offset_samples + frame_in_clip as f64 * clip.sample_rate_ratio;
 
         let fade = clip_edge_fade(frame_in_clip, clip_len, clip_fade_frames);
-        let gain = track_gains[out_i] * clip.gain * fade;
+        let gain = mix.gains[i] * clip.gain * fade;
 
         let l = sample_channel_lerp(src_l, src_pos);
         let r = sample_channel_lerp(src_r, src_pos);
-        out_l[out_i] += l * gain * pan_l[out_i];
-        out_r[out_i] += r * gain * pan_r[out_i];
+        out_l[i] += l * gain * mix.pan_l[i];
+        out_r[i] += r * gain * mix.pan_r[i];
     }
 }

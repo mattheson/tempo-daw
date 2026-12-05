@@ -60,7 +60,7 @@ impl AudioHost {
             Arc::clone(&telemetry),
         );
         let mut scratch = AudioBuffer::stereo(MAX_BLOCK_SIZE);
-        let err_telemetry = Arc::clone(&telemetry);
+        let cb_telemetry = Arc::clone(&telemetry);
 
         let err_fn = |err| {
             eprintln!("audio stream error: {err}");
@@ -70,14 +70,16 @@ impl AudioHost {
             SampleFormat::F32 => device.build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        render_interleaved_f32(&mut engine, &mut scratch, data, out_channels);
-                        engine.publish_transport(start_instant.elapsed().as_nanos() as u64);
-                    }));
-                    if result.is_err() {
-                        data.fill(0.0);
-                        err_telemetry.set_faulted();
-                    }
+                    run_audio_callback(
+                        &cb_telemetry,
+                        &mut engine,
+                        &mut scratch,
+                        start_instant,
+                        data,
+                        0.0,
+                        out_channels,
+                        AudioBuffer::write_interleaved,
+                    );
                 },
                 err_fn,
                 None,
@@ -85,21 +87,16 @@ impl AudioHost {
             SampleFormat::I16 => device.build_output_stream(
                 &config,
                 move |data: &mut [i16], _| {
-                    let mut f32_chunk = [0.0f32; MAX_BLOCK_SIZE * 2];
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        render_interleaved_i16(
-                            &mut engine,
-                            &mut scratch,
-                            &mut f32_chunk,
-                            data,
-                            out_channels,
-                        );
-                        engine.publish_transport(start_instant.elapsed().as_nanos() as u64);
-                    }));
-                    if result.is_err() {
-                        data.fill(0);
-                        err_telemetry.set_faulted();
-                    }
+                    run_audio_callback(
+                        &cb_telemetry,
+                        &mut engine,
+                        &mut scratch,
+                        start_instant,
+                        data,
+                        0,
+                        out_channels,
+                        AudioBuffer::write_interleaved_i16,
+                    );
                 },
                 err_fn,
                 None,
@@ -140,27 +137,24 @@ impl AudioHost {
         &self.telemetry
     }
 
-    pub fn play(&mut self) {
+    pub fn play(&mut self) -> bool {
         if self.cmd_tx.push(EngineCommand::Play).is_ok() {
             self.playing = true;
+            true
+        } else {
+            false
         }
     }
 
-    pub fn pause(&mut self) {
+    pub fn pause(&mut self) -> bool {
         if self.cmd_tx.push(EngineCommand::Pause).is_ok() {
             self.playing = false;
             let snap = self.telemetry.read_transport();
             self.last_interpolated_samples = snap.playhead_samples as f64;
-        }
-    }
-
-    pub fn toggle_playback(&mut self) -> bool {
-        if self.playing {
-            self.pause();
+            true
         } else {
-            self.play();
+            false
         }
-        self.playing
     }
 
     pub fn seek_tick(&mut self, tick: Tick, tempo: &TempoMap) -> bool {
@@ -199,17 +193,23 @@ impl AudioHost {
             let dt_sec = (now_ns.saturating_sub(snap.host_time_ns) as f64 * 1e-9)
                 .clamp(0.0, MAX_EXTRAPOLATION_SEC);
             let mut extrapolated = snap.playhead_samples as f64 + dt_sec * self.sample_rate as f64;
-            if looping && snap.playhead_samples < loop_end && extrapolated >= loop_end as f64 {
+            let in_loop = looping && snap.playhead_samples < loop_end;
+            if in_loop && extrapolated >= loop_end as f64 {
                 let loop_len = (loop_end - loop_start) as f64;
                 extrapolated = loop_start as f64 + ((extrapolated - loop_start as f64) % loop_len);
             }
 
-            // Allow legitimate loop wraps back to `loop_start`, while still filtering sub-ms callback jitter.
-            let wrapped_back = looping
-                && self.last_interpolated_samples > extrapolated
-                && (self.last_interpolated_samples - extrapolated)
-                    > (loop_end - loop_start) as f64 * 0.5;
-            if extrapolated > self.last_interpolated_samples || wrapped_back {
+            if in_loop && self.last_interpolated_samples >= loop_start as f64
+                && self.last_interpolated_samples < loop_end as f64
+            {
+                // Advance monotonically on the loop circle while ignoring small backward jitter
+                // (including when UI extrapolation crossed `loop_end` ahead of the callback).
+                let loop_len = (loop_end - loop_start) as f64;
+                let fwd = (extrapolated - self.last_interpolated_samples).rem_euclid(loop_len);
+                if fwd > 0.0 && fwd < loop_len * 0.75 {
+                    self.last_interpolated_samples = extrapolated;
+                }
+            } else if extrapolated > self.last_interpolated_samples {
                 self.last_interpolated_samples = extrapolated;
             }
             self.last_interpolated_samples
@@ -238,45 +238,33 @@ impl AudioHost {
     }
 }
 
-fn render_interleaved_f32(
+#[allow(clippy::too_many_arguments)]
+fn run_audio_callback<T: Copy>(
+    telemetry: &Telemetry,
     engine: &mut AudioEngine,
     scratch: &mut AudioBuffer,
-    out: &mut [f32],
+    start_instant: Instant,
+    data: &mut [T],
+    silence: T,
     out_channels: usize,
+    write_interleaved: fn(&AudioBuffer, usize, &mut [T], usize),
 ) {
-    if out_channels == 0 {
+    // Latch permanent silent fail-safe after any panic so unwound engine state is never re-entered.
+    if telemetry.faulted() || out_channels == 0 {
+        data.fill(silence);
         return;
     }
-    let chunk_samples = MAX_BLOCK_SIZE * out_channels;
-    for chunk in out.chunks_mut(chunk_samples) {
-        let frames = chunk.len() / out_channels;
-        engine.process(scratch, frames);
-        scratch.write_interleaved(frames, chunk, out_channels);
-    }
-}
-
-fn render_interleaved_i16(
-    engine: &mut AudioEngine,
-    scratch: &mut AudioBuffer,
-    f32_buf: &mut [f32],
-    out: &mut [i16],
-    out_channels: usize,
-) {
-    if out_channels == 0 {
-        return;
-    }
-    let max_frames = (f32_buf.len() / out_channels).min(MAX_BLOCK_SIZE);
-    if max_frames == 0 {
-        return;
-    }
-    let chunk_samples = max_frames * out_channels;
-    for chunk in out.chunks_mut(chunk_samples) {
-        let frames = chunk.len() / out_channels;
-        engine.process(scratch, frames);
-        let tmp = &mut f32_buf[..chunk.len()];
-        scratch.write_interleaved(frames, tmp, out_channels);
-        for (dst, &src) in chunk.iter_mut().zip(tmp.iter()) {
-            *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let chunk_samples = MAX_BLOCK_SIZE * out_channels;
+        for chunk in data.chunks_mut(chunk_samples) {
+            let frames = chunk.len() / out_channels;
+            engine.process(scratch, frames);
+            write_interleaved(scratch, frames, chunk, out_channels);
         }
+        engine.publish_transport(start_instant.elapsed().as_nanos() as u64);
+    }));
+    if result.is_err() {
+        data.fill(silence);
+        telemetry.set_faulted();
     }
 }

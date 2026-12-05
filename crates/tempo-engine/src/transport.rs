@@ -2,11 +2,11 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransportSlice {
     pub start_sample: u64,
-    pub out_offset: usize,
     pub frames: usize,
+    pub wrapped_loop: bool,
 }
 
-/// Pure transport clock with loop-boundary block splitting.
+/// Pure transport clock with loop-boundary monotonic slicing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Transport {
     pub playhead_samples: u64,
@@ -25,58 +25,49 @@ impl Transport {
         self.loop_enabled = enabled && end > start;
     }
 
-    /// Split a block of `frames` starting at `start_sample` at the loop end boundary if active.
-    /// Downstream DSP always receives monotonic, non-wrapping slices.
-    pub fn split_block(&self, start_sample: u64, frames: usize) -> ([Option<TransportSlice>; 2], u64) {
-        if frames == 0 {
-            return ([None, None], start_sample);
-        }
-        if !self.loop_enabled || self.loop_end <= self.loop_start {
-            let slice = TransportSlice {
+    /// Advance up to `max_frames` monotonically without ever crossing `loop_end`.
+    /// Returns `(slice, next_pos)` so callers can loop cleanly even when `loop_len < max_frames`.
+    pub fn next_slice(&self, start_sample: u64, max_frames: usize) -> (TransportSlice, u64) {
+        if max_frames == 0 {
+            return (
+                TransportSlice {
+                    start_sample,
+                    frames: 0,
+                    wrapped_loop: false,
+                },
                 start_sample,
-                out_offset: 0,
-                frames,
-            };
-            return ([Some(slice), None], start_sample + frames as u64);
+            );
+        }
+        if !self.loop_enabled || self.loop_end <= self.loop_start || start_sample >= self.loop_end {
+            let end = start_sample + max_frames as u64;
+            return (
+                TransportSlice {
+                    start_sample,
+                    frames: max_frames,
+                    wrapped_loop: false,
+                },
+                end,
+            );
         }
 
-        let end = start_sample + frames as u64;
-        if start_sample < self.loop_end && end > self.loop_end {
-            let first_frames = (self.loop_end - start_sample) as usize;
-            let second_frames = frames - first_frames;
-            let loop_len = self.loop_end - self.loop_start;
-            let next_pos = self.loop_start + (second_frames as u64 % loop_len);
+        let until_loop_end = (self.loop_end - start_sample) as usize;
+        if max_frames >= until_loop_end {
             (
-                [
-                    Some(TransportSlice {
-                        start_sample,
-                        out_offset: 0,
-                        frames: first_frames,
-                    }),
-                    Some(TransportSlice {
-                        start_sample: self.loop_start,
-                        out_offset: first_frames,
-                        frames: second_frames,
-                    }),
-                ],
-                next_pos,
+                TransportSlice {
+                    start_sample,
+                    frames: until_loop_end,
+                    wrapped_loop: true,
+                },
+                self.loop_start,
             )
         } else {
-            let next_pos = if end == self.loop_end {
-                self.loop_start
-            } else {
-                end
-            };
             (
-                [
-                    Some(TransportSlice {
-                        start_sample,
-                        out_offset: 0,
-                        frames,
-                    }),
-                    None,
-                ],
-                next_pos,
+                TransportSlice {
+                    start_sample,
+                    frames: max_frames,
+                    wrapped_loop: false,
+                },
+                start_sample + max_frames as u64,
             )
         }
     }
@@ -91,23 +82,69 @@ mod tests {
         let mut t = Transport::default();
         t.set_loop(100, 200, true);
 
-        let (slices, next) = t.split_block(170, 64);
+        let (s0, pos) = t.next_slice(170, 64);
         assert_eq!(
-            slices[0],
-            Some(TransportSlice {
+            s0,
+            TransportSlice {
                 start_sample: 170,
-                out_offset: 0,
                 frames: 30,
-            })
+                wrapped_loop: true,
+            }
         );
+        assert_eq!(pos, 100);
+
+        let (s1, pos) = t.next_slice(pos, 64 - s0.frames);
         assert_eq!(
-            slices[1],
-            Some(TransportSlice {
+            s1,
+            TransportSlice {
                 start_sample: 100,
-                out_offset: 30,
                 frames: 34,
-            })
+                wrapped_loop: false,
+            }
         );
-        assert_eq!(next, 134);
+        assert_eq!(pos, 134);
+    }
+
+    #[test]
+    fn handles_loop_shorter_than_block_without_overrunning_loop_end() {
+        let mut t = Transport::default();
+        t.set_loop(100, 104, true);
+
+        let mut pos = 103;
+        let mut remaining = 10;
+        let mut slices = Vec::new();
+        while remaining > 0 {
+            let (slice, next) = t.next_slice(pos, remaining);
+            assert!(slice.start_sample + slice.frames as u64 <= 104);
+            slices.push(slice);
+            pos = next;
+            remaining -= slice.frames;
+        }
+        assert_eq!(
+            slices,
+            vec![
+                TransportSlice {
+                    start_sample: 103,
+                    frames: 1,
+                    wrapped_loop: true
+                },
+                TransportSlice {
+                    start_sample: 100,
+                    frames: 4,
+                    wrapped_loop: true
+                },
+                TransportSlice {
+                    start_sample: 100,
+                    frames: 4,
+                    wrapped_loop: true
+                },
+                TransportSlice {
+                    start_sample: 100,
+                    frames: 1,
+                    wrapped_loop: false
+                },
+            ]
+        );
+        assert_eq!(pos, 101);
     }
 }

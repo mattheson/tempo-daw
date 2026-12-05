@@ -176,7 +176,7 @@ impl Telemetry {
     }
 
     #[inline]
-    pub fn publish_transport(&self, snapshot: TransportTelemetry) {
+    pub(crate) fn publish_transport(&self, snapshot: TransportTelemetry) {
         self.transport.publish(snapshot);
     }
 
@@ -186,7 +186,7 @@ impl Telemetry {
     }
 
     #[inline]
-    pub fn record_track_meter(
+    pub(crate) fn record_track_meter(
         &self,
         track_idx: usize,
         peak_l: f32,
@@ -208,7 +208,7 @@ impl Telemetry {
     }
 
     #[inline]
-    pub fn record_master_meter(&self, peak_l: f32, peak_r: f32, rms_l: f32, rms_r: f32) {
+    pub(crate) fn record_master_meter(&self, peak_l: f32, peak_r: f32, rms_l: f32, rms_r: f32) {
         self.master_meter.record(peak_l, peak_r, rms_l, rms_r);
     }
 
@@ -218,7 +218,7 @@ impl Telemetry {
     }
 
     #[inline]
-    pub fn set_clipped(&self) {
+    pub(crate) fn set_clipped(&self) {
         self.clipped.store(true, Ordering::Relaxed);
     }
 

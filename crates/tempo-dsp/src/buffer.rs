@@ -51,7 +51,7 @@ impl AudioBuffer {
         (&mut left[0][..n], &mut rest[0][..n])
     }
 
-    /// Interleave the first `frames` stereo/multi-channel frames into an OS audio output slice.
+    /// Interleave the first `frames` stereo/multi-channel frames into an OS `f32` audio output slice.
     pub fn write_interleaved(&self, frames: usize, out: &mut [f32], out_channels: usize) {
         if out_channels == 0 || self.channels.is_empty() {
             return;
@@ -69,6 +69,32 @@ impl AudioBuffer {
                     } else {
                         0.0
                     };
+                }
+            }
+        }
+    }
+
+    /// Interleave the first `frames` stereo/multi-channel frames into an OS `i16` audio output slice.
+    pub fn write_interleaved_i16(&self, frames: usize, out: &mut [i16], out_channels: usize) {
+        if out_channels == 0 || self.channels.is_empty() {
+            return;
+        }
+        let n = frames.min(self.max_frames).min(out.len() / out_channels);
+        let src_channels = self.channels.len();
+        let scale = i16::MAX as f32;
+
+        for (frame_idx, out_frame) in out.chunks_exact_mut(out_channels).take(n).enumerate() {
+            if out_channels == 1 && src_channels >= 2 {
+                let s = 0.5 * (self.channels[0][frame_idx] + self.channels[1][frame_idx]);
+                out_frame[0] = (s.clamp(-1.0, 1.0) * scale).round() as i16;
+            } else {
+                for (ch, dst) in out_frame.iter_mut().enumerate() {
+                    let s = if ch < src_channels {
+                        self.channels[ch][frame_idx]
+                    } else {
+                        0.0
+                    };
+                    *dst = (s.clamp(-1.0, 1.0) * scale).round() as i16;
                 }
             }
         }

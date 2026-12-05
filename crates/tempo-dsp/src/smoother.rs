@@ -35,6 +35,11 @@ impl Smoother {
     }
 
     #[inline]
+    pub fn is_settled(&self) -> bool {
+        self.current == self.target
+    }
+
+    #[inline]
     pub fn next(&mut self) -> f32 {
         let diff = self.target - self.current;
         if diff.abs() < 1e-6 {

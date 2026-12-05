@@ -1,20 +1,21 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use tempo_model::{AudioData, Project, TrackId};
 
-/// Pre-resolved track mix parameters for the audio thread.
+/// Pre-resolved track mix parameters for the audio thread, with a contiguous slice into `clips`.
 #[derive(Clone, Debug)]
 pub struct SnapshotTrack {
     pub id: TrackId,
     pub effective_gain: f32,
     pub pan: f32,
+    pub clip_range: Range<usize>,
 }
 
 /// Pre-resolved audio clip positioned in output device samples for lock-free playback.
 #[derive(Clone, Debug)]
 pub struct SnapshotClip {
     pub asset: Arc<AudioData>,
-    pub track_index: usize,
     pub start_sample: u64,
     pub end_sample: u64,
     pub source_offset_samples: f64,
@@ -31,48 +32,16 @@ pub struct ArrangementSnapshot {
     pub loop_end_sample: u64,
     pub loop_enabled: bool,
     pub tracks: Vec<SnapshotTrack>,
+    /// Clips grouped contiguously by track index so each track slices `clips[track.clip_range]`.
     pub clips: Vec<SnapshotClip>,
 }
 
 impl ArrangementSnapshot {
-    pub fn empty(sample_rate: u32) -> Self {
-        Self {
-            bpm: 120.0,
-            sample_rate,
-            loop_start_sample: 0,
-            loop_end_sample: 0,
-            loop_enabled: false,
-            tracks: Vec::new(),
-            clips: Vec::new(),
-        }
-    }
-
     pub fn from_project(project: &Project, engine_sample_rate: u32) -> Self {
         let any_solo = project.any_solo();
-        let tracks = project
-            .tracks
-            .iter()
-            .map(|t| {
-                let audible = t.is_audible(any_solo);
-                let gain = if t.gain.is_finite() {
-                    t.gain.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let pan = if t.pan.is_finite() {
-                    t.pan.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                SnapshotTrack {
-                    id: t.id,
-                    effective_gain: if audible { gain } else { 0.0 },
-                    pan,
-                }
-            })
-            .collect();
+        let track_count = project.tracks.len();
+        let mut per_track: Vec<Vec<SnapshotClip>> = vec![Vec::new(); track_count];
 
-        let mut clips = Vec::new();
         for clip in &project.clips {
             let Some(asset_id) = clip.asset_id else {
                 continue;
@@ -100,9 +69,8 @@ impl ArrangementSnapshot {
                 continue;
             }
 
-            clips.push(SnapshotClip {
+            per_track[track_index].push(SnapshotClip {
                 asset: Arc::clone(asset),
-                track_index,
                 start_sample,
                 end_sample,
                 source_offset_samples,
@@ -114,6 +82,36 @@ impl ArrangementSnapshot {
                 },
             });
         }
+
+        let total_clips: usize = per_track.iter().map(Vec::len).sum();
+        let mut clips = Vec::with_capacity(total_clips);
+        let tracks = project
+            .tracks
+            .iter()
+            .zip(per_track)
+            .map(|(t, mut track_clips)| {
+                let start = clips.len();
+                clips.append(&mut track_clips);
+                let end = clips.len();
+                let audible = t.is_audible(any_solo);
+                let gain = if t.gain.is_finite() {
+                    t.gain.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let pan = if t.pan.is_finite() {
+                    t.pan.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                SnapshotTrack {
+                    id: t.id,
+                    effective_gain: if audible { gain } else { 0.0 },
+                    pan,
+                    clip_range: start..end,
+                }
+            })
+            .collect();
 
         let loop_start_sample = project
             .tempo

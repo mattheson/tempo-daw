@@ -326,9 +326,4 @@ impl Project {
     pub fn any_solo(&self) -> bool {
         self.tracks.iter().any(|t| t.soloed)
     }
-
-    pub fn is_track_audible(&self, id: TrackId) -> bool {
-        let any_solo = self.any_solo();
-        self.track(id).is_some_and(|t| t.is_audible(any_solo))
-    }
 }

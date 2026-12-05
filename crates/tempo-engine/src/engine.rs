@@ -79,16 +79,18 @@ impl AudioEngine {
     fn drain_commands(&mut self) {
         self.flush_pending_drop();
 
-        let prev_pos = self.renderer.playhead_samples();
+        let prev_pos = self.renderer.render_pos();
         let was_audible = self.renderer.is_audible();
         let mut did_seek = false;
 
         loop {
-            // Defer popping another SwapSnapshot while an earlier replaced snapshot awaits drop_tx.
-            if self.pending_drop.is_some()
-                && matches!(self.cmd_rx.peek(), Ok(EngineCommand::SwapSnapshot(_)))
-            {
-                break;
+            // While an earlier replaced snapshot awaits `drop_tx`, only pop after positively
+            // seeing a non-snapshot command so a concurrent enqueue cannot overwrite `pending_drop`.
+            if self.pending_drop.is_some() {
+                match self.cmd_rx.peek() {
+                    Ok(EngineCommand::SwapSnapshot(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
             let Ok(cmd) = self.cmd_rx.pop() else {
                 break;
@@ -115,8 +117,15 @@ impl AudioEngine {
             }
         }
 
-        if did_seek && was_audible && self.renderer.playhead_samples() != prev_pos {
-            self.renderer.start_crossfade(prev_pos);
+        if did_seek && was_audible {
+            if self.renderer.is_playing() {
+                if self.renderer.render_pos() != prev_pos {
+                    self.renderer.start_crossfade(prev_pos, false, None);
+                }
+            } else {
+                // Keep pausing fade-out tails on the outgoing position rather than leaking the seek target.
+                self.renderer.restore_render_pos(prev_pos);
+            }
         }
     }
 
@@ -402,5 +411,154 @@ mod tests {
             max_err < 0.005,
             "expected phase-aligned continuous render across 12 splits at 123 BPM, max_err={max_err}"
         );
+    }
+
+    #[test]
+    fn silent_loop_does_not_bleed_clip_starting_at_loop_end() {
+        let sr = 48_000;
+        let mut project = Project::empty(120.0);
+        let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
+
+        // Place a loud clip starting right at beat 1 (loop_end) while loop [0, 1) is empty.
+        let samples = vec![0.8f32; 48_000];
+        let asset = Arc::new(AudioData {
+            sample_rate: sr,
+            channels: vec![samples.clone(), samples.clone()],
+            mono_mix: samples,
+        });
+        let asset_id = project.register_asset(asset);
+        project.add_audio_clip(
+            track_id,
+            "after_loop.wav",
+            asset_id,
+            Tick::from_beats(1.0),
+            Tick::from_beats(2.0),
+        );
+        project.loop_region.start = Tick::ZERO;
+        project.loop_region.end = Tick::from_beats(1.0);
+        project.loop_region.enabled = true;
+
+        let loop_end_sample = project.tempo.tick_to_samples(Tick::from_beats(1.0), sr);
+        let snap = Box::new(ArrangementSnapshot::from_project(&project, sr));
+        let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
+        let (drop_tx, _drop_rx) = RingBuffer::new(16);
+        let telemetry = Arc::new(Telemetry::new());
+        let mut engine = AudioEngine::new(sr, snap, cmd_rx, drop_tx, telemetry);
+
+        cmd_tx
+            .push(EngineCommand::Seek {
+                sample: loop_end_sample - 64,
+                generation: 1,
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Play).unwrap();
+
+        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut max_abs = 0.0f32;
+        for _ in 0..8 {
+            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            for &s in &buf.channel(0)[..MAX_BLOCK_SIZE] {
+                max_abs = max_abs.max(s.abs());
+            }
+        }
+        assert!(
+            max_abs < 1e-6,
+            "expected silent loop with no bleed from clip at loop_end, got max_abs={max_abs}"
+        );
+    }
+
+    #[test]
+    fn seek_and_pause_in_same_block_does_not_leak_target_audio() {
+        let sr = 48_000;
+        let mut project = Project::empty(120.0);
+        let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
+
+        // Silent region at beat 0..2; loud tone at beat 2..4.
+        let samples = vec![0.9f32; 48_000];
+        let asset = Arc::new(AudioData {
+            sample_rate: sr,
+            channels: vec![samples.clone(), samples.clone()],
+            mono_mix: samples,
+        });
+        let asset_id = project.register_asset(asset);
+        project.add_audio_clip(
+            track_id,
+            "later.wav",
+            asset_id,
+            Tick::from_beats(2.0),
+            Tick::from_beats(2.0),
+        );
+
+        let snap = Box::new(ArrangementSnapshot::from_project(&project, sr));
+        let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
+        let (drop_tx, _drop_rx) = RingBuffer::new(16);
+        let telemetry = Arc::new(Telemetry::new());
+        let mut engine = AudioEngine::new(sr, snap, cmd_rx, drop_tx, telemetry);
+
+        // Play inside silence at beat 0 so play_fade ramps up to 1.0.
+        cmd_tx.push(EngineCommand::Play).unwrap();
+        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        for _ in 0..4 {
+            engine.process(&mut buf, MAX_BLOCK_SIZE);
+        }
+
+        // Now Seek onto the loud clip AND Pause in the same block.
+        let loud_sample = project.tempo.tick_to_samples(Tick::from_beats(2.5), sr);
+        cmd_tx
+            .push(EngineCommand::Seek {
+                sample: loud_sample,
+                generation: 1,
+            })
+            .unwrap();
+        cmd_tx.push(EngineCommand::Pause).unwrap();
+
+        let mut max_abs = 0.0f32;
+        for _ in 0..8 {
+            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            for &s in &buf.channel(0)[..MAX_BLOCK_SIZE] {
+                max_abs = max_abs.max(s.abs());
+            }
+        }
+        assert!(
+            max_abs < 1e-6,
+            "Seek+Pause leaked target audio during pause tail: max_abs={max_abs}"
+        );
+        assert_eq!(engine.playhead_samples(), loud_sample);
+    }
+
+    #[test]
+    fn pending_drop_defers_new_snapshots_until_drop_queue_drains() {
+        let sr = 48_000;
+        let project = Project::empty(120.0);
+        let snap0 = Box::new(ArrangementSnapshot::from_project(&project, sr));
+        let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
+        let (drop_tx, mut drop_rx) = RingBuffer::new(1);
+        let telemetry = Arc::new(Telemetry::new());
+        let mut engine = AudioEngine::new(sr, snap0, cmd_rx, drop_tx, telemetry);
+        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+
+        // Push 3 snapshots with drop queue capacity 1: 1 goes to drop_rx, 1 to pending_drop,
+        // and the 3rd must remain queued in cmd_rx rather than dropping on the audio thread.
+        for _ in 0..3 {
+            let s = Box::new(ArrangementSnapshot::from_project(&project, sr));
+            cmd_tx.push(EngineCommand::SwapSnapshot(s)).unwrap();
+        }
+        engine.process(&mut buf, MAX_BLOCK_SIZE);
+        assert!(engine.pending_drop.is_some());
+        assert_eq!(drop_rx.slots(), 1);
+        assert_eq!(engine.cmd_rx.slots(), 1);
+
+        // Drain drop_rx; next process flushes pending_drop and applies the 3rd snapshot into pending_drop.
+        drop(drop_rx.pop().unwrap());
+        engine.process(&mut buf, MAX_BLOCK_SIZE);
+        assert_eq!(engine.cmd_rx.slots(), 0);
+        assert!(engine.pending_drop.is_some());
+        assert_eq!(drop_rx.slots(), 1);
+
+        // Drain drop_rx once more; pending_drop flushes cleanly with zero RT drops.
+        drop(drop_rx.pop().unwrap());
+        engine.process(&mut buf, MAX_BLOCK_SIZE);
+        assert!(engine.pending_drop.is_none());
+        assert_eq!(drop_rx.slots(), 1);
     }
 }
