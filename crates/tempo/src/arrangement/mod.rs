@@ -87,6 +87,16 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         )
         .child(div().fill());
 
+    let pending_imports = app.pending_imports();
+    if pending_imports > 0 {
+        let label = if pending_imports == 1 {
+            "Loading audio...".to_string()
+        } else {
+            format!("Loading {pending_imports} files...")
+        };
+        bar = bar.child(text(label).size(10.5).mono().color(Theme::accent()));
+    }
+
     if let Some(clip) = app.selected_clip.and_then(|id| project.clip(id)) {
         let (sb, sbeat, s16) = clip.start.bar_beat_sixteenth();
         let (eb, ebeat, e16) = clip.end().bar_beat_sixteenth();

@@ -12,6 +12,7 @@ tempo-model = { path = "../tempo-model" }
 wgpu = "30.0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3.1"
 objc2 = "0.6.5"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGColor"] }

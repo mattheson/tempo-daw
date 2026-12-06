@@ -1,11 +1,12 @@
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tempo_engine::{
     ArrangementSnapshot, BounceReport, bounce_snapshot_to_wav, default_bounce_range, linear_to_db,
 };
 use tempo_model::Project;
+
+use crate::jobs::JobRunner;
 
 const BOUNCE_FEEDBACK_SECS: f32 = 3.0;
 
@@ -20,7 +21,6 @@ pub enum BounceStatus {
 
 pub(super) struct BounceJob {
     status: BounceStatus,
-    rx: Option<Receiver<Result<BounceReport, String>>>,
     next_seq: u64,
 }
 
@@ -28,13 +28,12 @@ impl BounceJob {
     pub fn new() -> Self {
         Self {
             status: BounceStatus::Idle,
-            rx: None,
             next_seq: 1,
         }
     }
 
-    /// Launch an offline 24-bit stereo `.wav` bounce on a background thread using `AudioRenderer`.
-    pub fn start(&mut self, project: &Project, sample_rate: u32) -> bool {
+    /// Submit an offline 24-bit stereo `.wav` bounce onto the shared worker pool.
+    pub fn start(&mut self, project: &Project, sample_rate: u32, jobs: &mut JobRunner) -> bool {
         if matches!(self.status, BounceStatus::Running) {
             return false;
         }
@@ -56,87 +55,78 @@ impl BounceJob {
         self.next_seq = self.next_seq.wrapping_add(1);
         let out_path = PathBuf::from("exports").join(format!("tempo-bounce-{ts_ms}-{seq}.wav"));
 
-        let (tx, rx) = mpsc::channel();
-        self.rx = Some(rx);
         self.status = BounceStatus::Running;
-
-        std::thread::spawn(move || {
-            let result = bounce_snapshot_to_wav(&snapshot, start_sample, end_sample, &out_path);
-            let _ = tx.send(result);
+        jobs.submit_bounce(move || {
+            bounce_snapshot_to_wav(&snapshot, start_sample, end_sample, &out_path)
         });
         true
     }
 
-    /// Drain a finished export and expire the transient SAVED/ERR indicator.
-    pub fn poll(&mut self, now: Instant) -> bool {
-        let mut changed = false;
-        if let Some(rx) = &self.rx {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.rx = None;
-                    match result {
-                        Ok(report) => {
-                            let peak_db = linear_to_db(report.peak_linear).max(-120.0);
-                            eprintln!(
-                                "exported {} ({:.2}s, {} Hz 24-bit stereo, peak {:.1} dBFS)",
-                                report.path.display(),
-                                report.duration_seconds(),
-                                report.sample_rate,
-                                peak_db,
-                            );
-                            self.status = BounceStatus::Finished { at: now };
-                        }
-                        Err(err) => {
-                            eprintln!("bounce failed: {err}");
-                            self.status = BounceStatus::Failed { at: now };
-                        }
-                    }
-                    changed = true;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.rx = None;
-                    eprintln!("bounce failed: worker thread exited unexpectedly");
-                    self.status = BounceStatus::Failed { at: now };
-                    changed = true;
-                }
-                Err(TryRecvError::Empty) => {}
+    /// Apply a bounce completion result delivered from the background worker pool.
+    pub fn on_finished(&mut self, result: Result<BounceReport, String>, now: Instant) {
+        match result {
+            Ok(report) => {
+                let peak_db = linear_to_db(report.peak_linear).max(-120.0);
+                eprintln!(
+                    "exported {} ({:.2}s, {} Hz 24-bit stereo, peak {:.1} dBFS)",
+                    report.path.display(),
+                    report.duration_seconds(),
+                    report.sample_rate,
+                    peak_db,
+                );
+                self.status = BounceStatus::Finished { at: now };
+            }
+            Err(err) => {
+                eprintln!("bounce failed: {err}");
+                self.status = BounceStatus::Failed { at: now };
             }
         }
+    }
+
+    /// Expire the transient `Saved` / `Failed` indicator after its display window elapses.
+    pub fn expire_feedback(&mut self, now: Instant) -> bool {
         match self.status {
             BounceStatus::Finished { at } | BounceStatus::Failed { at }
                 if now.duration_since(at).as_secs_f32() >= BOUNCE_FEEDBACK_SECS =>
             {
                 self.status = BounceStatus::Idle;
-                changed = true;
+                true
             }
-            _ => {}
+            _ => false,
         }
-        changed
     }
 
     pub fn status(&self) -> &BounceStatus {
         &self.status
     }
 
-    pub fn is_active(&self) -> bool {
-        !matches!(self.status, BounceStatus::Idle)
+    /// True only while showing the temporary post-export toast (not while running silently on a worker).
+    pub fn has_transient_feedback(&self) -> bool {
+        matches!(
+            self.status,
+            BounceStatus::Finished { .. } | BounceStatus::Failed { .. }
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
-    fn disconnected_worker_recovers_to_failed_instead_of_wedging() {
-        let (tx, rx) = mpsc::channel();
-        drop(tx);
+    fn failed_bounce_result_transitions_to_failed_and_expires() {
         let mut job = BounceJob::new();
-        job.rx = Some(rx);
+        let started = Instant::now();
         job.status = BounceStatus::Running;
+        assert!(!job.has_transient_feedback());
 
-        assert!(job.poll(Instant::now()));
+        job.on_finished(Err("bounce worker panicked".to_string()), started);
         assert!(matches!(job.status(), BounceStatus::Failed { .. }));
-        assert!(job.rx.is_none());
+        assert!(job.has_transient_feedback());
+
+        assert!(job.expire_feedback(started + Duration::from_secs(4)));
+        assert!(matches!(job.status(), BounceStatus::Idle));
+        assert!(!job.has_transient_feedback());
     }
 }

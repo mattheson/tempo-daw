@@ -21,7 +21,7 @@ use objc2_quartz_core::CAMetalLayer;
 
 use crate::gpu::GpuState;
 
-use controller::Controller;
+use controller::{Controller, register_main_controller};
 use delegates::{TempoAppDelegate, TempoWindowDelegate};
 use view::TempoView;
 
@@ -163,6 +163,7 @@ pub fn run() {
         )
     };
     let controller = Rc::new(RefCell::new(Controller::new(gpu)));
+    register_main_controller(&controller);
     app_delegate.set_controller(&controller);
 
     let content_view = window.contentView().expect("NSWindow has a contentView");

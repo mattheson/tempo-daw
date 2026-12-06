@@ -2,18 +2,20 @@ mod bounce;
 mod meters;
 mod undo;
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tempo_engine::AudioHost;
 use tempo_model::{
-    AudioData, AudioSync, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH,
-    Project, Tick,
+    AudioAssetId, AudioData, AudioSync, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE,
+    MIN_CLIP_LENGTH, Project, Tick, TrackId,
 };
 
+use crate::jobs::{DecodedAudioAsset, ImportTarget, JobEvent, JobRunner, WakeFn};
 use crate::ui::{Modifiers, Rect};
 use crate::viewport::Viewport;
+use crate::waveform::{GpuWaveformAsset, WaveformBuilder};
 
 pub use bounce::BounceStatus;
 pub use meters::MeterBallistics;
@@ -86,6 +88,7 @@ pub struct AppState {
     undo: UndoHistory,
     last_scroll_tempo_at: Option<Instant>,
     bounce: BounceJob,
+    jobs: JobRunner,
     active_drag: Option<ActiveDrag>,
 }
 
@@ -124,8 +127,22 @@ impl AppState {
             undo: UndoHistory::default(),
             last_scroll_tempo_at: None,
             bounce: BounceJob::new(),
+            jobs: JobRunner::new(),
             active_drag: None,
         }
+    }
+
+    /// Attach the platform UI wake callback and optional GPU waveform builder for background workers.
+    pub fn configure_background_jobs(
+        &mut self,
+        waker: WakeFn,
+        waveform_builder: Option<WaveformBuilder>,
+    ) {
+        self.jobs.configure(waker, waveform_builder);
+    }
+
+    pub fn pending_imports(&self) -> usize {
+        self.jobs.pending_imports()
     }
 
     /// Read-only view of the project; all mutations flow through `apply(Command)`.
@@ -263,9 +280,62 @@ impl AppState {
     pub fn start_bounce(&mut self) -> bool {
         let sample_rate = self.sample_rate();
         let Self {
-            project, bounce, ..
+            project,
+            bounce,
+            jobs,
+            ..
         } = self;
-        bounce.start(project, sample_rate)
+        bounce.start(project, sample_rate, jobs)
+    }
+
+    /// Drain all completed background jobs (bounces and audio imports).
+    /// Calls `on_gpu_waveform` with any worker-built GPU waveform asset ready to register.
+    pub fn poll_jobs(
+        &mut self,
+        mut on_gpu_waveform: impl FnMut(AudioAssetId, GpuWaveformAsset),
+    ) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        while let Some(event) = self.jobs.try_recv() {
+            changed = true;
+            match event {
+                JobEvent::BounceFinished(result) => {
+                    self.bounce.on_finished(result, now);
+                }
+                JobEvent::AudioImported {
+                    name,
+                    target,
+                    result,
+                } => match result {
+                    Ok(DecodedAudioAsset {
+                        audio,
+                        gpu_waveform,
+                    }) => {
+                        let track_id = self
+                            .project
+                            .track(target.track_id)
+                            .map(|t| t.id)
+                            .or_else(|| self.project.tracks.first().map(|t| t.id));
+                        if let Some(track_id) = track_id {
+                            if let Some(asset_id) = self.insert_decoded_audio_at(
+                                name,
+                                audio,
+                                track_id,
+                                target.start_tick,
+                            ) {
+                                if let Some(gpu_asset) = gpu_waveform {
+                                    on_gpu_waveform(asset_id, gpu_asset);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("failed to load audio file {name}: {err}");
+                    }
+                },
+            }
+        }
+        changed
     }
 
     pub fn is_playing(&self) -> bool {
@@ -280,7 +350,7 @@ impl AppState {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.meters.is_active() || self.bounce.is_active()
+        self.meters.is_active() || self.bounce.has_transient_feedback()
     }
 
     pub fn track_meter(&self, track_idx: usize) -> MeterBallistics {
@@ -454,7 +524,7 @@ impl AppState {
         }
 
         let dt_sec = self.meters.dt_since(now);
-        let _ = self.bounce.poll(now);
+        let _ = self.bounce.expire_feedback(now);
 
         let track_count = self.project.tracks.len();
         let Some(audio) = self.audio.as_mut() else {
@@ -533,44 +603,31 @@ impl AppState {
         had
     }
 
-    pub fn drop_audio_file(
+    /// Queue an audio file for background decoding and GPU waveform mipmap generation.
+    pub fn queue_audio_import(
         &mut self,
-        path: &Path,
-        cursor: Option<(f32, f32)>,
-        timeline_bounds: Option<Rect>,
-    ) -> bool {
-        let audio = match AudioData::decode_file(path) {
-            Ok(data) => Arc::new(data),
-            Err(err) => {
-                eprintln!("failed to load audio file: {err}");
-                return false;
-            }
-        };
-
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("audio")
-            .to_string();
-        self.insert_decoded_audio(name, audio, cursor, timeline_bounds)
-    }
-
-    fn insert_decoded_audio(
-        &mut self,
-        name: String,
-        audio: Arc<AudioData>,
+        path: PathBuf,
         cursor: Option<(f32, f32)>,
         timeline_bounds: Option<Rect>,
     ) -> bool {
         if self.project.tracks.is_empty() {
             return false;
         }
+        let target = self.resolve_import_target(cursor, timeline_bounds);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("audio")
+            .to_string();
+        self.jobs.submit_audio_import(path, name, target);
+        true
+    }
 
-        let duration_ticks = self
-            .project
-            .tempo
-            .seconds_to_tick(audio.duration_seconds())
-            .max(MIN_CLIP_LENGTH);
+    fn resolve_import_target(
+        &self,
+        cursor: Option<(f32, f32)>,
+        timeline_bounds: Option<Rect>,
+    ) -> ImportTarget {
         let (track_idx, start_tick) = match (cursor, timeline_bounds) {
             (Some((cx, cy)), Some(tb)) if tb.contains(cx, cy) => {
                 let row = self
@@ -582,7 +639,24 @@ impl AppState {
             }
             _ => (0, self.cursor.playhead),
         };
-        let track_id = self.project.tracks[track_idx].id;
+        ImportTarget {
+            track_id: self.project.tracks[track_idx].id,
+            start_tick,
+        }
+    }
+
+    fn insert_decoded_audio_at(
+        &mut self,
+        name: String,
+        audio: Arc<AudioData>,
+        track_id: TrackId,
+        start_tick: Tick,
+    ) -> Option<AudioAssetId> {
+        let duration_ticks = self
+            .project
+            .tempo
+            .seconds_to_tick(audio.duration_seconds())
+            .max(MIN_CLIP_LENGTH);
 
         // Capture undo state before registering the asset so Undo drops the imported asset cleanly.
         self.last_scroll_tempo_at = None;
@@ -601,11 +675,27 @@ impl AppState {
             }
             self.audio_dirty = true;
             self.selected_clip = Some(clip_id);
-            true
+            Some(asset_id)
         } else {
             self.project.prune_unused_assets();
-            false
+            None
         }
+    }
+
+    #[cfg(test)]
+    fn insert_decoded_audio(
+        &mut self,
+        name: String,
+        audio: Arc<AudioData>,
+        cursor: Option<(f32, f32)>,
+        timeline_bounds: Option<Rect>,
+    ) -> bool {
+        if self.project.tracks.is_empty() {
+            return false;
+        }
+        let target = self.resolve_import_target(cursor, timeline_bounds);
+        self.insert_decoded_audio_at(name, audio, target.track_id, target.start_tick)
+            .is_some()
     }
 
     pub fn handle_char_key(
@@ -720,5 +810,57 @@ mod tests {
         // Undo restores the clip along with its asset cleanly.
         assert!(app.undo());
         assert!(app.project().asset(asset_id).is_some());
+    }
+
+    #[test]
+    fn queued_audio_import_decodes_on_worker_and_inserts_clip() {
+        let mut app = AppState::demo_offline();
+        let initial_clips = app.project().clips.len();
+
+        // Bounce the demo project to a temporary WAV so we decode a real file via Symphonia.
+        let tmp_wav = std::env::temp_dir().join(format!(
+            "tempo-bg-import-test-{}.wav",
+            std::process::id()
+        ));
+        let snapshot = tempo_engine::ArrangementSnapshot::from_project(app.project(), 48_000);
+        tempo_engine::bounce_snapshot_to_wav(&snapshot, 0, 4800, &tmp_wav)
+            .expect("write test wav");
+
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let woken_clone = Arc::clone(&woken);
+        app.configure_background_jobs(
+            Arc::new(move || {
+                woken_clone.store(true, std::sync::atomic::Ordering::Release);
+            }),
+            None,
+        );
+
+        assert!(app.queue_audio_import(tmp_wav.clone(), None, None));
+        assert_eq!(app.pending_imports(), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut imported = false;
+        while !imported && Instant::now() < deadline {
+            if app.poll_jobs(|_, _| {}) {
+                imported = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_wav);
+
+        assert!(imported);
+        assert!(woken.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(app.pending_imports(), 0);
+        assert_eq!(app.project().clips.len(), initial_clips + 1);
+
+        let clip_id = app.selected_clip.expect("imported clip selected");
+        let asset_id = app.project().clip(clip_id).unwrap().asset_id.unwrap();
+        assert!(app.project().asset(asset_id).is_some());
+
+        // Undoing the background import removes both clip and asset cleanly.
+        assert!(app.undo());
+        assert_eq!(app.project().clips.len(), initial_clips);
+        assert!(app.project().asset(asset_id).is_none());
     }
 }

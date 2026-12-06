@@ -1,6 +1,10 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSCursor, NSEventModifierFlags};
 use objc2_foundation::{NSUserDefaults, ns_string};
@@ -40,10 +44,15 @@ pub(super) struct Controller {
 
 impl Controller {
     pub(super) fn new(gpu: GpuState) -> Self {
+        let mut state = AppState::demo();
+        state.configure_background_jobs(
+            Arc::new(schedule_main_thread_wake),
+            Some(gpu.waveform_builder()),
+        );
         Self {
             gpu,
             interaction: InteractionState::default(),
-            state: AppState::demo(),
+            state,
             last_cursor: CursorHint::Default,
             occluded: false,
             needs_redraw: true,
@@ -112,8 +121,22 @@ impl Controller {
         resized
     }
 
+    fn drain_background_jobs(&mut self) -> bool {
+        let gpu = &mut self.gpu;
+        self.state
+            .poll_jobs(|asset_id, gpu_asset| gpu.insert_waveform_asset(asset_id, gpu_asset))
+    }
+
+    pub(super) fn on_background_events(&mut self) {
+        if self.drain_background_jobs() {
+            self.state.flush_audio_sync();
+            self.request_redraw();
+        }
+    }
+
     pub(super) fn render_frame(&mut self, sync_with_transaction: bool) {
         self.needs_redraw = false;
+        let _ = self.drain_background_jobs();
         self.state.flush_audio_sync();
         self.state.sync_from_audio();
         let outcome = {
@@ -259,16 +282,17 @@ impl Controller {
 
     pub(super) fn on_drop_file(&mut self, path: PathBuf, pos: (f32, f32)) -> bool {
         let timeline_bounds = self.interaction.bounds_of(timeline_id());
-        let loaded = self
+        let queued = self
             .state
-            .drop_audio_file(&path, Some(pos), timeline_bounds);
-        if loaded {
+            .queue_audio_import(path, Some(pos), timeline_bounds);
+        if queued {
             self.request_redraw();
         }
-        loaded
+        queued
     }
 
     pub(super) fn shutdown(&mut self) {
+        clear_main_controller();
         if let Some(link) = self.display_link.take() {
             link.invalidate();
         }
@@ -276,7 +300,42 @@ impl Controller {
     }
 }
 
-pub(super) type SharedController = std::rc::Rc<RefCell<Controller>>;
+pub(super) type SharedController = Rc<RefCell<Controller>>;
+
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static MAIN_CONTROLLER: RefCell<Option<Weak<RefCell<Controller>>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn register_main_controller(controller: &SharedController) {
+    MAIN_CONTROLLER.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::downgrade(controller));
+    });
+}
+
+fn clear_main_controller() {
+    MAIN_CONTROLLER.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn schedule_main_thread_wake() {
+    if !WAKE_PENDING.swap(true, Ordering::AcqRel) {
+        DispatchQueue::main().exec_async(|| {
+            // Clear before draining so any concurrent worker event enqueues a fresh wake.
+            WAKE_PENDING.swap(false, Ordering::AcqRel);
+            let ctrl = MAIN_CONTROLLER.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
+            if let Some(ctrl) = ctrl {
+                if let Ok(mut ctrl) = ctrl.try_borrow_mut() {
+                    ctrl.on_background_events();
+                } else {
+                    schedule_main_thread_wake();
+                }
+            }
+        });
+    }
+}
 
 fn modifiers_empty(m: Modifiers) -> bool {
     !m.shift && !m.alt && !m.command()

@@ -104,7 +104,8 @@ struct AssetMeta {
     levels: [[u32; 4]; 5],
 }
 
-struct GpuWaveformAsset {
+/// Ready-to-bind GPU waveform buffers (PCM, 5-level mip pyramid, metadata, and bind group).
+pub struct GpuWaveformAsset {
     data_ptr: usize,
     _pcm_buf: wgpu::Buffer,
     _mip_buf: wgpu::Buffer,
@@ -112,14 +113,188 @@ struct GpuWaveformAsset {
     bind_group: wgpu::BindGroup,
 }
 
-pub struct WaveformPipeline {
+/// Thread-safe (`Clone + Send + Sync`) GPU handle that uploads mono PCM and dispatches the
+/// 5-level mipmap compute pyramid, usable directly from background worker threads.
+#[derive(Clone)]
+pub struct WaveformBuilder {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
     mip_bgl: wgpu::BindGroupLayout,
     mip0_pipeline: wgpu::ComputePipeline,
     mip_next_pipeline: wgpu::ComputePipeline,
+    asset_bgl: wgpu::BindGroupLayout,
+}
 
+impl WaveformBuilder {
+    fn create_initialized_buffer(
+        device: &wgpu::Device,
+        label: &'static str,
+        usage: wgpu::BufferUsages,
+        bytes: &[u8],
+    ) -> wgpu::Buffer {
+        debug_assert!(bytes.len() % 4 == 0 && !bytes.is_empty());
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.len() as u64,
+            usage,
+            mapped_at_creation: true,
+        });
+        buf.slice(..)
+            .get_mapped_range_mut()
+            .expect("mapped_at_creation buffer is mapped")
+            .copy_from_slice(bytes);
+        buf.unmap();
+        buf
+    }
+
+    /// Upload Level-0 mono PCM and build its 5-level `(min, max, mean_sq, count)` mipmap pyramid on the GPU.
+    pub fn build(&self, data: &Arc<AudioData>) -> GpuWaveformAsset {
+        let data_ptr = Arc::as_ptr(data) as usize;
+        let max_binding_bytes = self.device.limits().max_storage_buffer_binding_size as usize;
+        let max_pcm_samples = (max_binding_bytes / 4).max(1);
+        let fallback_zero = [0.0f32];
+        let pcm_slice: &[f32] = if data.mono_mix.is_empty() {
+            &fallback_zero
+        } else {
+            &data.mono_mix[..data.mono_mix.len().min(max_pcm_samples)]
+        };
+        let pcm_len = pcm_slice.len() as u32;
+
+        let pcm_buf = Self::create_initialized_buffer(
+            &self.device,
+            "waveform_pcm",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(pcm_slice),
+        );
+
+        let mut levels = [[0u32; 4]; 5];
+        let mut total_mip_entries = 0u32;
+        for (k, &stride) in MIP_STRIDES.iter().enumerate() {
+            let len = pcm_len.div_ceil(stride).max(1);
+            levels[k] = [total_mip_entries, len, stride, 0];
+            total_mip_entries += len;
+        }
+
+        let mip_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("waveform_mip"),
+            size: (total_mip_entries as u64) * 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let meta = AssetMeta {
+            info: [pcm_len, 0, 0, 0],
+            levels,
+        };
+        let meta_buf = Self::create_initialized_buffer(
+            &self.device,
+            "waveform_asset_meta",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&meta),
+        );
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("waveform_mip_encoder"),
+            });
+
+        for k in 0..5 {
+            let (src_offset, src_len) = if k == 0 {
+                (0, pcm_len)
+            } else {
+                (levels[k - 1][0], levels[k - 1][1])
+            };
+            let dst_offset = levels[k][0];
+            let dst_len = levels[k][1];
+
+            let params = MipParams {
+                src_offset,
+                src_len,
+                dst_offset,
+                dst_len,
+            };
+            let param_buf = Self::create_initialized_buffer(
+                &self.device,
+                "waveform_mip_params",
+                wgpu::BufferUsages::UNIFORM,
+                bytemuck::bytes_of(&params),
+            );
+
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("waveform_mip_bg"),
+                layout: &self.mip_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: param_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: pcm_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: mip_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            // 2D workgroup dispatch stays within the 65,535 per-dimension limit for long stems.
+            let total_wg = dst_len.div_ceil(64);
+            let wg_x = total_wg.min(MAX_WG_PER_DIM);
+            let wg_y = total_wg.div_ceil(wg_x);
+
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("waveform_mip_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(if k == 0 {
+                    &self.mip0_pipeline
+                } else {
+                    &self.mip_next_pipeline
+                });
+                cpass.set_bind_group(0, &bg, &[]);
+                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+        }
+
+        self.queue.submit([encoder.finish()]);
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("waveform_asset_bg"),
+            layout: &self.asset_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: meta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pcm_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: mip_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        GpuWaveformAsset {
+            data_ptr,
+            _pcm_buf: pcm_buf,
+            _mip_buf: mip_buf,
+            _meta_buf: meta_buf,
+            bind_group,
+        }
+    }
+}
+
+pub struct WaveformPipeline {
+    builder: WaveformBuilder,
     render_pipeline: wgpu::RenderPipeline,
     global_bgl: wgpu::BindGroupLayout,
-    asset_bgl: wgpu::BindGroupLayout,
     instances: InstanceBuffer<WaveformInstance>,
     global_bg: wgpu::BindGroup,
 
@@ -131,6 +306,7 @@ impl WaveformPipeline {
 
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         uniform_buf: &wgpu::Buffer,
     ) -> Self {
@@ -303,17 +479,32 @@ impl WaveformPipeline {
             cache: None,
         });
 
-        Self {
+        let builder = WaveformBuilder {
+            device: device.clone(),
+            queue: queue.clone(),
             mip_bgl,
             mip0_pipeline,
             mip_next_pipeline,
+            asset_bgl,
+        };
+
+        Self {
+            builder,
             render_pipeline,
             global_bgl,
-            asset_bgl,
             instances,
             global_bg,
             assets: HashMap::new(),
         }
+    }
+
+    pub fn builder(&self) -> WaveformBuilder {
+        self.builder.clone()
+    }
+
+    /// Register a prebuilt GPU waveform asset produced on a background worker thread.
+    pub fn insert_asset(&mut self, asset_id: AudioAssetId, asset: GpuWaveformAsset) {
+        self.assets.insert(asset_id, asset);
     }
 
     fn create_global_bind_group(
@@ -343,14 +534,8 @@ impl WaveformPipeline {
         self.assets.retain(|&id, _| keep(id));
     }
 
-    /// Upload Level-0 PCM and build its 5-level (min, max, mean_sq, count) mipmap pyramid on the GPU once per asset.
-    fn ensure_asset(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        asset_id: AudioAssetId,
-        data: &Arc<AudioData>,
-    ) {
+    /// Ensure GPU buffers exist for `asset_id`, building lazily on first draw when not prebuilt.
+    fn ensure_asset(&mut self, asset_id: AudioAssetId, data: &Arc<AudioData>) {
         let data_ptr = Arc::as_ptr(data) as usize;
         if self
             .assets
@@ -359,149 +544,8 @@ impl WaveformPipeline {
         {
             return;
         }
-
-        let max_binding_bytes = device.limits().max_storage_buffer_binding_size as usize;
-        let max_pcm_samples = (max_binding_bytes / 4).max(1);
-        let fallback_zero = [0.0f32];
-        let pcm_slice: &[f32] = if data.mono_mix.is_empty() {
-            &fallback_zero
-        } else {
-            &data.mono_mix[..data.mono_mix.len().min(max_pcm_samples)]
-        };
-        let pcm_len = pcm_slice.len() as u32;
-
-        let pcm_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("waveform_pcm"),
-            size: (pcm_len as u64) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&pcm_buf, 0, bytemuck::cast_slice(pcm_slice));
-
-        let mut levels = [[0u32; 4]; 5];
-        let mut total_mip_entries = 0u32;
-        for (k, &stride) in MIP_STRIDES.iter().enumerate() {
-            let len = pcm_len.div_ceil(stride).max(1);
-            levels[k] = [total_mip_entries, len, stride, 0];
-            total_mip_entries += len;
-        }
-
-        let mip_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("waveform_mip"),
-            size: (total_mip_entries as u64) * 16,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-
-        let meta = AssetMeta {
-            info: [pcm_len, 0, 0, 0],
-            levels,
-        };
-        let meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("waveform_asset_meta"),
-            size: std::mem::size_of::<AssetMeta>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&meta_buf, 0, bytemuck::bytes_of(&meta));
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("waveform_mip_encoder"),
-        });
-
-        for k in 0..5 {
-            let (src_offset, src_len) = if k == 0 {
-                (0, pcm_len)
-            } else {
-                (levels[k - 1][0], levels[k - 1][1])
-            };
-            let dst_offset = levels[k][0];
-            let dst_len = levels[k][1];
-
-            let params = MipParams {
-                src_offset,
-                src_len,
-                dst_offset,
-                dst_len,
-            };
-            let param_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("waveform_mip_params"),
-                size: std::mem::size_of::<MipParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&param_buf, 0, bytemuck::bytes_of(&params));
-
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("waveform_mip_bg"),
-                layout: &self.mip_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: param_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: pcm_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: mip_buf.as_entire_binding(),
-                    },
-                ],
-            });
-
-            // 2D workgroup dispatch stays within the 65,535 per-dimension limit for long stems.
-            let total_wg = dst_len.div_ceil(64);
-            let wg_x = total_wg.min(MAX_WG_PER_DIM);
-            let wg_y = total_wg.div_ceil(wg_x);
-
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("waveform_mip_pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(if k == 0 {
-                    &self.mip0_pipeline
-                } else {
-                    &self.mip_next_pipeline
-                });
-                cpass.set_bind_group(0, &bg, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-        }
-
-        queue.submit([encoder.finish()]);
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("waveform_asset_bg"),
-            layout: &self.asset_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: meta_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: pcm_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: mip_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        self.assets.insert(
-            asset_id,
-            GpuWaveformAsset {
-                data_ptr,
-                _pcm_buf: pcm_buf,
-                _mip_buf: mip_buf,
-                _meta_buf: meta_buf,
-                bind_group,
-            },
-        );
+        let asset = self.builder.build(data);
+        self.assets.insert(asset_id, asset);
     }
 
     pub fn upload_batch(
@@ -516,7 +560,7 @@ impl WaveformPipeline {
         }
 
         for (id, data) in batch.referenced_assets() {
-            self.ensure_asset(device, queue, *id, data);
+            self.ensure_asset(*id, data);
         }
 
         if self.instances.upload(device, queue, batch.instances()) {

@@ -1,6 +1,7 @@
 mod app;
 mod arrangement;
 mod gpu;
+mod jobs;
 #[cfg(target_os = "macos")]
 mod macos;
 mod png;
