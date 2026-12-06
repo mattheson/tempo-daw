@@ -26,7 +26,6 @@ pub struct SnapshotClip {
 /// Immutable, RT-safe snapshot of a `Project` compiled on the control thread and swapped onto the audio thread.
 #[derive(Clone, Debug)]
 pub struct ArrangementSnapshot {
-    pub bpm: f64,
     pub sample_rate: u32,
     pub loop_start_sample: u64,
     pub loop_end_sample: u64,
@@ -121,7 +120,6 @@ impl ArrangementSnapshot {
             .tick_to_samples(project.loop_region.end, engine_sample_rate);
 
         Self {
-            bpm: project.tempo.bpm,
             sample_rate: engine_sample_rate,
             loop_start_sample,
             loop_end_sample,

@@ -4,26 +4,28 @@ use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use rtrb::{Consumer, Producer, RingBuffer};
-use tempo_dsp::{AudioBuffer, MAX_BLOCK_SIZE};
+use rtrb::{Producer, RingBuffer};
+use tempo_dsp::{MAX_BLOCK_SIZE, StereoBuffer};
 use tempo_model::{LoopRegion, Project, TempoMap, Tick};
 
 use crate::engine::{AudioEngine, EngineCommand};
+use crate::gc::{Collector, GcHandle, RtBox};
 use crate::snapshot::ArrangementSnapshot;
 use crate::telemetry::Telemetry;
 
 const CMD_QUEUE_CAP: usize = 64;
-const DROP_QUEUE_CAP: usize = 64;
 /// Cap playhead extrapolation between audio callbacks to prevent runaway on audio stalls.
 const MAX_EXTRAPOLATION_SEC: f64 = 0.03;
 
-/// Control-thread handle owning the live `cpal::Stream` and lock-free queues to `AudioEngine`.
+/// Control-thread handle owning the live `cpal::Stream`, lock-free command queue, and RT garbage collector.
 pub struct AudioHost {
+    // Field order matters: `_stream` must drop before `collector` so the audio callback stops before GC closes.
     _stream: Stream,
+    collector: Collector,
+    gc_handle: GcHandle,
     sample_rate: u32,
     start_instant: Instant,
     cmd_tx: Producer<EngineCommand>,
-    drop_rx: Consumer<Box<ArrangementSnapshot>>,
     telemetry: Arc<Telemetry>,
     playing: bool,
     seek_gen: u64,
@@ -47,19 +49,22 @@ impl AudioHost {
         let config: StreamConfig = supported.into();
 
         let (cmd_tx, cmd_rx) = RingBuffer::new(CMD_QUEUE_CAP);
-        let (drop_tx, drop_rx) = RingBuffer::new(DROP_QUEUE_CAP);
+        let collector = Collector::new();
+        let gc_handle = collector.handle();
         let telemetry = Arc::new(Telemetry::new());
         let start_instant = Instant::now();
 
-        let initial_snap = Box::new(ArrangementSnapshot::from_project(project, sample_rate));
+        let initial_snap = RtBox::new(
+            &gc_handle,
+            ArrangementSnapshot::from_project(project, sample_rate),
+        );
         let mut engine = AudioEngine::new(
             sample_rate,
             initial_snap,
             cmd_rx,
-            drop_tx,
             Arc::clone(&telemetry),
         );
-        let mut scratch = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut scratch = StereoBuffer::new();
         let cb_telemetry = Arc::clone(&telemetry);
 
         let err_fn = |err| {
@@ -78,7 +83,7 @@ impl AudioHost {
                         data,
                         0.0,
                         out_channels,
-                        AudioBuffer::write_interleaved,
+                        StereoBuffer::write_interleaved,
                     );
                 },
                 err_fn,
@@ -95,7 +100,7 @@ impl AudioHost {
                         data,
                         0,
                         out_channels,
-                        AudioBuffer::write_interleaved_i16,
+                        StereoBuffer::write_interleaved_i16,
                     );
                 },
                 err_fn,
@@ -113,16 +118,21 @@ impl AudioHost {
 
         Ok(Self {
             _stream: stream,
+            collector,
+            gc_handle,
             sample_rate,
             start_instant,
             cmd_tx,
-            drop_rx,
             telemetry,
             playing: false,
             seek_gen: 0,
             last_seek_sample: 0,
             last_interpolated_samples: 0.0,
         })
+    }
+
+    pub fn gc_handle(&self) -> GcHandle {
+        self.gc_handle.clone()
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -221,19 +231,22 @@ impl AudioHost {
         tempo.seconds_to_tick(samples_f / self.sample_rate.max(1) as f64)
     }
 
-    /// Reclaim replaced snapshots on the control thread so the audio thread never frees heap memory.
-    pub fn drain_drops(&mut self) {
-        while let Ok(_old_snapshot) = self.drop_rx.pop() {}
+    /// Free all retired RT allocations (`RtBox`/`RtArc`) on the control thread.
+    pub fn collect_garbage(&mut self) {
+        self.collector.collect();
     }
 
     /// Compile a fresh `ArrangementSnapshot` from `project` and swap it onto the audio thread.
     /// Returns `false` if the command queue is momentarily full so the caller can retry next frame.
     pub fn sync_project(&mut self, project: &Project) -> bool {
-        self.drain_drops();
+        self.collect_garbage();
         if self.cmd_tx.is_full() {
             return false;
         }
-        let snap = Box::new(ArrangementSnapshot::from_project(project, self.sample_rate));
+        let snap = RtBox::new(
+            &self.gc_handle,
+            ArrangementSnapshot::from_project(project, self.sample_rate),
+        );
         self.cmd_tx.push(EngineCommand::SwapSnapshot(snap)).is_ok()
     }
 }
@@ -242,12 +255,12 @@ impl AudioHost {
 fn run_audio_callback<T: Copy>(
     telemetry: &Telemetry,
     engine: &mut AudioEngine,
-    scratch: &mut AudioBuffer,
+    scratch: &mut StereoBuffer,
     start_instant: Instant,
     data: &mut [T],
     silence: T,
     out_channels: usize,
-    write_interleaved: fn(&AudioBuffer, usize, &mut [T], usize),
+    write_interleaved: fn(&StereoBuffer, usize, &mut [T], usize),
 ) {
     // Latch permanent silent fail-safe after any panic so unwound engine state is never re-entered.
     if telemetry.faulted() || out_channels == 0 {

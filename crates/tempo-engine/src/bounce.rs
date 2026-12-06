@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use tempo_dsp::{AudioBuffer, MAX_BLOCK_SIZE};
+use tempo_dsp::{StereoBuffer, MAX_BLOCK_SIZE};
 use tempo_model::{Project, Tick};
 
 use crate::renderer::AudioRenderer;
@@ -91,7 +91,7 @@ pub fn bounce_snapshot_to_wav(
         let mut renderer = AudioRenderer::new(sample_rate, snapshot);
         renderer.start_offline(start_sample);
 
-        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut buf = StereoBuffer::new();
         let mut remaining = total_frames;
         let mut peak_linear = 0.0f32;
         let mut pcm_chunk = [0u8; MAX_BLOCK_SIZE * 6];
@@ -100,8 +100,8 @@ pub fn bounce_snapshot_to_wav(
             let frames = (remaining as usize).min(MAX_BLOCK_SIZE);
             renderer.render_block(snapshot, &mut buf, frames, None);
 
-            let left = buf.channel(0);
-            let right = buf.channel(1);
+            let left = buf.left();
+            let right = buf.right();
             for i in 0..frames {
                 let l = left[i].clamp(-1.0, 1.0);
                 let r = right[i].clamp(-1.0, 1.0);

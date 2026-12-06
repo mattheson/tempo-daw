@@ -436,7 +436,7 @@ impl AppState {
                 return;
             }
         } else {
-            audio.drain_drops();
+            audio.collect_garbage();
         }
         if self.audio_seek_dirty && audio.seek_tick(self.cursor.playhead, &self.project.tempo) {
             self.audio_seek_dirty = false;

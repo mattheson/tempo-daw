@@ -1,4 +1,4 @@
-use tempo_dsp::{AudioBuffer, MAX_BLOCK_SIZE, Sanitizer, Smoother, clip_edge_fade};
+use tempo_dsp::{StereoBuffer, MAX_BLOCK_SIZE, Smoother, clip_edge_fade, sanitize_slice};
 use tempo_model::TrackId;
 
 use crate::snapshot::{ArrangementSnapshot, SnapshotClip};
@@ -35,23 +35,21 @@ struct TrackMixBlock<'a> {
 
 /// Pure, zero-alloc, pull-based audio renderer shared by realtime playback, unit tests, and offline bounce.
 pub struct AudioRenderer {
-    sample_rate: u32,
     transport: Transport,
     /// Slots kept aligned 1:1 with `snapshot.tracks[0..active_slot_count]` by `sync_snapshot`.
     track_slots: Vec<TrackSmootherSlot>,
     scratch_slots: Vec<TrackSmootherSlot>,
     active_slot_count: usize,
-    track_gain_block: Vec<f32>,
-    track_pan_l_block: Vec<f32>,
-    track_pan_r_block: Vec<f32>,
-    xfade_gain_block: Vec<f32>,
-    track_buf: AudioBuffer,
-    xfade_buf: AudioBuffer,
+    track_gain_block: [f32; MAX_BLOCK_SIZE],
+    track_pan_l_block: [f32; MAX_BLOCK_SIZE],
+    track_pan_r_block: [f32; MAX_BLOCK_SIZE],
+    xfade_gain_block: [f32; MAX_BLOCK_SIZE],
+    track_buf: StereoBuffer,
+    xfade_buf: StereoBuffer,
     play_fade: Smoother,
     seek_xfade: Option<SeekCrossfade>,
     seek_xfade_frames: usize,
     clip_fade_frames: u64,
-    sanitizer: Sanitizer,
 }
 
 impl AudioRenderer {
@@ -86,27 +84,21 @@ impl AudioRenderer {
         let clip_fade_frames = ((CLIP_FADE_MS * 0.001 * sr).round() as u64).max(1);
 
         Self {
-            sample_rate,
             transport,
             track_slots,
             scratch_slots,
             active_slot_count,
-            track_gain_block: vec![0.0; MAX_BLOCK_SIZE],
-            track_pan_l_block: vec![0.0; MAX_BLOCK_SIZE],
-            track_pan_r_block: vec![0.0; MAX_BLOCK_SIZE],
-            xfade_gain_block: vec![0.0; MAX_BLOCK_SIZE],
-            track_buf: AudioBuffer::stereo(MAX_BLOCK_SIZE),
-            xfade_buf: AudioBuffer::stereo(MAX_BLOCK_SIZE),
+            track_gain_block: [0.0; MAX_BLOCK_SIZE],
+            track_pan_l_block: [0.0; MAX_BLOCK_SIZE],
+            track_pan_r_block: [0.0; MAX_BLOCK_SIZE],
+            xfade_gain_block: [0.0; MAX_BLOCK_SIZE],
+            track_buf: StereoBuffer::new(),
+            xfade_buf: StereoBuffer::new(),
             play_fade: Smoother::new(sr, PLAY_FADE_MS, 0.0),
             seek_xfade: None,
             seek_xfade_frames,
             clip_fade_frames,
-            sanitizer: Sanitizer::new(2, sr),
         }
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
     }
 
     pub fn playhead_samples(&self) -> u64 {
@@ -188,7 +180,7 @@ impl AudioRenderer {
         );
         let snap_now = !self.is_audible();
         let prev_count = self.active_slot_count;
-        self.scratch_slots[..prev_count].copy_from_slice(&self.track_slots[..prev_count]);
+        std::mem::swap(&mut self.track_slots, &mut self.scratch_slots);
 
         let next_count = snapshot.tracks.len().min(self.track_slots.len());
         for (i, track) in snapshot.tracks.iter().take(next_count).enumerate() {
@@ -212,11 +204,6 @@ impl AudioRenderer {
                 slot.pan.reset(track.pan);
             }
         }
-        for slot in &mut self.track_slots[next_count..prev_count] {
-            slot.track_id = None;
-            slot.gain.reset(0.0);
-            slot.pan.reset(0.0);
-        }
         self.active_slot_count = next_count;
     }
 
@@ -224,11 +211,11 @@ impl AudioRenderer {
     pub fn render_block(
         &mut self,
         snapshot: &ArrangementSnapshot,
-        out: &mut AudioBuffer,
+        out: &mut StereoBuffer,
         frames: usize,
         telemetry: Option<&Telemetry>,
     ) {
-        let frames = frames.min(out.max_frames()).min(MAX_BLOCK_SIZE);
+        let frames = frames.min(MAX_BLOCK_SIZE);
         out.clear(frames);
 
         if frames == 0 {
@@ -247,13 +234,7 @@ impl AudioRenderer {
                 slot.gain.reset(track.effective_gain);
                 slot.pan.reset(track.pan);
             }
-            let (out_l, out_r) = out.stereo_mut(frames);
-            let rep_l = self.sanitizer.process_channel(0, out_l);
-            let rep_r = self.sanitizer.process_channel(1, out_r);
             if let Some(tel) = telemetry {
-                if rep_l.clipped || rep_r.clipped {
-                    tel.set_clipped();
-                }
                 tel.record_master_meter(0.0, 0.0, 0.0, 0.0);
             }
             return;
@@ -312,10 +293,10 @@ impl AudioRenderer {
         }
 
         let (out_l, out_r) = out.stereo_mut(frames);
-        let rep_l = self.sanitizer.process_channel(0, out_l);
-        let rep_r = self.sanitizer.process_channel(1, out_r);
+        let clipped_l = sanitize_slice(out_l);
+        let clipped_r = sanitize_slice(out_r);
         if let Some(tel) = telemetry {
-            if rep_l.clipped || rep_r.clipped {
+            if clipped_l || clipped_r {
                 tel.set_clipped();
             }
             let (pk_l, pk_r, rms_l, rms_r) = measure_stereo_block(out_l, out_r, frames);
@@ -329,7 +310,7 @@ impl AudioRenderer {
         slice_start: u64,
         out_offset: usize,
         slice_frames: usize,
-        out: &mut AudioBuffer,
+        out: &mut StereoBuffer,
         telemetry: Option<&Telemetry>,
     ) {
         if slice_frames == 0 {
@@ -447,8 +428,8 @@ impl AudioRenderer {
             if xfade_frames > 0 {
                 let (tr_l, tr_r) = self.track_buf.stereo_mut(xfade_frames);
                 if track_has_old {
-                    let old_l = self.xfade_buf.channel(0);
-                    let old_r = self.xfade_buf.channel(1);
+                    let old_l = self.xfade_buf.left();
+                    let old_r = self.xfade_buf.right();
                     for i in 0..xfade_frames {
                         let fade_in = self.xfade_gain_block[i];
                         let fade_out = 1.0 - fade_in;
@@ -464,8 +445,8 @@ impl AudioRenderer {
                 }
             }
 
-            let tr_l = self.track_buf.channel(0);
-            let tr_r = self.track_buf.channel(1);
+            let tr_l = self.track_buf.left();
+            let tr_r = self.track_buf.right();
             if let Some(tel) = telemetry {
                 let fade_scale = self.play_fade.current();
                 let (pk_l, pk_r, rms_l, rms_r) = measure_stereo_block(tr_l, tr_r, slice_frames);
@@ -527,7 +508,7 @@ fn mix_clip_into_stereo(
     slice_frames: usize,
     mix: &TrackMixBlock<'_>,
     clip_fade_frames: u64,
-    out: &mut AudioBuffer,
+    out: &mut StereoBuffer,
 ) {
     let slice_end = slice_start + slice_frames as u64;
     let overlap_start = clip.start_sample.max(slice_start);

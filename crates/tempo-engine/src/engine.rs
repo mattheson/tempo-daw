@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use rtrb::{Consumer, Producer};
-use tempo_dsp::AudioBuffer;
+use rtrb::Consumer;
+use tempo_dsp::StereoBuffer;
 
+use crate::gc::RtBox;
 use crate::renderer::AudioRenderer;
 use crate::snapshot::ArrangementSnapshot;
 use crate::telemetry::{Telemetry, TransportTelemetry};
@@ -12,45 +13,35 @@ pub enum EngineCommand {
     Play,
     Pause,
     Seek { sample: u64, generation: u64 },
-    SwapSnapshot(Box<ArrangementSnapshot>),
+    SwapSnapshot(RtBox<ArrangementSnapshot>),
 }
 
-/// Realtime wrapper binding `AudioRenderer` to lock-free command, drop, and telemetry channels.
-/// Never allocates, locks, or drops heap memory during `process()`.
+/// Realtime wrapper binding `AudioRenderer` to lock-free command and telemetry channels.
+/// Never allocates, locks, or frees heap memory during `process()` (retired `RtBox`es defer to `Collector`).
 pub struct AudioEngine {
     renderer: AudioRenderer,
-    snapshot: Box<ArrangementSnapshot>,
-    /// Deferred slot holding a replaced snapshot if `drop_tx` was momentarily full.
-    pending_drop: Option<Box<ArrangementSnapshot>>,
+    snapshot: RtBox<ArrangementSnapshot>,
     applied_seek_gen: u64,
 
     cmd_rx: Consumer<EngineCommand>,
-    drop_tx: Producer<Box<ArrangementSnapshot>>,
     telemetry: Arc<Telemetry>,
 }
 
 impl AudioEngine {
     pub fn new(
         sample_rate: u32,
-        initial_snapshot: Box<ArrangementSnapshot>,
+        initial_snapshot: RtBox<ArrangementSnapshot>,
         cmd_rx: Consumer<EngineCommand>,
-        drop_tx: Producer<Box<ArrangementSnapshot>>,
         telemetry: Arc<Telemetry>,
     ) -> Self {
         let renderer = AudioRenderer::new(sample_rate, &initial_snapshot);
         Self {
             renderer,
             snapshot: initial_snapshot,
-            pending_drop: None,
             applied_seek_gen: 0,
             cmd_rx,
-            drop_tx,
             telemetry,
         }
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        self.renderer.sample_rate()
     }
 
     pub fn playhead_samples(&self) -> u64 {
@@ -67,34 +58,12 @@ impl AudioEngine {
         });
     }
 
-    fn flush_pending_drop(&mut self) {
-        if let Some(old) = self.pending_drop.take() {
-            if let Err(rtrb::PushError::Full(returned)) = self.drop_tx.push(old) {
-                // Keep in RT-owned slot rather than freeing heap memory on the audio thread.
-                self.pending_drop = Some(returned);
-            }
-        }
-    }
-
     fn drain_commands(&mut self) {
-        self.flush_pending_drop();
-
         let prev_pos = self.renderer.render_pos();
         let was_audible = self.renderer.is_audible();
         let mut did_seek = false;
 
-        loop {
-            // While an earlier replaced snapshot awaits `drop_tx`, only pop after positively
-            // seeing a non-snapshot command so a concurrent enqueue cannot overwrite `pending_drop`.
-            if self.pending_drop.is_some() {
-                match self.cmd_rx.peek() {
-                    Ok(EngineCommand::SwapSnapshot(_)) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-            let Ok(cmd) = self.cmd_rx.pop() else {
-                break;
-            };
+        while let Ok(cmd) = self.cmd_rx.pop() {
             match cmd {
                 EngineCommand::Play => {
                     self.renderer.play();
@@ -109,10 +78,8 @@ impl AudioEngine {
                 }
                 EngineCommand::SwapSnapshot(new_snap) => {
                     self.renderer.sync_snapshot(&new_snap);
-                    let old = std::mem::replace(&mut self.snapshot, new_snap);
-                    if let Err(rtrb::PushError::Full(returned)) = self.drop_tx.push(old) {
-                        self.pending_drop = Some(returned);
-                    }
+                    // Replacing `self.snapshot` drops the old `RtBox` onto the lock-free GC stack.
+                    self.snapshot = new_snap;
                 }
             }
         }
@@ -130,7 +97,7 @@ impl AudioEngine {
     }
 
     /// Render up to `MAX_BLOCK_SIZE` planar stereo frames into `out`.
-    pub fn process(&mut self, out: &mut AudioBuffer, frames: usize) {
+    pub fn process(&mut self, out: &mut StereoBuffer, frames: usize) {
         self.drain_commands();
         self.renderer
             .render_block(&self.snapshot, out, frames, Some(&self.telemetry));
@@ -160,19 +127,20 @@ mod tests {
         let len = project.tempo.samples_to_tick(1000, sr);
         project.add_audio_clip(track_id, "test", asset_id, start, len);
 
-        let snap = Box::new(ArrangementSnapshot::from_project(&project, sr));
+        let mut collector = crate::gc::Collector::new();
+        let gc = collector.handle();
+        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
-        let (drop_tx, _drop_rx) = RingBuffer::new(16);
         let telemetry = Arc::new(Telemetry::new());
 
-        let mut engine = AudioEngine::new(sr, snap, cmd_rx, drop_tx, telemetry);
+        let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
         cmd_tx.push(EngineCommand::Play).unwrap();
 
-        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut buf = StereoBuffer::new();
         engine.process(&mut buf, 128);
 
-        assert!(buf.channel(0)[..64].iter().all(|&s| s.abs() < 1e-6));
-        assert!(buf.channel(0)[100..128].iter().any(|&s| s > 0.01));
+        assert!(buf.left()[..64].iter().all(|&s| s.abs() < 1e-6));
+        assert!(buf.left()[100..128].iter().any(|&s| s > 0.01));
         assert_eq!(engine.playhead_samples(), 128);
 
         cmd_tx
@@ -184,6 +152,7 @@ mod tests {
         cmd_tx.push(EngineCommand::Pause).unwrap();
         engine.process(&mut buf, 128);
         assert_eq!(engine.playhead_samples(), 0);
+        let _ = collector.collect();
     }
 
     #[test]
@@ -204,19 +173,20 @@ mod tests {
         let len = project.tempo.samples_to_tick(sr as u64, sr);
         project.add_audio_clip(track_id, "sine", asset_id, Tick::ZERO, len);
 
-        let snap = Box::new(ArrangementSnapshot::from_project(&project, sr));
+        let _collector = crate::gc::Collector::new();
+        let gc = _collector.handle();
+        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
-        let (drop_tx, _drop_rx) = RingBuffer::new(16);
         let telemetry = Arc::new(Telemetry::new());
 
-        let mut engine = AudioEngine::new(sr, snap, cmd_rx, drop_tx, telemetry);
+        let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
         cmd_tx.push(EngineCommand::Play).unwrap();
 
-        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut buf = StereoBuffer::new();
         for _ in 0..8 {
             engine.process(&mut buf, 128);
         }
-        let last_before_seek = buf.channel(0)[127];
+        let last_before_seek = buf.left()[127];
 
         cmd_tx
             .push(EngineCommand::Seek {
@@ -227,7 +197,7 @@ mod tests {
         engine.process(&mut buf, 128);
 
         let mut prev = last_before_seek;
-        for &s in &buf.channel(0)[..128] {
+        for &s in &buf.left()[..128] {
             assert!(
                 (s - prev).abs() < 0.03,
                 "discontinuity across seek: prev={prev}, curr={s}"
@@ -259,9 +229,9 @@ mod tests {
         renderer.sync_snapshot(&snap1);
 
         renderer.play();
-        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut buf = StereoBuffer::new();
         renderer.render_block(&snap1, &mut buf, 128, None);
-        assert!(buf.channel(0)[..128].iter().all(|&s| s.abs() < 1e-6));
+        assert!(buf.left()[..128].iter().all(|&s| s.abs() < 1e-6));
     }
 
     #[test]
@@ -293,12 +263,12 @@ mod tests {
         renderer.seek(6_000);
         renderer.play();
 
-        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut buf = StereoBuffer::new();
         let mut prev = 0.0f32;
         // Render 12 blocks (1,536 samples) so playback crosses sample 7,000 and wraps back to 2,000.
         for block_idx in 0..12 {
             renderer.render_block(&snap, &mut buf, 128, None);
-            for &s in &buf.channel(0)[..128] {
+            for &s in &buf.left()[..128] {
                 if block_idx >= 5 {
                     assert!(
                         (s - prev).abs() < 0.03,
@@ -360,12 +330,12 @@ mod tests {
             let snap = ArrangementSnapshot::from_project(project, sr);
             let mut renderer = AudioRenderer::new(sr, &snap);
             renderer.start_offline(start_sample);
-            let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+            let mut buf = StereoBuffer::new();
             let mut out = Vec::with_capacity(frames);
             while out.len() < frames {
                 let n = MAX_BLOCK_SIZE.min(frames - out.len());
                 renderer.render_block(&snap, &mut buf, n, None);
-                out.extend_from_slice(&buf.channel(0)[..n]);
+                out.extend_from_slice(&buf.left()[..n]);
             }
             out
         };
@@ -439,11 +409,12 @@ mod tests {
         project.loop_region.enabled = true;
 
         let loop_end_sample = project.tempo.tick_to_samples(Tick::from_beats(1.0), sr);
-        let snap = Box::new(ArrangementSnapshot::from_project(&project, sr));
+        let _collector = crate::gc::Collector::new();
+        let gc = _collector.handle();
+        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
-        let (drop_tx, _drop_rx) = RingBuffer::new(16);
         let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, snap, cmd_rx, drop_tx, telemetry);
+        let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
 
         cmd_tx
             .push(EngineCommand::Seek {
@@ -453,11 +424,11 @@ mod tests {
             .unwrap();
         cmd_tx.push(EngineCommand::Play).unwrap();
 
-        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut buf = StereoBuffer::new();
         let mut max_abs = 0.0f32;
         for _ in 0..8 {
             engine.process(&mut buf, MAX_BLOCK_SIZE);
-            for &s in &buf.channel(0)[..MAX_BLOCK_SIZE] {
+            for &s in &buf.left()[..MAX_BLOCK_SIZE] {
                 max_abs = max_abs.max(s.abs());
             }
         }
@@ -489,15 +460,16 @@ mod tests {
             Tick::from_beats(2.0),
         );
 
-        let snap = Box::new(ArrangementSnapshot::from_project(&project, sr));
+        let _collector = crate::gc::Collector::new();
+        let gc = _collector.handle();
+        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
-        let (drop_tx, _drop_rx) = RingBuffer::new(16);
         let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, snap, cmd_rx, drop_tx, telemetry);
+        let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
 
         // Play inside silence at beat 0 so play_fade ramps up to 1.0.
         cmd_tx.push(EngineCommand::Play).unwrap();
-        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut buf = StereoBuffer::new();
         for _ in 0..4 {
             engine.process(&mut buf, MAX_BLOCK_SIZE);
         }
@@ -515,7 +487,7 @@ mod tests {
         let mut max_abs = 0.0f32;
         for _ in 0..8 {
             engine.process(&mut buf, MAX_BLOCK_SIZE);
-            for &s in &buf.channel(0)[..MAX_BLOCK_SIZE] {
+            for &s in &buf.left()[..MAX_BLOCK_SIZE] {
                 max_abs = max_abs.max(s.abs());
             }
         }
@@ -527,38 +499,28 @@ mod tests {
     }
 
     #[test]
-    fn pending_drop_defers_new_snapshots_until_drop_queue_drains() {
+    fn swap_snapshot_defers_old_snapshots_to_gc_without_backpressure() {
         let sr = 48_000;
         let project = Project::empty(120.0);
-        let snap0 = Box::new(ArrangementSnapshot::from_project(&project, sr));
-        let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
-        let (drop_tx, mut drop_rx) = RingBuffer::new(1);
+        let mut collector = crate::gc::Collector::new();
+        let gc = collector.handle();
+        let snap0 = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
+        let (mut cmd_tx, cmd_rx) = RingBuffer::new(128);
         let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, snap0, cmd_rx, drop_tx, telemetry);
-        let mut buf = AudioBuffer::stereo(MAX_BLOCK_SIZE);
+        let mut engine = AudioEngine::new(sr, snap0, cmd_rx, telemetry);
+        let mut buf = StereoBuffer::new();
 
-        // Push 3 snapshots with drop queue capacity 1: 1 goes to drop_rx, 1 to pending_drop,
-        // and the 3rd must remain queued in cmd_rx rather than dropping on the audio thread.
-        for _ in 0..3 {
-            let s = Box::new(ArrangementSnapshot::from_project(&project, sr));
+        // Push 100 snapshot swaps + Play in one burst; unbounded intrusive GC accepts all without stalling.
+        for _ in 0..100 {
+            let s = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
             cmd_tx.push(EngineCommand::SwapSnapshot(s)).unwrap();
         }
-        engine.process(&mut buf, MAX_BLOCK_SIZE);
-        assert!(engine.pending_drop.is_some());
-        assert_eq!(drop_rx.slots(), 1);
-        assert_eq!(engine.cmd_rx.slots(), 1);
+        cmd_tx.push(EngineCommand::Play).unwrap();
 
-        // Drain drop_rx; next process flushes pending_drop and applies the 3rd snapshot into pending_drop.
-        drop(drop_rx.pop().unwrap());
         engine.process(&mut buf, MAX_BLOCK_SIZE);
+        assert!(engine.renderer.is_playing());
         assert_eq!(engine.cmd_rx.slots(), 0);
-        assert!(engine.pending_drop.is_some());
-        assert_eq!(drop_rx.slots(), 1);
-
-        // Drain drop_rx once more; pending_drop flushes cleanly with zero RT drops.
-        drop(drop_rx.pop().unwrap());
-        engine.process(&mut buf, MAX_BLOCK_SIZE);
-        assert!(engine.pending_drop.is_none());
-        assert_eq!(drop_rx.slots(), 1);
+        assert_eq!(collector.collect(), 100);
+        assert_eq!(collector.collect(), 0);
     }
 }
