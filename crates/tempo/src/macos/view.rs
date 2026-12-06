@@ -1,0 +1,393 @@
+use std::path::PathBuf;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
+    NSPasteboardTypeFileURL, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewLayerContentsRedrawPolicy, NSWindowStyleMask,
+};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSURL};
+use objc2_quartz_core::{CADisplayLink, CALayer, CALayerDelegate, CAMetalLayer, CATransaction};
+
+use crate::ui::Modifiers;
+
+use super::controller::{SharedController, TitlebarAction, modifiers_from_flags};
+
+pub(super) struct TempoViewIvars {
+    controller: SharedController,
+    metal_layer: Retained<CAMetalLayer>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TempoViewIvars]
+    pub(super) struct TempoView;
+
+    unsafe impl NSObjectProtocol for TempoView {}
+
+    unsafe impl CALayerDelegate for TempoView {
+        #[unsafe(method(displayLayer:))]
+        fn display_layer(&self, _layer: &CALayer) {
+            self.render_in_transaction();
+        }
+    }
+
+    unsafe impl NSDraggingDestination for TempoView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            if pasteboard_has_file_url(sender) {
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            }
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            if pasteboard_has_file_url(sender) {
+                let pos = self.convert_window_point(sender.draggingLocation());
+                self.ivars()
+                    .controller
+                    .borrow_mut()
+                    .on_cursor_moved(pos, Modifiers::default());
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            }
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            self.ivars().controller.borrow_mut().on_cursor_left();
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let pos = self.convert_window_point(sender.draggingLocation());
+            let paths = pasteboard_file_paths(sender);
+            let mut ctrl = self.ivars().controller.borrow_mut();
+            let mut handled = false;
+            for path in paths {
+                if ctrl.on_drop_file(path, pos) {
+                    handled = true;
+                }
+            }
+            handled
+        }
+    }
+
+    impl TempoView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(_opaqueRectForWindowMoveWhenInTitlebar))]
+        fn opaque_rect_for_window_move_when_in_titlebar(&self) -> NSRect {
+            self.bounds()
+        }
+
+        #[unsafe(method_id(makeBackingLayer))]
+        fn make_backing_layer(&self) -> Retained<CALayer> {
+            self.ivars().metal_layer.clone().into_super()
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let old_size = self.frame().size;
+            if (old_size.width - new_size.width).abs() < f64::EPSILON
+                && (old_size.height - new_size.height).abs() < f64::EPSILON
+            {
+                return;
+            }
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.update_drawable_size(new_size);
+        }
+
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn view_did_change_backing_properties(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeBackingProperties] };
+            self.update_drawable_size(self.bounds().size);
+            self.ivars().metal_layer.setNeedsDisplay();
+        }
+
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor_update(&self, _event: &NSEvent) {
+            self.ivars().controller.borrow_mut().sync_cursor(true);
+        }
+
+        #[unsafe(method(onDisplayLink:))]
+        fn on_display_link(&self, _link: &CADisplayLink) {
+            if self.inLiveResize() {
+                let active = {
+                    let ctrl = self.ivars().controller.borrow();
+                    ctrl.needs_redraw || ctrl.state.is_playing() || ctrl.state.is_animating()
+                };
+                if active {
+                    self.ivars().metal_layer.setNeedsDisplay();
+                }
+                return;
+            }
+            let mut ctrl = self.ivars().controller.borrow_mut();
+            if ctrl.occluded {
+                ctrl.sync_display_link();
+                return;
+            }
+            if ctrl.needs_redraw || ctrl.state.is_playing() || ctrl.state.is_animating() {
+                ctrl.render_frame(false);
+            } else {
+                ctrl.sync_display_link();
+            }
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.handle_mouse_moved(event);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.handle_mouse_moved(event);
+        }
+
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, event: &NSEvent) {
+            self.handle_mouse_moved(event);
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            self.handle_mouse_moved(event);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().controller.borrow_mut().on_cursor_left();
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let pos = self.convert_window_point(event.locationInWindow());
+            let mods = modifiers_from_flags(event.modifierFlags());
+            let click_count = event.clickCount();
+
+            // Release the mutable borrow before invoking AppKit window operations that
+            // synchronously trigger `displayLayer:` on the main thread.
+            let action = {
+                let mut ctrl = self.ivars().controller.borrow_mut();
+                ctrl.on_left_press(pos, mods, click_count)
+            };
+
+            if let Some(window) = self.window() {
+                match action {
+                    TitlebarAction::None => {}
+                    TitlebarAction::Drag => window.performWindowDragWithEvent(event),
+                    TitlebarAction::Zoom => {
+                        if !window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+                            window.zoom(None);
+                        }
+                    }
+                    TitlebarAction::Minimize => window.miniaturize(None),
+                }
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            self.ivars().controller.borrow_mut().on_left_release();
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            if event.buttonNumber() == 2 {
+                let pos = self.convert_window_point(event.locationInWindow());
+                let mods = modifiers_from_flags(event.modifierFlags());
+                let mut ctrl = self.ivars().controller.borrow_mut();
+                ctrl.on_cursor_moved(pos, mods);
+                ctrl.interaction.on_middle_press();
+            }
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            if event.buttonNumber() == 2 {
+                self.ivars()
+                    .controller
+                    .borrow_mut()
+                    .interaction
+                    .on_middle_release();
+            }
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let pos = self.convert_window_point(event.locationInWindow());
+            let mods = modifiers_from_flags(event.modifierFlags());
+            let (dx, dy) = if event.hasPreciseScrollingDeltas() {
+                (event.scrollingDeltaX() as f32, event.scrollingDeltaY() as f32)
+            } else {
+                (
+                    event.scrollingDeltaX() as f32 * 40.0,
+                    event.scrollingDeltaY() as f32 * 40.0,
+                )
+            };
+            self.ivars()
+                .controller
+                .borrow_mut()
+                .on_scroll(pos, dx, dy, mods);
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, event: &NSEvent) {
+            let pos = self.convert_window_point(event.locationInWindow());
+            let delta = event.magnification() as f32;
+            self.ivars().controller.borrow_mut().on_pinch(pos, delta);
+        }
+
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let mods = modifiers_from_flags(event.modifierFlags());
+            if !mods.super_key || event.isARepeat() {
+                false
+            } else {
+                let chars = event.charactersIgnoringModifiers().map(|s| s.to_string());
+                self.ivars().controller.borrow_mut().handle_key(
+                    event.keyCode(),
+                    chars.as_deref(),
+                    mods,
+                )
+            }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if event.isARepeat() {
+                return;
+            }
+            let mods = modifiers_from_flags(event.modifierFlags());
+            let chars = event.charactersIgnoringModifiers().map(|s| s.to_string());
+            let _ = self.ivars().controller.borrow_mut().handle_key(
+                event.keyCode(),
+                chars.as_deref(),
+                mods,
+            );
+        }
+    }
+);
+
+impl TempoView {
+    pub(super) fn new(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        metal_layer: Retained<CAMetalLayer>,
+        controller: SharedController,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(TempoViewIvars {
+            controller,
+            metal_layer: metal_layer.clone(),
+        });
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        // Set `wantsLayer` before `DuringViewResize` so AppKit wires `makeBackingLayer`
+        // and routes resize redraws to `CALayerDelegate::displayLayer:`.
+        view.setWantsLayer(true);
+        view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
+
+        let tracking_opts = NSTrackingAreaOptions::InVisibleRect
+            | NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::CursorUpdate
+            | NSTrackingAreaOptions::ActiveAlways;
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(),
+                NSRect::ZERO,
+                tracking_opts,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&tracking);
+
+        let drag_types = NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]);
+        view.registerForDraggedTypes(&drag_types);
+
+        view
+    }
+
+    fn update_drawable_size(&self, size: NSSize) {
+        let scale = self
+            .window()
+            .map(|w| w.backingScaleFactor())
+            .unwrap_or(2.0)
+            .max(1.0);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        let layer = &self.ivars().metal_layer;
+        if (layer.contentsScale() - scale).abs() > f64::EPSILON {
+            layer.setContentsScale(scale);
+        }
+        self.ivars()
+            .controller
+            .borrow_mut()
+            .resize_if_needed(size.width, size.height, scale);
+        CATransaction::commit();
+    }
+
+    fn render_in_transaction(&self) {
+        let bounds = self.bounds();
+        self.update_drawable_size(bounds.size);
+        self.ivars().controller.borrow_mut().render_frame(true);
+    }
+
+    fn convert_window_point(&self, window_pt: NSPoint) -> (f32, f32) {
+        let pt = self.convertPoint_fromView(window_pt, None);
+        let height = self.bounds().size.height;
+        (pt.x as f32, (height - pt.y) as f32)
+    }
+
+    fn handle_mouse_moved(&self, event: &NSEvent) {
+        let pos = self.convert_window_point(event.locationInWindow());
+        let mods = modifiers_from_flags(event.modifierFlags());
+        self.ivars()
+            .controller
+            .borrow_mut()
+            .on_cursor_moved(pos, mods);
+    }
+}
+
+fn pasteboard_has_file_url(sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+    let pb = sender.draggingPasteboard();
+    let types = NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]);
+    pb.availableTypeFromArray(&types).is_some()
+}
+
+fn pasteboard_file_paths(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBuf> {
+    let pb = sender.draggingPasteboard();
+    let Some(items) = pb.pasteboardItems() else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for item in items {
+        if let Some(url_str) = item.stringForType(unsafe { NSPasteboardTypeFileURL }) {
+            if let Some(url) = NSURL::URLWithString(&url_str) {
+                if let Some(path) = url.path() {
+                    paths.push(PathBuf::from(path.to_string()));
+                }
+            }
+        }
+    }
+    paths
+}

@@ -1,14 +1,14 @@
 (() => {
   const PAGES = [
-    { id: "overview", title: "System Overview" },
-    { id: "journeys", title: "End-to-End Journeys" },
+    { id: "overview", title: "System overview" },
+    { id: "journeys", title: "End-to-end journeys" },
     { id: "model-dsp", title: "Model & DSP" },
-    { id: "audio-engine", title: "Audio Engine" },
-    { id: "app-state", title: "App State & Viewport" },
-    { id: "ui-framework", title: "UI Framework" },
-    { id: "gpu-renderer", title: "GPU Renderer" },
-    { id: "macos-shell", title: "macOS Shell" },
-    { id: "practice", title: "Practice & Katas" },
+    { id: "audio-engine", title: "Audio engine" },
+    { id: "app-state", title: "App state & viewport" },
+    { id: "ui-framework", title: "UI framework" },
+    { id: "gpu-renderer", title: "GPU renderer" },
+    { id: "macos-shell", title: "macOS shell" },
+    { id: "practice", title: "Practice & katas" },
   ];
 
   const SEARCH_INDEX = [
@@ -17,7 +17,8 @@
     { sym: "Project & Command", page: "model-dsp", desc: "Pure undoable state machine for clips, tracks, assets" },
     { sym: "AudioData::decode_file", page: "model-dsp", desc: "Symphonia decoder producing planar PCM + mono mix" },
     { sym: "Smoother & clip_edge_fade", page: "model-dsp", desc: "One-pole 5ms parameter smoothing and 2.5ms micro-fades" },
-    { sym: "sanitize_slice", page: "model-dsp", desc: "Stateless NaN/Inf guard, subnormal flush, and ±1.0 safety ceiling" },
+    { sym: "sanitize_slice", page: "model-dsp", desc: "Stateless NaN/Inf guard, subnormal flush, and ±1.0 ceiling" },
+    { sym: "StereoBuffer", page: "model-dsp", desc: "Zero-alloc fixed inline stereo block (128 frames)" },
     { sym: "ArrangementSnapshot", page: "audio-engine", desc: "Immutable per-track grouped clips compiled on UI thread" },
     { sym: "Collector / RtBox / RtArc", page: "audio-engine", desc: "Intrusive lock-free deferred-reclamation GC for RT audio" },
     { sym: "AudioEngine", page: "audio-engine", desc: "Lock-free rtrb command consumer + automatic RtBox GC" },
@@ -36,7 +37,7 @@
     { sym: "UndoStack", page: "app-state", desc: "Gesture-coalesced 100-entry snapshot undo/redo stack" },
     { sym: "BounceJob", page: "app-state", desc: "Background bounce thread with mpsc polling & disconnect recovery" },
     { sym: "MeterBank & MeterBallistics", page: "app-state", desc: "Per-track + master attack/decay/peak-hold ballistics" },
-    { sym: "flush_audio_sync", page: "app-state", desc: "Ordered SwapSnapshot before Seek + drop-queue reclamation" },
+    { sym: "flush_audio_sync", page: "app-state", desc: "Ordered SwapSnapshot before Seek + GC collection" },
     { sym: "Viewport & GridLevels", page: "app-state", desc: "Beats ↔ pixels camera and monotonic adaptive grid snapping" },
     { sym: "Element / Div / Canvas", page: "ui-framework", desc: "4-phase declarative UI tree: measure, arrange, prepaint, paint" },
     { sym: "arrange_children", page: "ui-framework", desc: "Flexbox row/col layout with Grow min_width freezing" },
@@ -49,47 +50,47 @@
     { sym: "WaveformPipeline", page: "gpu-renderer", desc: "5-level compute mip pyramid (16..4096) + analytical AA shader" },
     { sym: "FontSystem & TextPipeline", page: "gpu-renderer", desc: "Embedded Geist TTFs, 1024² R8Unorm shelf-packed glyph atlas" },
     { sym: "TempoView & CAMetalLayer", page: "macos-shell", desc: "Unflipped subview of contentView + CoreAnimation layer" },
-    { sym: "displayLayer: & Live Resize", page: "macos-shell", desc: "DuringViewResize + presentsWithTransaction tear-free sync" },
-    { sym: "CVDisplayLink", page: "macos-shell", desc: "Display-synced 120 Hz pacing during playback and meter decay" },
-    { sym: "Press Spacebar Journey", page: "journeys", desc: "Trace keyDown through RT audio back to playhead pixels" },
-    { sym: "Drag a Clip & Undo Journey", page: "journeys", desc: "Trace pointer capture, gesture undo, and snapshot swap" },
-    { sym: "Wipe & Reimplement Katas", page: "practice", desc: "Hands-on exercises verified by Tempo's 48 unit tests" },
+    { sym: "displayLayer: & live resize", page: "macos-shell", desc: "DuringViewResize + presentsWithTransaction tear-free sync" },
+    { sym: "CADisplayLink", page: "macos-shell", desc: "Display-synced 120 Hz pacing during playback and meter decay" },
+    { sym: "Press spacebar journey", page: "journeys", desc: "Trace keyDown through RT audio back to playhead pixels" },
+    { sym: "Drag a clip & undo journey", page: "journeys", desc: "Trace pointer capture, gesture undo, and snapshot swap" },
+    { sym: "Wipe & reimplement katas", page: "practice", desc: "Hands-on exercises verified by Tempo's 52 unit tests" },
   ];
 
   const JOURNEYS = {
     spacebar: {
-      name: "Press Spacebar",
+      name: "Press spacebar",
       summary: "From macOS keyDown: to audio samples leaving CoreAudio and the playhead gliding at 120 Hz.",
       steps: [
         {
-          short: "1. Key Event",
+          short: "Key event",
           thread: "Main / AppKit",
           threadClass: "thread-main",
-          file: "crates/tempo/src/macos.rs",
-          title: "TempoView intercepts Spacebar before AppKit menus",
+          file: "crates/tempo/src/macos/{view,controller}.rs",
+          title: "TempoView intercepts spacebar before AppKit menus",
           body: "AppKit routes the physical key press into <code>TempoView::keyDown:</code>, converts <code>NSEventModifierFlags</code> to platform-agnostic <code>Modifiers</code>, and calls <code>Controller::handle_key</code>. Unmodified <code>KEY_SPACE</code> invokes <code>AppState::toggle_playback()</code> (while <code>Shift+Space</code> calls <code>continue_from_pause()</code>).",
           data: "keyCode: 49 (KEY_SPACE) → AppState::toggle_playback()",
         },
         {
-          short: "2. Sync & Enqueue",
+          short: "Sync & enqueue",
           thread: "Main / AppKit",
           threadClass: "thread-main",
           file: "crates/tempo/src/app/mod.rs",
-          title: "Flush pending edits, then push Seek + Play into the lock-free ring",
+          title: "Flush pending edits, then push Seek + Play",
           body: "<code>toggle_playback_from(insert_marker)</code> first calls <code>flush_audio_sync()</code> so the audio thread has the latest <code>ArrangementSnapshot</code> before starting. It then pushes <code>EngineCommand::Seek</code> (with an incremented <code>seek_gen</code>) followed by <code>EngineCommand::Play</code> into the 64-slot SPSC <code>rtrb</code> ring buffer.",
           data: "rtrb::Producer<EngineCommand> ← [Seek { sample, gen }, Play]",
         },
         {
-          short: "3. RT Callback",
+          short: "RT callback",
           thread: "CoreAudio RT",
           threadClass: "thread-rt",
-          file: "crates/tempo-engine/src/engine.rs & renderer.rs",
+          file: "crates/tempo-engine/src/{engine,renderer}.rs",
           title: "AudioEngine drains commands and renders 128-sample slices",
           body: "Inside CPAL's callback (wrapped in <code>catch_unwind</code> with a silent fault latch), <code>AudioEngine::process</code> pops commands without locking or allocating. <code>AudioRenderer</code> splits the block at any loop boundary via <code>Transport::next_slice</code>, ramps <code>play_fade</code> (3 ms) to avoid a startup click, mixes per-track clips with 2.5 ms edge micro-fades and 5 ms smoothed gain/pan, and runs <code>sanitize_slice</code> on the master output.",
           data: "StereoBuffer (128 stereo f32 frames) → CPAL F32/I16 output slice",
         },
         {
-          short: "4. Telemetry Publish",
+          short: "Telemetry publish",
           thread: "CoreAudio RT",
           threadClass: "thread-rt",
           file: "crates/tempo-engine/src/telemetry.rs",
@@ -98,22 +99,22 @@
           data: "TransportTripleBuffer::publish() + AtomicMeter::record()",
         },
         {
-          short: "5. 120 Hz Redraw",
+          short: "120 Hz redraw",
           thread: "Main + Metal GPU",
           threadClass: "thread-gpu",
-          file: "crates/tempo/src/macos.rs & host.rs",
-          title: "CVDisplayLink wakes main thread, interpolates playhead, renders Metal frame",
-          body: "While playing (or meters decaying), <code>CVDisplayLink</code> posts ticks to the main thread. <code>AudioHost::playhead_tick</code> reads the latest triple-buffer snapshot, ignores stale frames until <code>applied_seek_gen == seek_gen</code>, and extrapolates smoothly up to 30 ms using monotonic time (wrapping modulo loop length when looping). <code>GpuState::render</code> draws the updated playhead line and meters.",
+          file: "crates/tempo/src/macos/view.rs & host.rs",
+          title: "CADisplayLink wakes main thread and renders Metal frame",
+          body: "While playing (or meters decaying), <code>CADisplayLink</code> ticks on the main run loop. <code>AudioHost::playhead_tick</code> reads the latest triple-buffer snapshot, ignores stale frames until <code>applied_seek_gen == seek_gen</code>, and extrapolates smoothly up to 30 ms using monotonic time (wrapping modulo loop length when looping). <code>GpuState::render</code> draws the updated playhead line and meters.",
           data: "playhead_tick() → build_arrangement_ui() → UiRenderer::encode_frame()",
         },
       ],
     },
     dragclip: {
-      name: "Drag a Clip & Undo",
-      summary: "How pointer capture survives scrolling/culling, coalesces 60 drag frames into one undo step, and avoids heap frees on the audio thread.",
+      name: "Drag a clip & undo",
+      summary: "How pointer capture survives culling, coalesces drag frames into one undo step, and avoids RT heap frees.",
       steps: [
         {
-          short: "1. Prepaint Hitbox",
+          short: "Prepaint hitbox",
           thread: "Main / UI",
           threadClass: "thread-main",
           file: "crates/tempo/src/arrangement/clip.rs",
@@ -122,7 +123,7 @@
           data: "PrepaintCx::insert_hitbox(clip_header_id(cid), rect)",
         },
         {
-          short: "2. Mouse Down",
+          short: "Mouse down",
           thread: "Main / UI",
           threadClass: "thread-main",
           file: "crates/tempo/src/ui/element.rs & clip.rs",
@@ -131,49 +132,49 @@
           data: "InteractionState.active = Some(header_id); UndoStack.in_gesture = true",
         },
         {
-          short: "3. Continuous Drag",
+          short: "Continuous drag",
           thread: "Main / UI",
           threadClass: "thread-main",
           file: "crates/tempo/src/app/undo.rs & clip.rs",
-          title: "Drag updates mutate Project; only the first edit captures a snapshot",
+          title: "Drag updates mutate Project; only the first edit captures undo",
           body: "Every <code>mouseDragged:</code> computes delta beats from <code>orig_start</code> (never accumulating rounding error), snaps via <code>Viewport::snap_tick</code> unless Cmd/Ctrl is held, and applies <code>Command::MoveClip</code>. Because an undo gesture is open, <code>UndoStack</code> saves the pre-drag <code>Project</code> snapshot <strong>once</strong>. Even if the clip scrolls off-screen mid-drag, <code>replace_frame_data</code> preserves the captured active handler.",
           data: "Command::MoveClip → audio_dirty = true (1 undo entry for entire drag)",
         },
         {
-          short: "4. Snapshot Swap",
+          short: "Snapshot swap",
           thread: "Main → RT",
           threadClass: "thread-rt",
-          file: "crates/tempo-engine/src/snapshot.rs & engine.rs",
-          title: "UI compiles an immutable ArrangementSnapshot; RT swaps without freeing",
+          file: "crates/tempo-engine/src/{snapshot,engine,gc}.rs",
+          title: "UI compiles an immutable ArrangementSnapshot; RT swaps via GC",
           body: "At frame flush, <code>flush_audio_sync</code> compiles a new <code>RtBox&lt;ArrangementSnapshot&gt;</code> (clips grouped contiguously per track) and pushes <code>SwapSnapshot</code> into <code>cmd_tx</code>. The RT thread aligns its pre-allocated <code>track_slots</code> 1:1 with the new snapshot without allocating and assigns <code>self.snapshot = new_snap</code> — automatically linking the old <code>RtBox</code> onto the intrusive GC stack for <code>Collector::collect()</code> to free on the UI thread.",
           data: "cmd_tx: SwapSnapshot(RtBox) | old RtBox → intrusive GC stack → UI collect()",
         },
         {
-          short: "5. Release & Cmd+Z",
+          short: "Release & undo",
           thread: "Main / UI",
           threadClass: "thread-main",
           file: "crates/tempo/src/app/mod.rs",
-          title: "Mouse-up closes the gesture; Undo restores Project and selection",
+          title: "Mouse-up closes the gesture; undo restores Project and selection",
           body: "On mouse release (or window focus loss via <code>windowDidResignKey:</code>), <code>end_drag()</code> clears <code>active_drag</code> and finishes the undo gesture. Pressing <code>Cmd+Z</code> swaps back the saved <code>UndoEntry { project, selected_clip }</code>, marks <code>audio_dirty = true</code> (plus <code>audio_seek_dirty</code> if BPM changed), and evicts unused GPU waveform buffers.",
           data: "UndoEntry { project, selected_clip } restored in O(1)",
         },
       ],
     },
     gpuframe: {
-      name: "One Frame on Metal",
+      name: "One frame on Metal",
       summary: "How declarative Rust builders turn into minimal instanced draw calls across 3 WGSL shaders.",
       steps: [
         {
-          short: "1. Build Tree",
+          short: "Build tree",
           thread: "Main / UI",
           threadClass: "thread-main",
           file: "crates/tempo/src/arrangement/mod.rs",
-          title: "Declarative UI tree constructed fresh from &AppState",
+          title: "Declarative UI tree built fresh from &AppState",
           body: "<code>build_arrangement_ui(app, scale)</code> returns a tree of lightweight <code>Div</code>, <code>Text</code>, and <code>Canvas</code> elements covering the transport bar, ruler, scrollable track headers, timeline canvas, and status bar. No retained widget objects or observers exist.",
           data: "build_arrangement_ui(&AppState, scale) → Div<'_, AppState>",
         },
         {
-          short: "2. Layout",
+          short: "Layout",
           thread: "Main / UI",
           threadClass: "thread-main",
           file: "crates/tempo/src/ui/layout.rs",
@@ -182,7 +183,7 @@
           data: "MeasureCx → Vec<(f32, f32)> → Rect bounds per node",
         },
         {
-          short: "3. Prepaint & Paint",
+          short: "Prepaint & paint",
           thread: "Main / UI",
           threadClass: "thread-main",
           file: "crates/tempo/src/ui/mod.rs",
@@ -191,62 +192,62 @@
           data: "SceneBatch { quads, waveforms, glyphs, runs: Vec<DrawRun> }",
         },
         {
-          short: "4. GPU Upload",
+          short: "GPU upload",
           thread: "Main → Metal",
           threadClass: "thread-gpu",
           file: "crates/tempo/src/gpu.rs & waveform.rs",
-          title: "Write uniforms, dynamic instance buffers, atlas tiles, and compute mips",
+          title: "Write uniforms, instance buffers, atlas tiles, and compute mips",
           body: "<code>UiRenderer::encode_frame</code> writes <code>FrameUniforms</code> and uploads each batch via generic <code>InstanceBuffer&lt;T&gt;</code> (doubling capacity and rebuilding bind groups only on overflow). Newly seen audio assets upload PCM once and dispatch 5 compute passes (<code>waveform_mip.wgsl</code>) to build their min/max/RMS mip pyramid.",
           data: "queue.write_buffer() + 5-level compute mip dispatch (once per asset)",
         },
         {
-          short: "5. Render Pass",
+          short: "Render pass",
           thread: "Metal GPU",
           threadClass: "thread-gpu",
           file: "crates/tempo/src/gpu.rs & shaders/*.wgsl",
-          title: "Replay DrawRuns in exact painter's order in a single render pass",
+          title: "Replay DrawRuns in painter's order in a single render pass",
           body: "One <code>wgpu::RenderPass</code> iterates <code>scene.runs</code>, switching between <code>QuadPipeline</code> (SDF rects/borders/triangles), <code>WaveformPipeline</code> (analytical AA peaks + RMS), and <code>TextPipeline</code> (R8Unorm alpha-blended glyphs), issuing one instanced <code>draw(0..6, range)</code> per run before presenting.",
           data: "for run in &scene.runs → pass.draw(0..6, range) → queue.present()",
         },
       ],
     },
     resize: {
-      name: "macOS Live Resize",
+      name: "macOS live resize",
       summary: "Why live window resizing has zero edge lag, white flash, or rubber-band stretch on macOS.",
       steps: [
         {
-          short: "1. Subview Setup",
+          short: "Subview setup",
           thread: "Main / AppKit",
           threadClass: "thread-main",
-          file: "crates/tempo/src/macos.rs",
+          file: "crates/tempo/src/macos/view.rs",
           title: "TempoView is an unflipped subview with DuringViewResize",
-          body: "Instead of replacing <code>window.contentView</code>, <code>TempoView</code> is added as an autoresizing subview. At init, it installs a <code>CAMetalLayer</code>, calls <code>setWantsLayer(true)</code> <strong>before</strong> <code>setLayerContentsRedrawPolicy(DuringViewResize)</code>, sets <code>setLayerContentsPlacement(TopLeft)</code>, and keeps <code>wantsUpdateLayer = false</code>.",
+          body: "Instead of replacing <code>window.contentView</code>, <code>TempoView</code> is added as an autoresizing subview. At init, it installs a <code>CAMetalLayer</code>, calls <code>setWantsLayer(true)</code> <strong>before</strong> <code>setLayerContentsRedrawPolicy(DuringViewResize)</code>, and keeps <code>wantsUpdateLayer = false</code>.",
           data: "NSWindow → contentView → TempoView (CAMetalLayer + CALayerDelegate)",
         },
         {
-          short: "2. Bounds Change",
+          short: "Bounds change",
           thread: "Main / AppKit",
           threadClass: "thread-main",
-          file: "crates/tempo/src/macos.rs",
+          file: "crates/tempo/src/macos/view.rs",
           title: "setFrameSize: resizes the Metal drawable immediately",
-          body: "As the user drags the window corner, AppKit calls <code>TempoView::setFrameSize:</code> inside its CoreAnimation resize transaction. <code>update_drawable_size()</code> converts the new logical bounds by <code>backingScaleFactor</code>, updates <code>CAMetalLayer.drawableSize</code>, reconfigures <code>wgpu::Surface</code>, and clamps vertical scroll.",
+          body: "As the user drags the window corner, AppKit calls <code>TempoView::setFrameSize:</code> inside its CoreAnimation resize transaction. <code>update_drawable_size()</code> converts the new logical bounds by <code>backingScaleFactor</code>, updates <code>CAMetalLayer.contentsScale</code>, reconfigures <code>wgpu::Surface</code>, and clamps vertical scroll.",
           data: "setFrameSize: → GpuState::resize(phys_w, phys_h, scale)",
         },
         {
-          short: "3. displayLayer:",
+          short: "displayLayer:",
           thread: "Main / AppKit",
           threadClass: "thread-main",
-          file: "crates/tempo/src/macos.rs",
+          file: "crates/tempo/src/macos/view.rs",
           title: "CoreAnimation calls CALayerDelegate::displayLayer: synchronously",
-          body: "Because <code>wantsLayer = true</code>, <code>DuringViewResize</code> is active, and <code>wantsUpdateLayer = false</code>, AppKit synchronously invokes <code>displayLayer:</code> on the exact transaction that moves the window frame. We check <code>inLiveResize()</code> to decide whether to lock presentation to the transaction.",
-          data: "CALayerDelegate::displayLayer: → Controller::render(sync = inLiveResize)",
+          body: "Because <code>wantsLayer = true</code>, <code>DuringViewResize</code> is active, and <code>wantsUpdateLayer = false</code>, AppKit synchronously invokes <code>displayLayer:</code> on the exact transaction that moves the window frame, calling <code>render_in_transaction()</code>.",
+          data: "CALayerDelegate::displayLayer: → Controller::render_frame(true)",
         },
         {
-          short: "4. Transaction Sync",
+          short: "Transaction sync",
           thread: "Main + Metal GPU",
           threadClass: "thread-gpu",
           file: "crates/tempo/src/gpu.rs",
-          title: "presentsWithTransaction toggled on for this single resize frame",
+          title: "presentsWithTransaction toggled on for one resize frame",
           body: "When <code>sync_with_transaction</code> is true, <code>GpuState::render</code> sets <code>CAMetalLayer.presentsWithTransaction = YES</code> before acquiring the drawable, derives logical size directly from <code>frame.texture.width()/height()</code> so uniforms match the exact drawable, submits, presents, and immediately resets <code>presentsWithTransaction = NO</code> so normal 120 Hz playback never stalls.",
           data: "setPresentsWithTransaction(true) → render & present → setPresentsWithTransaction(false)",
         },
@@ -254,7 +255,7 @@
     },
   };
 
-  // --- Theme ---
+  // --- Theme (defaults to Tempo's dark graphite palette) ---
   const themeBtn = document.getElementById("theme-toggle");
   const applyTheme = (theme) => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -262,17 +263,15 @@
       themeBtn.textContent = theme === "dark" ? "Light" : "Dark";
     }
     try {
-      localStorage.setItem("tempo-wiki-theme", theme);
+      localStorage.setItem("tempo-wiki-theme-v2", theme);
     } catch (_) {}
   };
 
-  let initialTheme = "light";
+  let initialTheme = "dark";
   try {
-    const saved = localStorage.getItem("tempo-wiki-theme");
-    if (saved === "dark" || saved === "light") {
+    const saved = localStorage.getItem("tempo-wiki-theme-v2");
+    if (saved === "light" || saved === "dark") {
       initialTheme = saved;
-    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
-      initialTheme = "dark";
     }
   } catch (_) {}
   applyTheme(initialTheme);
@@ -331,7 +330,7 @@
     });
   });
 
-  // --- Quick Search ---
+  // --- Quick search ---
   const searchInput = document.getElementById("wiki-search");
   const searchResults = document.getElementById("search-results");
 
@@ -390,7 +389,7 @@
     });
   }
 
-  // --- Interactive Journey Stepper ---
+  // --- Interactive journey stepper ---
   let activeJourneyKey = "spacebar";
   let activeStepIdx = 0;
 
@@ -416,7 +415,7 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `step-pill${idx === activeStepIdx ? " active" : ""}`;
-      btn.innerHTML = `<span class="step-num">STEP ${idx + 1}</span><span class="step-short">${step.short.replace(/^\d+\.\s*/, "")}</span>`;
+      btn.innerHTML = `<span class="step-num">Step ${idx + 1}</span><span class="step-short">${step.short}</span>`;
       btn.addEventListener("click", () => {
         activeStepIdx = idx;
         renderJourney();
@@ -470,7 +469,7 @@
     });
   }
 
-  // --- Interactive Triple-Buffer Simulator (Audio Engine page) ---
+  // --- Interactive triple-buffer simulator ---
   const tbState = {
     slots: [
       { sample: 0, gen: 0 },
@@ -482,7 +481,7 @@
     dirty: false,
     reader: 2,
     nextSample: 128,
-    lastOp: "Initial state: writer=0, published=1 (clean), reader=2. Notice all three indices are always disjoint.",
+    lastOp: "Initial state: writer=0, published=1 (clean), reader=2. All three indices are always disjoint.",
   };
 
   function renderTripleBufferLab() {
@@ -499,7 +498,7 @@
         roleLabel = "writer_slot (RT)";
       } else if (i === tbState.published) {
         roleClass = "role-published";
-        roleLabel = tbState.dirty ? "published · DIRTY" : "published · clean";
+        roleLabel = tbState.dirty ? "published · dirty" : "published · clean";
       } else if (i === tbState.reader) {
         roleClass = "role-reader";
         roleLabel = "reader_slot (UI)";
@@ -572,10 +571,9 @@
     });
   }
 
-  // --- Interactive Transport::next_slice Visualizer ---
+  // --- Interactive Transport::next_slice visualizer ---
   const SLICE_PRESETS = {
     normal: {
-      label: "Linear block (no loop hit)",
       start: 400,
       loopStart: 1000,
       loopEnd: 2000,
@@ -584,7 +582,6 @@
       note: "Playhead [400..528) does not reach loop_end=2000, so next_slice returns 1 monotonic slice of 128 frames.",
     },
     wrap: {
-      label: "Crosses loop_end mid-block",
       start: 1960,
       loopStart: 1000,
       loopEnd: 2000,
@@ -593,7 +590,6 @@
       note: "Slice 1 stops at loop_end=2000 (40 frames) and sets wrapped_loop=true → AudioRenderer triggers SeekCrossfade(old_pos=2000, max_clip_start=Some(2000)). Slice 2 renders the remaining 88 frames from loop_start=1000.",
     },
     micro: {
-      label: "Sub-block loop (32-sample loop)",
       start: 1020,
       loopStart: 1000,
       loopEnd: 1032,
@@ -646,7 +642,7 @@
       seg.style.flex = `${s.frames} 1 0`;
       seg.innerHTML = `
         <span class="slice-seg-range">[${s.start}..${s.start + s.frames})</span>
-        <span class="slice-seg-meta">${s.frames} smp${s.wrapped ? " · WRAP + xfade" : ""}</span>
+        <span class="slice-seg-meta">${s.frames} smp${s.wrapped ? " · wrap + xfade" : ""}</span>
       `;
       bar.appendChild(seg);
     });
