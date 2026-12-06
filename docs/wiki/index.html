@@ -1,0 +1,1526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tempo DAW — Architecture Handbook</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-title">
+          <span class="brand-name">Tempo DAW</span>
+          <span class="brand-sub">architecture handbook</span>
+        </div>
+        <button id="theme-toggle" class="theme-btn" type="button" title="Toggle theme">Dark</button>
+      </div>
+
+      <div class="search-wrap">
+        <input id="wiki-search" class="search-input" type="search" placeholder="Find symbol or subsystem..." autocomplete="off">
+        <span class="search-kbd">/</span>
+      </div>
+      <div id="search-results" class="search-results" aria-live="polite"></div>
+
+      <nav class="nav" aria-label="Wiki navigation">
+        <div class="nav-group">
+          <div class="nav-label">Start Here</div>
+          <a class="nav-link" href="#overview">System Overview <span class="nav-badge">01</span></a>
+          <a class="nav-link" href="#journeys">End-to-End Journeys <span class="nav-badge">02</span></a>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-label">Subsystems (Bottom-Up)</div>
+          <a class="nav-link" href="#model-dsp">Model &amp; DSP <span class="nav-badge">03</span></a>
+          <a class="nav-link" href="#audio-engine">Audio Engine <span class="nav-badge">04</span></a>
+          <a class="nav-link" href="#app-state">App State &amp; Viewport <span class="nav-badge">05</span></a>
+          <a class="nav-link" href="#ui-framework">UI Framework <span class="nav-badge">06</span></a>
+          <a class="nav-link" href="#gpu-renderer">GPU Renderer <span class="nav-badge">07</span></a>
+          <a class="nav-link" href="#macos-shell">macOS Shell <span class="nav-badge">08</span></a>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-label">Active Mastery</div>
+          <a class="nav-link" href="#practice">Practice &amp; Katas <span class="nav-badge">09</span></a>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <span>4 crates · 47 files · 48 tests</span>
+        <span>Rust 2024 · wgpu 30 · AppKit</span>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- ==================== 01. OVERVIEW ==================== -->
+      <section class="page" id="page-overview">
+        <p class="eyebrow">01 · System Overview</p>
+        <h1>How Tempo DAW Fits Together</h1>
+        <p class="lead">
+          Tempo is a native macOS digital audio workstation written in Rust with zero UI framework dependencies:
+          a pure musical data model, a lock-free real-time audio engine, a custom immediate-mode UI layer,
+          three instanced WGSL pipelines on Metal, and a direct AppKit shell.
+        </p>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-value">4</div>
+            <div class="stat-label">Workspace crates</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">13.6k</div>
+            <div class="stat-label">Lines (Rust + WGSL)</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">3</div>
+            <div class="stat-label">Runtime threads</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">48</div>
+            <div class="stat-label">Workspace unit tests</div>
+          </div>
+        </div>
+
+        <h2 class="first">Crate Dependency Stack &amp; Thread Boundaries</h2>
+        <p>
+          Dependencies flow strictly downward. Lower crates have zero knowledge of macOS, Metal, or UI state,
+          which makes the audio math and editing semantics deterministically unit-testable without hardware.
+        </p>
+
+        <div class="diagram">
+          <div class="diagram-head">
+            <span>Architecture Map · Crates &amp; Runtime Threads</span>
+            <span>strictly acyclic</span>
+          </div>
+          <svg viewBox="0 0 780 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tempo DAW Crate and Thread Architecture">
+            <defs>
+              <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-arrow)"/>
+              </marker>
+              <marker id="arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-accent-stroke)"/>
+              </marker>
+              <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-warn-stroke)"/>
+              </marker>
+            </defs>
+
+            <!-- Left column: Main / AppKit Thread -->
+            <rect x="20" y="18" width="430" height="294" rx="8" fill="none" stroke="var(--svg-stroke)" stroke-dasharray="4 4"/>
+            <text x="34" y="36" class="svg-accent">MAIN THREAD (AppKit + Metal)</text>
+
+            <!-- macos.rs -->
+            <rect x="34" y="48" width="402" height="46" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke-strong)"/>
+            <text x="48" y="68" class="svg-title">macos.rs · Native AppKit Shell</text>
+            <text x="48" y="84" class="svg-sub">NSWindow · TempoView (CAMetalLayer) · CVDisplayLink · NSEvent</text>
+
+            <!-- UI + GPU -->
+            <rect x="34" y="112" width="194" height="58" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="48" y="132" class="svg-title">ui/ + arrangement/</text>
+            <text x="48" y="148" class="svg-sub">Div · Canvas · layout</text>
+            <text x="48" y="161" class="svg-sub">InteractionState</text>
+
+            <rect x="242" y="112" width="194" height="58" rx="6" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="256" y="132" class="svg-title">gpu.rs · UiRenderer</text>
+            <text x="256" y="148" class="svg-sub">quad · waveform · text</text>
+            <text x="256" y="161" class="svg-sub">SceneBatch → Metal</text>
+
+            <!-- AppState -->
+            <rect x="34" y="188" width="402" height="50" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke-strong)"/>
+            <text x="48" y="208" class="svg-title">app/ · AppState + Viewport</text>
+            <text x="48" y="224" class="svg-sub">Project · UndoStack · MeterBank · BounceJob · AudioHost handle</text>
+
+            <!-- tempo-model + tempo-dsp -->
+            <rect x="34" y="254" width="194" height="44" rx="6" fill="var(--svg-node-alt)" stroke="var(--svg-stroke)"/>
+            <text x="48" y="273" class="svg-title">tempo-model</text>
+            <text x="48" y="288" class="svg-sub">Tick · Project · Command</text>
+
+            <rect x="242" y="254" width="194" height="44" rx="6" fill="var(--svg-node-alt)" stroke="var(--svg-stroke)"/>
+            <text x="256" y="273" class="svg-title">tempo-dsp</text>
+            <text x="256" y="288" class="svg-sub">Smoother · sanitize · dB</text>
+
+            <!-- Internal arrows left -->
+            <line x1="131" y1="94" x2="131" y2="110" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr)"/>
+            <line x1="339" y1="94" x2="339" y2="110" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr)"/>
+            <line x1="228" y1="141" x2="240" y2="141" stroke="var(--svg-accent-stroke)" stroke-width="1.3" marker-end="url(#arr-acc)"/>
+            <line x1="131" y1="170" x2="131" y2="186" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr)"/>
+            <line x1="131" y1="238" x2="131" y2="252" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr)"/>
+
+            <!-- Right column: Audio RT Thread -->
+            <rect x="502" y="18" width="258" height="190" rx="8" fill="none" stroke="var(--svg-warn-stroke)" stroke-dasharray="4 4"/>
+            <text x="516" y="36" class="svg-warn">COREAUDIO RT THREAD (zero-alloc)</text>
+
+            <rect x="516" y="48" width="230" height="66" rx="6" fill="var(--svg-node-warn)" stroke="var(--svg-warn-stroke)"/>
+            <text x="530" y="68" class="svg-title">tempo-engine · AudioEngine</text>
+            <text x="530" y="84" class="svg-sub">CPAL callback + catch_unwind</text>
+            <text x="530" y="99" class="svg-sub">ArrangementSnapshot (immutable)</text>
+
+            <rect x="516" y="130" width="230" height="64" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="530" y="150" class="svg-title">AudioRenderer + sanitize</text>
+            <text x="530" y="166" class="svg-sub">Transport slices · SeekCrossfade</text>
+            <text x="530" y="181" class="svg-sub">5ms smoothers · 2.5ms edge fades</text>
+
+            <line x1="631" y1="114" x2="631" y2="128" stroke="var(--svg-warn-stroke)" stroke-width="1.3" marker-end="url(#arr-warn)"/>
+
+            <!-- Background Bounce Thread -->
+            <rect x="502" y="224" width="258" height="88" rx="8" fill="none" stroke="var(--svg-stroke)" stroke-dasharray="4 4"/>
+            <text x="516" y="242" class="svg-label">WORKER THREAD (on demand)</text>
+
+            <rect x="516" y="252" width="230" height="46" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="530" y="272" class="svg-title">bounce.rs · Offline WAV</text>
+            <text x="530" y="287" class="svg-sub">Reuses AudioRenderer → atomic .wav</text>
+
+            <!-- Lock-free boundary arrows -->
+            <line x1="436" y1="198" x2="514" y2="74" stroke="var(--svg-warn-stroke)" stroke-width="1.4" marker-end="url(#arr-warn)"/>
+            <text x="453" y="114" class="svg-label">rtrb</text>
+            <text x="453" y="126" class="svg-label">cmd</text>
+
+            <line x1="514" y1="100" x2="436" y2="218" stroke="var(--svg-accent-stroke)" stroke-width="1.4" marker-end="url(#arr-acc)"/>
+            <text x="454" y="176" class="svg-label">RT GC</text>
+            <text x="454" y="188" class="svg-label">+ clock</text>
+
+            <line x1="436" y1="230" x2="514" y2="274" stroke="var(--svg-arrow)" stroke-width="1.2" marker-end="url(#arr)"/>
+          </svg>
+        </div>
+
+        <h2>Workspace Inventory</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Crate</th>
+              <th>Responsibility</th>
+              <th>External Deps</th>
+              <th class="num">Lines</th>
+              <th class="num">Tests</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="path">tempo-model</td>
+              <td>Integer <code>Tick</code> time, <code>TempoMap</code>, <code>Project</code>, undoable <code>Command</code>s, Symphonia audio decoding.</td>
+              <td><code>symphonia</code></td>
+              <td class="num">1,346</td>
+              <td class="num">10</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-dsp</td>
+              <td>Zero-alloc fixed stereo <code>StereoBuffer</code>, <code>Smoother</code>, <code>clip_edge_fade</code>, <code>sanitize_slice</code>, dB helpers.</td>
+              <td><em>none</em></td>
+              <td class="num">421</td>
+              <td class="num">7</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-engine</td>
+              <td><code>ArrangementSnapshot</code>, <code>AudioRenderer</code>, loop slicing, lock-free <code>AudioEngine</code>, <code>Telemetry</code>, CPAL <code>AudioHost</code>, WAV bounce.</td>
+              <td><code>cpal</code>, <code>rtrb</code></td>
+              <td class="num">2,269</td>
+              <td class="num">13</td>
+            </tr>
+            <tr>
+              <td class="path">tempo</td>
+              <td><code>AppState</code>, <code>Viewport</code>, immediate UI framework, arrangement/transport views, Metal/wgpu renderer, AppKit shell.</td>
+              <td><code>wgpu</code>, <code>objc2</code>, <code>fontdue</code></td>
+              <td class="num">9,610</td>
+              <td class="num">18</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Four Core Invariants Governing the Entire App</h2>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">1. Zero Allocation or Deallocation on RT Thread</div>
+            <p>The audio callback never locks, allocates, or frees heap memory. Retired <code>RtBox</code>/<code>RtArc</code> objects automatically push onto an unbounded intrusive lock-free GC stack drained by the UI thread.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">2. Single Source of Truth in <code>Project</code></div>
+            <p>All persistent musical edits flow through <code>Command</code> on <code>Project</code>. The UI tree is rebuilt every frame from <code>&amp;AppState</code>; the audio thread plays compiled immutable snapshots.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">3. Sample-Accurate, Drift-Free Time</div>
+            <p>Musical positions live in integer ticks (<code>960,000 PPQN</code>). Splits and left-trims compute deltas via quantized endpoint subtraction so repeated edits never drift by a sample.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">4. Same Renderer for Live, Bounce, and Tests</div>
+            <p>Live CoreAudio playback, offline WAV export, and null-test unit tests all drive the exact same <code>AudioRenderer::render</code> function; live and offscreen PNG frames share <code>UiRenderer</code>.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 02. JOURNEYS ==================== -->
+      <section class="page" id="page-journeys">
+        <p class="eyebrow">02 · End-to-End Journeys</p>
+        <h1>Trace Real Events Across the Stack</h1>
+        <p class="lead">
+          The fastest way to dissolve the black box is to trace a single user action from OS event through every thread and data structure until pixels or audio samples come out.
+        </p>
+
+        <div class="journey-tabs" role="tablist" aria-label="Select a journey">
+          <button type="button" class="journey-tab active" data-journey="spacebar">Press Spacebar</button>
+          <button type="button" class="journey-tab" data-journey="dragclip">Drag a Clip &amp; Undo</button>
+          <button type="button" class="journey-tab" data-journey="gpuframe">One Frame on Metal</button>
+          <button type="button" class="journey-tab" data-journey="resize">macOS Live Resize</button>
+        </div>
+
+        <p id="journey-summary" class="lead" style="margin-bottom: 14px; font-size: 14.5px;"></p>
+
+        <div class="stepper">
+          <div id="stepper-rail" class="stepper-rail"></div>
+          <div id="stepper-body" class="stepper-body"></div>
+          <div class="stepper-controls">
+            <button id="stepper-prev" type="button" class="btn">← Previous Step</button>
+            <span id="stepper-counter" class="stepper-counter"></span>
+            <button id="stepper-next" type="button" class="btn">Next Step →</button>
+          </div>
+        </div>
+
+        <h2>Keyboard &amp; Mouse Cheat Sheet</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Input</th>
+              <th>Behavior</th>
+              <th>Entry Point</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Space</code> / <code>Shift+Space</code></td>
+              <td>Play/Stop from insert marker; Shift resumes from pause position.</td>
+              <td class="path">macos.rs → app/mod.rs</td>
+            </tr>
+            <tr>
+              <td><code>Enter</code></td>
+              <td>Return to zero (updates playhead, insert marker, pause marker).</td>
+              <td class="path">app/mod.rs::return_to_zero</td>
+            </tr>
+            <tr>
+              <td><code>Cmd+L</code></td>
+              <td>Loop selected clip (if not already looped), else toggle loop on/off.</td>
+              <td class="path">app/mod.rs::toggle_or_loop_selection</td>
+            </tr>
+            <tr>
+              <td><code>Cmd+E</code> / <code>Cmd+D</code></td>
+              <td>Split selected clip at insert marker / duplicate right after clip end.</td>
+              <td class="path">app/mod.rs → command.rs</td>
+            </tr>
+            <tr>
+              <td><code>Cmd+Z</code> / <code>Cmd+Shift+Z</code></td>
+              <td>Undo / Redo (restores both <code>Project</code> and <code>selected_clip</code>).</td>
+              <td class="path">app/undo.rs</td>
+            </tr>
+            <tr>
+              <td><code>Cmd+Shift+R</code></td>
+              <td>Offline WAV bounce to <code>~/Desktop/tempo-bounce-*.wav</code>.</td>
+              <td class="path">app/bounce.rs → engine/bounce.rs</td>
+            </tr>
+            <tr>
+              <td>Drag clip header / <code>Alt</code>+drag</td>
+              <td>Move clip (or Alt-duplicate on first drag delta); hold <code>Cmd</code> to bypass snap.</td>
+              <td class="path">arrangement/clip.rs</td>
+            </tr>
+            <tr>
+              <td>Pinch / <code>Cmd</code>+scroll</td>
+              <td>Anchor-pinned horizontal zoom around cursor X.</td>
+              <td class="path">viewport.rs::zoom_at</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- ==================== 03. MODEL & DSP ==================== -->
+      <section class="page" id="page-model-dsp">
+        <p class="eyebrow">03 · Layer 1 &amp; 2</p>
+        <h1>Model &amp; DSP Foundations</h1>
+        <p class="lead">
+          <code>tempo-model</code> defines musical truth with zero runtime dependencies beyond audio file decoding.
+          <code>tempo-dsp</code> provides pure, zero-allocation sample-level primitives.
+        </p>
+
+        <h2 class="first">Time Arithmetic &amp; Telescoping Splits</h2>
+        <p>
+          Tempo stores all musical positions as signed 64-bit integer <code>Tick</code>s at <code>PPQN = 960_000</code>
+          ticks per quarter note. That constant divides evenly by 2, 3, 4, 5, 6, 8, 12, 16, 32, and standard sample
+          rates at 120 BPM — eliminating floating-point drift when snapping or editing.
+        </p>
+        <p>
+          When trimming a clip's left edge or splitting a clip at a non-integer BPM (say 123.45 BPM), naive duration
+          rounding (<code>round(delta_ticks)</code>) accumulates ±1-sample errors across repeated edits. Instead,
+          <code>TempoMap::samples_between_ticks(start, end, sample_rate)</code> quantizes both endpoints first:
+        </p>
+        <pre><code>samples_between_ticks(a, b) = tick_to_samples(b) - tick_to_samples(a)
+// Telescoping property:
+samples_between_ticks(a, b) + samples_between_ticks(b, c) == samples_between_ticks(a, c)</code></pre>
+        <p>
+          In <code>Command::SplitClip</code> and <code>Command::TrimClipLeft</code>, asset-backed clips advance
+          <code>source_offset_samples</code> using the <strong>asset's own sample rate</strong> (clamped to
+          <code>asset.frame_count()</code>). During interactive left-trim drags, <code>TrimAnchor</code> stores
+          the original <code>(start, source_offset_samples)</code> so dragging back and forth never drifts.
+        </p>
+
+        <h2>Project, Commands &amp; Asset Pruning</h2>
+        <ul>
+          <li><strong><code>Project</code></strong> (<code>project.rs</code>): owns <code>TempoMap</code>, <code>LoopRegion</code>, <code>Vec&lt;Track&gt;</code>, <code>Vec&lt;AudioClip&gt;</code>, and <code>HashMap&lt;AudioAssetId, Arc&lt;AudioData&gt;&gt;</code>.</li>
+          <li><strong><code>Command</code></strong> (<code>command.rs</code>): every mutation (<code>MoveClip</code>, <code>TrimClipLeft</code>, <code>TrimClipRight</code>, <code>SplitClip</code>, <code>DuplicateClip</code>, <code>DeleteClip</code>, <code>SetTrackGain</code>, <code>ToggleTrackMute/Solo</code>, <code>SetTempo</code>, <code>SetLoopRegion</code>) returns <code>CommandOutcome::{NoOp, Modified, CreatedClip(id)}</code>. Returning <code>NoOp</code> prevents empty undo entries.</li>
+          <li><strong><code>prune_unused_assets()</code></strong>: called when clips are deleted so removed audio files don't stay resident in RAM or GPU waveform caches.</li>
+          <li><strong><code>AudioData::decode_file</code></strong> (<code>audio.rs</code>): decodes WAV/MP3/FLAC/OGG/AIFF via Symphonia into planar stereo/mono <code>Vec&lt;Vec&lt;f32&gt;&gt;</code> plus a precomputed <code>mono_mix: Vec&lt;f32&gt;</code> for GPU waveforms. Handles chained Ogg streams (<code>ResetRequired</code>) and mid-stream channel reallocations safely.</li>
+        </ul>
+
+        <h2>DSP Primitives (<code>tempo-dsp</code>)</h2>
+        <div class="diagram">
+          <div class="diagram-head">
+            <span>sanitize_slice() · Stateless Master Fault-Hygiene Pass</span>
+            <span>crates/tempo-dsp/src/sanitizer.rs</span>
+          </div>
+          <svg viewBox="0 0 780 112" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Sanitizer Signal Chain">
+            <defs>
+              <marker id="arr-dsp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-arrow)"/>
+              </marker>
+            </defs>
+            <rect x="20" y="24" width="218" height="62" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="34" y="47" class="svg-title">1. Non-Finite Guard</text>
+            <text x="34" y="64" class="svg-sub">NaN / ±Inf → 0.0</text>
+            <text x="34" y="78" class="svg-label">sets had_non_finite</text>
+
+            <rect x="280" y="24" width="218" height="62" rx="6" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="294" y="47" class="svg-title">2. Subnormal Flush</text>
+            <text x="294" y="64" class="svg-sub">|y| &lt; 1e-24 → 0.0</text>
+            <text x="294" y="78" class="svg-label">avoids denormal CPU stalls</text>
+
+            <rect x="540" y="24" width="220" height="62" rx="6" fill="var(--svg-node-warn)" stroke="var(--svg-warn-stroke)"/>
+            <text x="554" y="47" class="svg-title">3. Safety Ceiling</text>
+            <text x="554" y="64" class="svg-sub">clamp ±1.0 (bit-exact inside)</text>
+            <text x="554" y="78" class="svg-label">sets clipped latch</text>
+
+            <line x1="238" y1="55" x2="278" y2="55" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-dsp)"/>
+            <line x1="498" y1="55" x2="538" y2="55" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-dsp)"/>
+          </svg>
+        </div>
+
+        <table>
+          <thead>
+            <tr>
+              <th>File</th>
+              <th>Key Types &amp; Role</th>
+              <th class="num">Lines</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="path">tempo-dsp/src/buffer.rs</td>
+              <td><code>StereoBuffer</code> fixed inline stereo block (<code>[f32; 128]</code> × 2, zero heap allocs) + generic F32/I16 interleave.</td>
+              <td class="num">99</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-dsp/src/smoother.rs</td>
+              <td><code>Smoother</code> one-pole exponential filter (<code>is_settled()</code> fast path) + <code>clip_edge_fade</code> linear micro-ramps.</td>
+              <td class="num">104</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-dsp/src/sanitizer.rs</td>
+              <td><code>sanitize_slice</code> stateless, bit-transparent master fault hygiene (NaN/Inf, subnormals, ±1.0 ceiling).</td>
+              <td class="num">42</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-dsp/src/db.rs</td>
+              <td><code>linear_to_db</code>, <code>db_to_linear</code>, <code>linear_to_meter_norm</code> with NaN/Inf guards.</td>
+              <td class="num">74</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>What Breaks If You Remove X?</h2>
+        <div class="probe-list">
+          <details class="probe">
+            <summary>Why is <code>sanitize_slice</code> stateless and bit-transparent (without an always-on DC blocker)?</summary>
+            <div class="probe-body">
+              <p>An always-on high-pass DC blocker introduces low-end phase shift (breaking bit-transparent null tests and DC-coupled CV outputs), while clicks on start/stop/edits are already prevented by Tempo's 2.5–5 ms fades. Keeping <code>sanitize_slice</code> strictly to NaN/Inf, subnormal flush, and ±1.0 ceiling leaves valid <code>[-1.0, 1.0]</code> audio untouched bit-for-bit.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>What breaks if <code>Command::SplitClip</code> calculates the right half's <code>source_offset_samples</code> from <code>(split_at - clip.start)</code> directly instead of <code>samples_between_ticks</code>?</summary>
+            <div class="probe-body">
+              <p>At non-integer BPMs (e.g., 123.45 BPM), <code>round(t2 - t1) != round(t2) - round(t1)</code>. Repeatedly splitting a clip accumulates ±1-sample phase offsets so the pieces no longer null against the unsplit audio (verified by <code>repeated_splits_at_non_integer_bpm_null_test_outside_edge_fades</code>).</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>Smoother</code> clamp its final step when <code>(target - current).abs() &lt; 1e-6</code>?</summary>
+            <div class="probe-body">
+              <p>An exponential decay asymptotically approaches its target forever without reaching exact float equality. Snapping within <code>1e-6</code> prevents subnormal stalls AND allows <code>is_settled()</code> to return <code>true</code> so <code>AudioRenderer</code> skips per-sample pan trig (<code>sin/cos</code>) once a fader stops moving.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ==================== 04. AUDIO ENGINE ==================== -->
+      <section class="page" id="page-audio-engine">
+        <p class="eyebrow">04 · Layer 3 · Deep Dive</p>
+        <h1>Real-Time Audio Engine (Ground Up)</h1>
+        <p class="lead">
+          How Tempo turns a mutable musical <code>Project</code> into glitch-free stereo audio on a hard
+          real-time CoreAudio thread — without locks, heap allocations, or clicks on seeks, loops, or edits.
+        </p>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-value">128</div>
+            <div class="stat-label">Frames / render block</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">2.67 ms</div>
+            <div class="stat-label">Budget @ 48 kHz</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">0</div>
+            <div class="stat-label">RT allocs / locks / frees</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">5</div>
+            <div class="stat-label">Anti-click envelopes</div>
+          </div>
+        </div>
+
+        <h2 class="first">1. First Principles: The Real-Time Audio Callback</h2>
+        <p>
+          Audio hardware does not wait for your app. Your Mac's DAC consumes stereo samples at a fixed clock
+          (typically <strong>48,000 frames/sec</strong>). Every few milliseconds, CoreAudio wakes a high-priority
+          OS thread and calls Tempo's callback via <code>cpal</code> with an empty mutable slice
+          (<code>&amp;mut [f32]</code> or <code>&amp;mut [i16]</code>): <em>"Fill these frames before the hardware
+          pointer catches up, or the speaker emits an audible crackle (buffer underrun)."</em>
+        </p>
+        <p>
+          Because a missed deadline is immediately audible, everything called from the audio thread obeys
+          <strong>three strict real-time rules</strong>:
+        </p>
+        <ul>
+          <li><strong>No heap allocations</strong> (<code>Vec::push</code>, <code>Box::new</code>, <code>format!</code>) — the global allocator takes locks and can call into the kernel.</li>
+          <li><strong>No heap deallocations (<code>Drop</code>)</strong> — freeing a <code>Box</code> or the last <code>Arc</code> hits the exact same allocator locks.</li>
+          <li><strong>No mutexes, condvars, syscalls, or disk I/O</strong> — blocking on a lower-priority UI thread causes priority inversion.</li>
+        </ul>
+        <p>
+          In <code>host.rs::run_audio_callback</code>, CPAL may hand us an OS buffer of any length (e.g. 256 or 512 frames).
+          Tempo slices it into fixed <code>MAX_BLOCK_SIZE = 128</code> frame chunks, runs <code>AudioEngine::process</code>
+          into a pre-allocated planar stereo scratch <code>StereoBuffer</code>, interleaves into the output slice, and
+          wraps the entire callback in <code>catch_unwind</code>. If a panic ever happens, an atomic
+          <code>faulted</code> latch flips to <code>true</code> and every future callback writes pure silence instead of
+          re-entering corrupted state.
+        </p>
+
+        <h2>2. Compiling <code>Project</code> into <code>ArrangementSnapshot</code></h2>
+        <p>
+          The UI edits <code>Project</code> freely (mutable <code>Vec</code>s, <code>HashMap</code> of assets,
+          musical <code>Tick</code>s). The audio thread <strong>never touches <code>Project</code></strong>. Instead,
+          whenever the project changes, the UI thread compiles an immutable, self-contained
+          <code>ArrangementSnapshot</code> (<code>snapshot.rs</code>) with all expensive math already resolved:
+        </p>
+
+        <div class="diagram">
+          <div class="diagram-head">
+            <span>ArrangementSnapshot · Pre-Resolved Memory Layout Compiled on UI Thread</span>
+            <span>crates/tempo-engine/src/snapshot.rs</span>
+          </div>
+          <svg viewBox="0 0 780 186" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ArrangementSnapshot Layout">
+            <defs>
+              <marker id="arr-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-accent-stroke)"/>
+              </marker>
+            </defs>
+
+            <!-- tracks vec -->
+            <rect x="20" y="20" width="278" height="146" rx="8" fill="var(--svg-node)" stroke="var(--svg-stroke-strong)"/>
+            <text x="34" y="42" class="svg-title">snapshot.tracks: Vec&lt;SnapshotTrack&gt;</text>
+
+            <rect x="34" y="54" width="250" height="30" rx="4" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="44" y="73" class="svg-sub">Track 0 · gain: 0.78 · clip_range: 0..2</text>
+
+            <rect x="34" y="90" width="250" height="30" rx="4" fill="var(--svg-node-alt)" stroke="var(--svg-stroke)"/>
+            <text x="44" y="109" class="svg-sub">Track 1 · gain: 0.00 (muted) · 2..2</text>
+
+            <rect x="34" y="126" width="250" height="30" rx="4" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="44" y="145" class="svg-sub">Track 2 · gain: 0.90 · clip_range: 2..5</text>
+
+            <!-- flat clips vec -->
+            <rect x="358" y="20" width="402" height="146" rx="8" fill="var(--svg-node)" stroke="var(--svg-stroke-strong)"/>
+            <text x="372" y="42" class="svg-title">snapshot.clips: Vec&lt;SnapshotClip&gt; (flat, grouped)</text>
+
+            <rect x="372" y="54" width="146" height="44" rx="4" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="382" y="72" class="svg-sub">[0..2] Track 0 clips</text>
+            <text x="382" y="88" class="svg-label">start/end in u64 smp</text>
+
+            <rect x="526" y="54" width="220" height="44" rx="4" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="536" y="72" class="svg-sub">[2..5] Track 2 clips</text>
+            <text x="536" y="88" class="svg-label">Arc&lt;AudioData&gt; + sr_ratio</text>
+
+            <rect x="372" y="110" width="374" height="44" rx="4" fill="var(--svg-node-alt)" stroke="var(--svg-stroke)"/>
+            <text x="382" y="128" class="svg-sub">Pre-baked: effective_gain · loop_start/end_sample</text>
+            <text x="382" y="144" class="svg-label">end_sample clamped to asset EOF so 2.5 ms fade hits 0.0</text>
+
+            <line x1="284" y1="69" x2="370" y2="76" stroke="var(--svg-accent-stroke)" stroke-width="1.3" marker-end="url(#arr-s)"/>
+            <line x1="284" y1="141" x2="524" y2="76" stroke="var(--svg-accent-stroke)" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#arr-s)"/>
+          </svg>
+        </div>
+
+        <ul>
+          <li><strong>Sample-space timing:</strong> Every clip's <code>start_sample</code> and <code>end_sample</code> are converted from musical ticks to output device <code>u64</code> samples upfront.</li>
+          <li><strong>EOF clamping:</strong> <code>playable_out_frames = (asset.frame_count() - source_offset) / sample_rate_ratio</code>. Capping <code>end_sample</code> here ensures a clip stretched past its audio file's end still finishes its 2.5 ms fade-out before hitting silence.</li>
+          <li><strong>Pre-resolved solo/mute:</strong> <code>effective_gain</code> is already <code>0.0</code> for muted tracks or non-soloed tracks when any track is soloed — the RT loop doesn't even branch on mute/solo flags.</li>
+          <li><strong>Contiguous per-track clips:</strong> Grouping clips into one flat <code>Vec</code> indexed by <code>track.clip_range</code> makes per-track mixing cache-friendly and eliminates scanning unrelated clips.</li>
+        </ul>
+
+        <h2>3. The Lock-Free UI ↔ Audio Boundary</h2>
+        <p>
+          Four wait-free/lock-free channels connect <code>AudioHost</code> (UI thread) to <code>AudioEngine</code> (RT thread):
+        </p>
+
+        <div class="diagram">
+          <div class="diagram-head">
+            <span>Lock-Free Channels Between AudioHost (UI) and AudioEngine (RT)</span>
+            <span>crates/tempo-engine/src/{host,engine,telemetry}.rs</span>
+          </div>
+          <svg viewBox="0 0 780 264" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Lock-Free Audio Channels">
+            <defs>
+              <marker id="arr-e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-arrow)"/>
+              </marker>
+              <marker id="arr-ew" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-warn-stroke)"/>
+              </marker>
+              <marker id="arr-ea" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-accent-stroke)"/>
+              </marker>
+            </defs>
+
+            <!-- UI side -->
+            <rect x="20" y="24" width="178" height="216" rx="8" fill="var(--svg-node)" stroke="var(--svg-stroke-strong)"/>
+            <text x="34" y="48" class="svg-title">AudioHost</text>
+            <text x="34" y="64" class="svg-accent">UI / Control Thread</text>
+            <text x="34" y="92" class="svg-sub">sync_project()</text>
+            <text x="34" y="108" class="svg-sub">seek_tick()</text>
+            <text x="34" y="124" class="svg-sub">play() / pause()</text>
+            <text x="34" y="152" class="svg-sub">collect_garbage()</text>
+            <text x="34" y="168" class="svg-label">Collector::collect()</text>
+            <text x="34" y="198" class="svg-sub">playhead_tick()</text>
+            <text x="34" y="214" class="svg-label">120 Hz extrapolation</text>
+
+            <!-- RT side -->
+            <rect x="582" y="24" width="178" height="216" rx="8" fill="var(--svg-node-warn)" stroke="var(--svg-warn-stroke)"/>
+            <text x="596" y="48" class="svg-title">AudioEngine</text>
+            <text x="596" y="64" class="svg-warn">CoreAudio RT Thread</text>
+            <text x="596" y="92" class="svg-sub">drain_commands()</text>
+            <text x="596" y="108" class="svg-label">self.snapshot = new</text>
+            <text x="596" y="138" class="svg-sub">AudioRenderer</text>
+            <text x="596" y="154" class="svg-label">render 128-smp slice</text>
+            <text x="596" y="186" class="svg-sub">publish_transport()</text>
+            <text x="596" y="202" class="svg-sub">AtomicMeter.record</text>
+            <text x="596" y="218" class="svg-label">0 alloc · 0 locks</text>
+
+            <!-- Channel 1: cmd ring -->
+            <rect x="242" y="34" width="296" height="44" rx="6" fill="var(--svg-node-alt)" stroke="var(--svg-warn-stroke)"/>
+            <text x="256" y="53" class="svg-title">cmd_tx → rtrb (64) → cmd_rx</text>
+            <text x="256" y="68" class="svg-sub">Play · Pause · Seek · SwapSnapshot</text>
+            <line x1="198" y1="56" x2="240" y2="56" stroke="var(--svg-warn-stroke)" stroke-width="1.4" marker-end="url(#arr-ew)"/>
+            <line x1="538" y1="56" x2="580" y2="56" stroke="var(--svg-warn-stroke)" stroke-width="1.4" marker-end="url(#arr-ew)"/>
+
+            <!-- Channel 2: intrusive RT GC stack -->
+            <rect x="242" y="94" width="296" height="42" rx="6" fill="var(--svg-node-alt)" stroke="var(--svg-stroke)"/>
+            <text x="256" y="113" class="svg-title">Collector ← GC stack ← RtBox / RtArc</text>
+            <text x="256" y="128" class="svg-sub">Unbounded lock-free stack; swap(null) on UI</text>
+            <line x1="582" y1="115" x2="540" y2="115" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-e)"/>
+            <line x1="242" y1="115" x2="200" y2="115" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-e)"/>
+
+            <!-- Channel 3: triple buffer -->
+            <rect x="242" y="150" width="296" height="42" rx="6" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="256" y="169" class="svg-title">TransportTripleBuffer (3 Atomic Slots)</text>
+            <text x="256" y="184" class="svg-sub">playhead_samples · host_time_ns · seek_gen</text>
+            <line x1="582" y1="171" x2="540" y2="171" stroke="var(--svg-accent-stroke)" stroke-width="1.4" marker-end="url(#arr-ea)"/>
+            <line x1="242" y1="171" x2="200" y2="171" stroke="var(--svg-accent-stroke)" stroke-width="1.4" marker-end="url(#arr-ea)"/>
+
+            <!-- Channel 4: atomic meters -->
+            <rect x="242" y="204" width="296" height="36" rx="6" fill="var(--svg-node-alt)" stroke="var(--svg-stroke)"/>
+            <text x="256" y="226" class="svg-title">AtomicMeter[128] + master + clipped</text>
+            <line x1="582" y1="222" x2="540" y2="222" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-e)"/>
+            <line x1="242" y1="222" x2="200" y2="222" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-e)"/>
+          </svg>
+        </div>
+
+        <h3>How Tempo's Intrusive RT GC (<code>gc.rs</code>) Guarantees Zero RT Frees</h3>
+        <p>
+          Instead of maintaining bounded drop ring buffers per type, Tempo uses a unified lock-free deferred-reclamation
+          garbage collector (<code>Collector</code>, <code>GcHandle</code>, <code>RtBox&lt;T&gt;</code>, and
+          <code>RtArc&lt;T&gt;</code>). Every heap allocation embeds an inline <code>NodeHeader</code>
+          (<code>next: AtomicPtr</code>, type-erased <code>drop_fn</code>, and <code>Arc&lt;CollectorInner&gt;</code>).
+          When <code>self.snapshot = new_snap</code> drops the old <code>RtBox&lt;ArrangementSnapshot&gt;</code> on the
+          audio thread (or when the last <code>RtArc&lt;T&gt;</code> drops), its <code>Drop</code> impl pushes itself
+          onto <code>CollectorInner::head</code> via a 3-line lock-free CAS — <strong>unbounded and never full</strong>.
+          On the UI thread, <code>Collector::collect()</code> detaches the entire stack in one atomic
+          <code>head.swap(null, Acquire)</code> and runs every destructor off-thread. On shutdown,
+          <code>Collector::drop</code> swaps in a <code>CLOSED_SENTINEL</code> so any late drops free directly with zero leaks.
+        </p>
+
+        <h3>Interactive Explorer · <code>TransportTripleBuffer</code></h3>
+        <p>
+          A <code>TransportTelemetry</code> snapshot has four fields (<code>playhead_samples</code>,
+          <code>host_time_ns</code>, <code>applied_seek_gen</code>, <code>is_playing</code>) that must be read
+          together as a consistent whole. Click below to watch how 3 slots let the audio thread publish and the UI
+          thread read with a single atomic byte swap (<code>published</code> + <code>DIRTY_BIT</code>) and zero locks:
+        </p>
+        <div class="lab">
+          <div class="lab-head">
+            <span class="lab-title">TransportTripleBuffer · Wait-Free 3-Slot Atomic Swap</span>
+            <div class="lab-actions">
+              <button id="tb-publish" type="button" class="btn">RT: publish()</button>
+              <button id="tb-read" type="button" class="btn">UI: read()</button>
+              <button id="tb-reset" type="button" class="btn">Reset</button>
+            </div>
+          </div>
+          <div class="lab-body">
+            <div id="tb-slots" class="slot-grid"></div>
+            <div id="tb-log" class="lab-log"></div>
+          </div>
+        </div>
+
+        <h2>4. Inside One 128-Frame Block (<code>AudioRenderer</code>)</h2>
+        <p>
+          Every call to <code>AudioEngine::process(&amp;mut buf, frames)</code> runs <code>drain_commands()</code>
+          and then hands control to <code>AudioRenderer::render_block()</code> (<code>renderer.rs</code>). Here is
+          the exact signal flow of a single 128-frame block from top to bottom:
+        </p>
+
+        <div class="diagram">
+          <div class="diagram-head">
+            <span>AudioRenderer::render_block · Exact Per-Block Signal Flow</span>
+            <span>crates/tempo-engine/src/renderer.rs</span>
+          </div>
+          <svg viewBox="0 0 780 278" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AudioRenderer Signal Flow">
+            <defs>
+              <marker id="arr-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-arrow)"/>
+              </marker>
+              <marker id="arr-ra" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-accent-stroke)"/>
+              </marker>
+            </defs>
+
+            <!-- Step 1: Loop Slicer -->
+            <rect x="20" y="18" width="224" height="66" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke-strong)"/>
+            <text x="34" y="39" class="svg-accent">STAGE 1 · TRANSPORT</text>
+            <text x="34" y="56" class="svg-title">Transport::next_slice()</text>
+            <text x="34" y="72" class="svg-sub">Splits block at loop_end</text>
+
+            <!-- Step 2: Track Smoothers -->
+            <rect x="278" y="18" width="224" height="66" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="292" y="39" class="svg-accent">STAGE 2 · PER TRACK</text>
+            <text x="292" y="56" class="svg-title">Gain &amp; Pan Smoothers</text>
+            <text x="292" y="72" class="svg-sub">5 ms · skip trig if settled</text>
+
+            <!-- Step 3: Clip Mix -->
+            <rect x="536" y="18" width="224" height="66" rx="6" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="550" y="39" class="svg-accent">STAGE 3 · PER CLIP</text>
+            <text x="550" y="56" class="svg-title">mix_clip_into_stereo()</text>
+            <text x="550" y="72" class="svg-sub">lerp · 2.5 ms fade · pan</text>
+
+            <!-- Step 4: Seek Crossfade -->
+            <rect x="536" y="114" width="224" height="66" rx="6" fill="var(--svg-node-warn)" stroke="var(--svg-warn-stroke)"/>
+            <text x="550" y="135" class="svg-warn">STAGE 4 · DE-CLICK</text>
+            <text x="550" y="152" class="svg-title">SeekCrossfade (5 ms)</text>
+            <text x="550" y="168" class="svg-sub">new·w + old·(1-w) cosine</text>
+
+            <!-- Step 5: Track Meter + Sum -->
+            <rect x="278" y="114" width="224" height="66" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="292" y="135" class="svg-accent">STAGE 5 · SUM BUS</text>
+            <text x="292" y="152" class="svg-title">Track Meter + Master Sum</text>
+            <text x="292" y="168" class="svg-sub">out[L/R] += track_buf[L/R]</text>
+
+            <!-- Step 6: Play Fade + Sanitizer -->
+            <rect x="20" y="114" width="224" height="66" rx="6" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="34" y="135" class="svg-accent">STAGE 6 · MASTER OUT</text>
+            <text x="34" y="152" class="svg-title">play_fade + sanitize_slice</text>
+            <text x="34" y="168" class="svg-sub">3 ms · NaN/sub · ±1.0 cap</text>
+
+            <!-- Bottom note box -->
+            <rect x="20" y="206" width="740" height="54" rx="6" fill="var(--svg-node-alt)" stroke="var(--svg-stroke)"/>
+            <text x="36" y="227" class="svg-title">Paused Fast-Path (!is_audible()):</text>
+            <text x="252" y="227" class="svg-sub">Clears out, snaps track smoothers to target, zeroes master meter, returns.</text>
+            <text x="36" y="246" class="svg-label">While play_fade &gt; 1e-5 after Pause, render_pos advances the 3 ms tail while playhead_samples stays parked.</text>
+
+            <!-- Arrows -->
+            <line x1="244" y1="51" x2="276" y2="51" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-r)"/>
+            <line x1="502" y1="51" x2="534" y2="51" stroke="var(--svg-accent-stroke)" stroke-width="1.3" marker-end="url(#arr-ra)"/>
+            <line x1="648" y1="84" x2="648" y2="112" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-r)"/>
+            <line x1="536" y1="147" x2="504" y2="147" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-r)"/>
+            <line x1="278" y1="147" x2="246" y2="147" stroke="var(--svg-accent-stroke)" stroke-width="1.3" marker-end="url(#arr-ra)"/>
+          </svg>
+        </div>
+
+        <h3>The Dual-Cursor Trick: <code>playhead_samples</code> vs <code>render_pos</code></h3>
+        <p>
+          Look at <code>Transport</code> (<code>transport.rs</code>): it stores <strong>two</strong> positions:
+        </p>
+        <ul>
+          <li><strong><code>playhead_samples</code></strong> — the logical transport position reported to the UI.</li>
+          <li><strong><code>render_pos</code></strong> — where the renderer actually reads audio samples.</li>
+        </ul>
+        <p>
+          Why two? When you press Pause, <code>is_playing</code> becomes <code>false</code> and <code>play_fade</code>
+          begins a 3 ms ramp down to <code>0.0</code>. During those 3 ms (~144 samples), <code>playhead_samples</code>
+          stays parked at the stop point, while <code>render_pos</code> keeps advancing so the fade-out smoothly decays
+          live audio instead of repeating one frozen sample. And if a <code>Seek</code> and <code>Pause</code> arrive
+          in the same block (<code>engine.rs:127</code>), <code>restore_render_pos(prev_pos)</code> keeps the fade-out
+          tail on the <em>old</em> audio so the new seek destination never leaks a blip!
+        </p>
+
+        <h3>Resampling &amp; Constant-Power Panning</h3>
+        <p>
+          Inside <code>mix_clip_into_stereo</code> (<code>renderer.rs:524</code>), each sample index <code>i</code> in
+          the overlapping range maps directly to the source asset's native sample rate:
+        </p>
+        <pre><code>let frame_in_clip = (slice_start + i as u64) - clip.start_sample;
+let src_pos       = clip.source_offset_samples + frame_in_clip as f64 * clip.sample_rate_ratio;
+let sample        = sample_channel_lerp(src_channel, src_pos);   // linear interpolation + NaN guard
+let gain          = mix.gains[i] * clip.gain * clip_edge_fade(frame_in_clip, clip_len, clip_fade_frames);</code></pre>
+        <p>
+          Panning uses a <strong>constant-power law</strong> scaled by <code>√2</code> so center pan
+          (<code>pan = 0.0</code>) produces exact unity <code>(1.0, 1.0)</code> and perceived loudness stays level as
+          you pan left/right:
+        </p>
+        <pre><code>angle = (pan.clamp(-1.0, 1.0) + 1.0) * (π / 4.0)   // maps [-1..1] → [0..π/2]
+pan_l = cos(angle) * √2   // center (π/4) → 1.0, full left (0) → √2, full right (π/2) → 0.0
+pan_r = sin(angle) * √2</code></pre>
+        <p>
+          When <code>slot.pan.is_settled()</code> is true (nearly always!), <code>constant_power_pan</code> runs
+          <strong>once per slice</strong> instead of 128 times per track.
+        </p>
+
+        <h3>All Five Anti-Click Envelopes at a Glance</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Mechanism</th>
+              <th class="num">Duration</th>
+              <th>Curve</th>
+              <th>What Click It Prevents</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>track_slots[i].gain</code></td>
+              <td class="num">5.0 ms</td>
+              <td>One-pole exponential</td>
+              <td>Zipper noise on fader drags, Mute, and Solo toggles.</td>
+            </tr>
+            <tr>
+              <td><code>track_slots[i].pan</code></td>
+              <td class="num">5.0 ms</td>
+              <td>One-pole + cos/sin</td>
+              <td>Stepped stereo shifts during pan moves.</td>
+            </tr>
+            <tr>
+              <td><code>play_fade</code></td>
+              <td class="num">3.0 ms</td>
+              <td>One-pole exponential</td>
+              <td>DC step click on Play start and Pause stop.</td>
+            </tr>
+            <tr>
+              <td><code>SeekCrossfade</code></td>
+              <td class="num">5.0 ms</td>
+              <td>Raised cosine <code>½(1 - cos πt)</code></td>
+              <td>Phase jump when scrubbing the ruler, jumping to RTZ, or wrapping a loop mid-clip.</td>
+            </tr>
+            <tr>
+              <td><code>clip_edge_fade</code></td>
+              <td class="num">2.5 ms</td>
+              <td>Linear ramp (both ends)</td>
+              <td>Non-zero-crossing clicks on trimmed or split clip edges.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h3>Interactive Explorer · <code>Transport::next_slice</code></h3>
+        <p>
+          A 128-frame render block cannot cross <code>loop_end</code> linearly. Instead, <code>render_block</code> loops
+          until all 128 frames are filled, asking <code>Transport::next_slice(cur_pos, remaining)</code> for the next
+          monotonic segment. Pick a scenario to see the exact slices and crossfade triggers:
+        </p>
+        <div class="lab">
+          <div class="lab-head">
+            <span class="lab-title">Transport::next_slice · 128-Frame Block Partitioner</span>
+            <div class="lab-actions">
+              <button type="button" class="btn" data-slice-preset="normal">Linear</button>
+              <button type="button" class="btn" data-slice-preset="wrap">Loop Wrap</button>
+              <button type="button" class="btn" data-slice-preset="micro">Sub-Block (32 smp)</button>
+            </div>
+          </div>
+          <div class="lab-body">
+            <div id="slice-bar" class="slice-bar"></div>
+            <div id="slice-log" class="lab-log"></div>
+          </div>
+        </div>
+
+        <h2>5. Smooth 120 Hz Playhead Tracking (<code>host.rs::playhead_tick</code>)</h2>
+        <p>
+          CoreAudio callbacks fire at the hardware buffer cadence (e.g. every 2.67 ms or 10.67 ms), completely
+          unsynchronized with macOS's 120 Hz ProMotion display refresh (8.33 ms). Drawing the raw callback sample
+          position would visibly stutter. <code>AudioHost::playhead_tick</code> turns coarse audio snapshots into
+          silky 120 Hz motion using four guards:
+        </p>
+        <ol>
+          <li><strong>Seek generation gate:</strong> Every UI seek bumps <code>seek_gen</code> and sends it inside <code>EngineCommand::Seek { sample, generation }</code>. Until the triple buffer reports <code>applied_seek_gen == seek_gen</code>, the UI displays <code>last_seek_sample</code> so the needle never jumps backward to pre-seek audio.</li>
+          <li><strong>Monotonic extrapolation (capped at 30 ms):</strong> <code>extrapolated = snap.playhead_samples + dt_sec.clamp(0.0, 0.03) * sample_rate</code>. The 30 ms cap ensures an OS audio stall freezes the playhead rather than sending it flying across the timeline.</li>
+          <li><strong>Loop-circle wrap:</strong> When looping and <code>extrapolated &gt;= loop_end</code>, it wraps modulo <code>loop_len</code> back into <code>[loop_start, loop_end)</code>.</li>
+          <li><strong>Circular monotonic filter:</strong> Because wall-clock extrapolation can run a hair ahead of the next real audio callback, small backward jitter is suppressed using circular forward distance <code>(extrapolated - last).rem_euclid(loop_len) &lt; 0.75 * loop_len</code> — keeping forward motion smooth even right across the loop wrap seam.</li>
+        </ol>
+
+        <h2>6. Offline 24-Bit WAV Bounce (<code>bounce.rs</code>)</h2>
+        <p>
+          Offline export (<code>Cmd+Shift+R</code>) spawns a worker thread that compiles an
+          <code>ArrangementSnapshot</code> and drives the <strong>exact same <code>AudioRenderer::render_block</code></strong>
+          in a tight loop (no CPAL, no real-time clock):
+        </p>
+        <ul>
+          <li><code>renderer.start_offline(start_sample)</code> disables looping and resets <code>play_fade</code> to <code>1.0</code> so frame 0 starts at full unity gain (no 3 ms fade-in eating the first transient!).</li>
+          <li>Each stereo <code>f32</code> frame is clamped to <code>[-1.0, 1.0]</code> and packed as signed <strong>24-bit little-endian PCM</strong> (3 bytes/channel, 6 bytes/frame via <code>float_to_i24</code>).</li>
+          <li>RIFF header sizes use checked <code>u32</code> arithmetic (<code>checked_mul</code>, <code>checked_add(36)</code>) to reject bounces exceeding the 4 GiB WAV limit before touching disk.</li>
+          <li>Output streams to a sibling <code>.tmp</code> file, flushes, and atomically <code>rename()</code>s to the final path so a failed or interrupted export never leaves a corrupt <code>.wav</code>.</li>
+        </ul>
+
+        <h2>Complete <code>tempo-engine</code> File Map</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>File</th>
+              <th>Responsibility</th>
+              <th class="num">Lines</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="path">tempo-engine/src/snapshot.rs</td>
+              <td>Compiles <code>Project</code> → immutable <code>ArrangementSnapshot</code> (sample positions, EOF clamp, grouped clips).</td>
+              <td class="num">133</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-engine/src/transport.rs</td>
+              <td><code>Transport</code> dual cursors (<code>playhead_samples</code>, <code>render_pos</code>) + <code>next_slice()</code> loop splitter.</td>
+              <td class="num">150</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-engine/src/renderer.rs</td>
+              <td>Pure zero-alloc <code>AudioRenderer</code>: smoothers, pan, lerp clip mixer, <code>SeekCrossfade</code>, <code>sanitize_slice</code>.</td>
+              <td class="num">568</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-engine/src/gc.rs</td>
+              <td>Intrusive lock-free RT garbage collector (<code>Collector</code>, <code>GcHandle</code>, <code>RtBox&lt;T&gt;</code>, <code>RtArc&lt;T&gt;</code>).</td>
+              <td class="num">318</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-engine/src/engine.rs</td>
+              <td>RT wrapper <code>AudioEngine</code>: drains <code>cmd_rx</code>, swaps <code>RtBox</code> snapshots, drives <code>AudioRenderer</code> + tests.</td>
+              <td class="num">530</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-engine/src/telemetry.rs</td>
+              <td>Wait-free <code>TransportTripleBuffer</code>, <code>AtomicMeter</code> (<code>fetch_max</code>), clip/fault flags, RMS/peak helper.</td>
+              <td class="num">302</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-engine/src/host.rs</td>
+              <td>CPAL stream setup (<code>F32</code>/<code>I16</code>), panic-safe callback, <code>sync_project</code>, <code>collect_garbage</code>, 120 Hz clock.</td>
+              <td class="num">272</td>
+            </tr>
+            <tr>
+              <td class="path">tempo-engine/src/bounce.rs</td>
+              <td>24-bit stereo WAV encoder reusing <code>AudioRenderer</code> with checked RIFF sizes and atomic rename.</td>
+              <td class="num">266</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>What Breaks If You Remove X?</h2>
+        <div class="probe-list">
+          <details class="probe">
+            <summary>Why does <code>AudioHost</code> declare <code>_stream: Stream</code> <em>before</em> <code>collector: Collector</code>, and why does <code>Collector::drop</code> swap in <code>CLOSED_SENTINEL</code>?</summary>
+            <div class="probe-body">
+              <p>Rust drops struct fields in declaration order, so declaring <code>_stream</code> first guarantees the CoreAudio RT callback thread is stopped and joined before <code>Collector::drop</code> runs. Swapping <code>CLOSED_SENTINEL</code> into <code>head</code> then drains all queued nodes and ensures any remaining <code>RtBox</code>/<code>RtArc</code> (such as one sitting in <code>cmd_rx</code>) dropped afterward frees itself directly instead of leaking into an uncollected list.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>SeekCrossfade</code> carry <code>max_clip_start: Option&lt;u64&gt;</code> on loop wraps?</summary>
+            <div class="probe-body">
+              <p>When looping bars 1–2 and a clip starts right at bar 3 (<code>loop_end</code>), the outgoing crossfade tail renders samples starting from <code>old_pos = loop_end</code>. Without excluding clips with <code>start_sample &gt;= loop_end</code>, 5 ms of bar 3's attack transient would bleed into a silent loop wrapping back to bar 1.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>What happens if <code>Seek</code> and <code>Pause</code> arrive in the same block while playing, and we didn't call <code>restore_render_pos(prev_pos)</code>?</summary>
+            <div class="probe-body">
+              <p><code>Seek</code> moves <code>render_pos</code> to the new position and <code>Pause</code> starts a 3 ms fade-out tail. Without restoring <code>render_pos</code> to <code>prev_pos</code>, those 3 ms of fade-out would play a brief audible burst from the <em>seek destination</em> right as you stopped.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>render_block</code> snap all track smoothers to target while <code>!is_audible()</code>?</summary>
+            <div class="probe-body">
+              <p>Suppose a track is at gain 1.0, you pause, mute the track (target becomes 0.0), and press Play. Because smoothers only tick when rendering audio, an unsnapped smoother would still be at 1.0 on Play and emit a 5 ms unmuted burst before ramping down to 0.0 (covered by <code>mute_while_paused_does_not_leak_burst_on_play</code>).</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>TransportTelemetry</code> include <code>applied_seek_gen</code>?</summary>
+            <div class="probe-body">
+              <p>Seeks are asynchronous over <code>cmd_tx</code>. Between the moment the UI pushes a Seek and the next audio callback drains it, the triple buffer still holds the old pre-seek position. Comparing <code>snap.applied_seek_gen == self.seek_gen</code> prevents the playhead from flickering backward for one frame right after clicking the ruler.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>AtomicMeter</code> store IEEE-754 float bits inside <code>AtomicU32</code> and call <code>fetch_max</code>?</summary>
+            <div class="probe-body">
+              <p>For non-negative finite IEEE-754 floats (clamped to <code>0.0..=8.0</code>), unsigned integer ordering matches float magnitude exactly. That lets the audio thread accumulate peaks across multiple 128-sample callbacks per UI frame with a single lock-free atomic instruction, and the UI drains them cleanly with <code>swap(0)</code>.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ==================== 05. APP STATE & VIEWPORT ==================== -->
+      <section class="page" id="page-app-state">
+        <p class="eyebrow">05 · Layer 4</p>
+        <h1>App State &amp; Viewport</h1>
+        <p class="lead">
+          <code>AppState</code> is the main-thread coordinator connecting <code>Project</code> edits, undo history,
+          audio synchronization, meter ballistics, background bounces, and the timeline camera.
+        </p>
+
+        <h2 class="first">Submodule Structure (<code>crates/tempo/src/app/</code>)</h2>
+        <div class="diagram">
+          <div class="diagram-head">
+            <span>AppState Ownership &amp; Sync Ordering</span>
+            <span>crates/tempo/src/app/{mod,undo,bounce,meters}.rs</span>
+          </div>
+          <svg viewBox="0 0 780 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AppState Submodules">
+            <defs>
+              <marker id="arr-app" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-arrow)"/>
+              </marker>
+            </defs>
+
+            <rect x="20" y="20" width="210" height="178" rx="8" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="34" y="44" class="svg-title">app/mod.rs · AppState</text>
+            <text x="34" y="64" class="svg-sub">project: Project</text>
+            <text x="34" y="80" class="svg-sub">viewport: Viewport</text>
+            <text x="34" y="96" class="svg-sub">cursor: CursorState</text>
+            <text x="34" y="112" class="svg-sub">selected_clip: Option</text>
+            <text x="34" y="128" class="svg-sub">active_drag: Option</text>
+            <text x="34" y="148" class="svg-accent">audio_dirty: bool</text>
+            <text x="34" y="164" class="svg-accent">audio_seek_dirty: bool</text>
+            <text x="34" y="182" class="svg-label">flush_audio_sync() order</text>
+
+            <rect x="276" y="20" width="224" height="80" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="290" y="42" class="svg-title">app/undo.rs · UndoStack</text>
+            <text x="290" y="59" class="svg-sub">UndoEntry { project, selected }</text>
+            <text x="290" y="74" class="svg-sub">100-deep · gesture coalescing</text>
+            <text x="290" y="88" class="svg-label">scroll BPM 350 ms window</text>
+
+            <rect x="520" y="20" width="240" height="80" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="534" y="42" class="svg-title">app/bounce.rs · BounceJob</text>
+            <text x="534" y="59" class="svg-sub">mpsc::Receiver + worker thread</text>
+            <text x="534" y="74" class="svg-sub">Idle → Running → Finished/Failed</text>
+            <text x="534" y="88" class="svg-label">tempo-bounce-{ms}-{seq}.wav</text>
+
+            <rect x="276" y="118" width="224" height="80" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="290" y="140" class="svg-title">app/meters.rs · MeterBank</text>
+            <text x="290" y="157" class="svg-sub">MeterBallistics (track + master)</text>
+            <text x="290" y="172" class="svg-sub">1.0 s peak hold + decay</text>
+            <text x="290" y="186" class="svg-label">drives CVDisplayLink tail</text>
+
+            <rect x="520" y="118" width="240" height="80" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="534" y="140" class="svg-title">viewport.rs · Viewport</text>
+            <text x="534" y="157" class="svg-sub">scroll_x_beats · px_per_beat</text>
+            <text x="534" y="172" class="svg-sub">GridLevels::for_zoom()</text>
+            <text x="534" y="186" class="svg-label">monotonic snap 4..480 px/beat</text>
+
+            <line x1="230" y1="60" x2="274" y2="60" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-app)"/>
+            <line x1="230" y1="156" x2="274" y2="156" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-app)"/>
+          </svg>
+        </div>
+
+        <h2>Cursor Semantics &amp; Ordered Audio Sync</h2>
+        <p>
+          <code>CursorState</code> deliberately tracks three distinct musical positions (standard DAW behavior):
+        </p>
+        <ul>
+          <li><strong><code>playhead</code></strong> — the live moving transport needle (or parked on <code>insert_marker</code> when stopped).</li>
+          <li><strong><code>insert_marker</code></strong> — where clicking a clip body or empty lane drops the start flag without interrupting playback. Pressing <code>Space</code> starts from here and returns here on stop.</li>
+          <li><strong><code>paused_playhead</code></strong> — where playback last stopped, so <code>Shift+Space</code> resumes seamlessly.</li>
+        </ul>
+
+        <div class="callout">
+          <div class="callout-title">Critical Ordering Invariant · SwapSnapshot Before Seek</div>
+          <p>
+            When BPM changes (or Undo restores a different tempo), the sample index corresponding to <code>cursor.playhead</code> changes too.
+            <code>flush_audio_sync()</code> guarantees <code>audio.sync_project()</code> succeeds <strong>before</strong> sending
+            <code>audio.seek_tick()</code>. If the command ring is momentarily full, <code>flush_audio_sync()</code> returns early and retries
+            on the next frame so a Seek never lands against the old tempo snapshot.
+          </p>
+        </div>
+
+        <h2>Viewport &amp; Monotonic Adaptive Grid</h2>
+        <p>
+          <code>Viewport</code> converts between musical beats and timeline pixels (<code>beat_to_x</code>, <code>x_to_beat</code>,
+          <code>zoom_at</code>). <code>GridLevels::for_zoom(px_per_beat)</code> chooses <code>major_step</code> (bars),
+          <code>beat_step</code> (beats), and <code>sub_step</code> (1/8, 1/16, 1/32).
+        </p>
+        <p>
+          To guarantee zooming in <em>never</em> makes snapping coarser, <code>sub_step</code> picks the finest subdivision that
+          already meets <code>SUB_ACTIVE_PX = 16.5 px</code> (the visibility/snap threshold), and only exposes a finer fading
+          subdivision when no coarser sub-step is active yet. At default zoom (<code>48 px/beat</code>), 8th notes are 24 px apart
+          and active, so the grid and status bar agree on <code>Snap 1/8</code>.
+        </p>
+
+        <h2>What Breaks If You Remove X?</h2>
+        <div class="probe-list">
+          <details class="probe">
+            <summary>Why does <code>drop_audio_file</code> capture the undo snapshot <em>before</em> calling <code>project.register_asset(audio)</code>?</summary>
+            <div class="probe-body">
+              <p>If undo were captured inside <code>apply(AddAudioClip)</code> after <code>register_asset</code>, pressing <code>Cmd+Z</code> would remove the clip but leave the newly decoded <code>Arc&lt;AudioData&gt;</code> orphaned inside <code>project.assets</code> forever (and pinned in GPU waveform memory).</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>What happens if the background bounce thread panics without sending on its <code>mpsc</code> channel?</summary>
+            <div class="probe-body">
+              <p><code>BounceJob::poll</code> explicitly handles <code>TryRecvError::Disconnected</code> by transitioning <code>BounceStatus::Running</code> to <code>BounceStatus::Failed</code> instead of wedging the Export button in "Exporting" indefinitely.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>AppState::demo_offline()</code> exist separately from <code>AppState::demo()</code>?</summary>
+            <div class="probe-body">
+              <p>Headless tests and <code>--screenshot</code> renders need the full demo project without opening a live CoreAudio output stream (which would hijack audio hardware or fail in CI/sandboxed runs).</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ==================== 06. UI FRAMEWORK ==================== -->
+      <section class="page" id="page-ui-framework">
+        <p class="eyebrow">06 · Layer 5</p>
+        <h1>Custom Immediate-Mode UI Framework</h1>
+        <p class="lead">
+          Tempo builds its entire interface with three composable primitives — <code>Div</code>, <code>Text</code>,
+          and <code>Canvas</code> — evaluated in four clean phases each frame, backed by a lightweight retained <code>InteractionState</code>.
+        </p>
+
+        <h2 class="first">The 4-Phase Frame Loop</h2>
+        <div class="diagram">
+          <div class="diagram-head">
+            <span>render_ui_frame() · Four Deterministic Phases Per Frame</span>
+            <span>crates/tempo/src/ui/{mod,layout,div,element}.rs</span>
+          </div>
+          <svg viewBox="0 0 780 154" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="4-Phase UI Frame Loop">
+            <defs>
+              <marker id="arr-u" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-arrow)"/>
+              </marker>
+              <marker id="arr-ua" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-accent-stroke)"/>
+              </marker>
+            </defs>
+
+            <rect x="16" y="24" width="166" height="84" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="28" y="46" class="svg-accent">PHASE 1</text>
+            <text x="28" y="64" class="svg-title">measure()</text>
+            <text x="28" y="81" class="svg-sub">Bottom-up intrinsic</text>
+            <text x="28" y="96" class="svg-sub">(w, h) + font metrics</text>
+
+            <rect x="208" y="24" width="166" height="84" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="220" y="46" class="svg-accent">PHASE 2</text>
+            <text x="220" y="64" class="svg-title">arrange()</text>
+            <text x="220" y="81" class="svg-sub">Top-down flex Rect</text>
+            <text x="220" y="96" class="svg-sub">Px · Auto · Grow/min</text>
+
+            <rect x="400" y="24" width="166" height="84" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke-strong)"/>
+            <text x="412" y="46" class="svg-accent">PHASE 3</text>
+            <text x="412" y="64" class="svg-title">prepaint()</text>
+            <text x="412" y="81" class="svg-sub">Hitboxes + clip rects</text>
+            <text x="412" y="96" class="svg-sub">Handlers (.take())</text>
+
+            <rect x="592" y="24" width="172" height="84" rx="6" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="604" y="46" class="svg-accent">PHASE 4</text>
+            <text x="604" y="64" class="svg-title">paint()</text>
+            <text x="604" y="81" class="svg-sub">Emit SceneBatch runs</text>
+            <text x="604" y="96" class="svg-sub">Quads · Waves · Text</text>
+
+            <line x1="182" y1="66" x2="206" y2="66" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-u)"/>
+            <line x1="374" y1="66" x2="398" y2="66" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-u)"/>
+            <line x1="566" y1="66" x2="590" y2="66" stroke="var(--svg-accent-stroke)" stroke-width="1.3" marker-end="url(#arr-ua)"/>
+
+            <!-- Atlas rollover loop -->
+            <path d="M 730 108 L 730 132 L 626 132 L 626 110" fill="none" stroke="var(--svg-accent-stroke)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arr-ua)"/>
+            <text x="598" y="146" class="svg-label">If glyph atlas resets mid-frame: repaint ONLY (never re-prepaint)</text>
+          </svg>
+        </div>
+
+        <h2>Retained Interaction State &amp; Drag Capture</h2>
+        <p>
+          Even though the UI tree is rebuilt every frame, <code>InteractionState&lt;S&gt;</code> persists across frames
+          using stable FNV-hashed <code>ElementId</code>s (e.g. <code>ElementId::new(("clip_header", clip_id))</code>):
+        </p>
+        <ul>
+          <li><strong>Reverse-order hit-testing:</strong> Hitboxes are tested back-to-front (respecting half-open <code>[min, max)</code> bounds intersected with each ancestor's <code>ClipStack</code>), so topmost elements always win.</li>
+          <li><strong>Drag capture survives culling:</strong> When a user drags a clip or fader and scrolls it off-screen, <code>replace_frame_data</code> preserves the captured <code>active</code> (or <code>middle_active</code>) element's handler and last known bounds until release.</li>
+          <li><strong>Click jitter tolerance &amp; no hover bleed:</strong> Moving 3 px on a click-only button (no <code>on_drag</code>) won't cancel the click as long as release is inside the button; while any element is actively captured, hover updates are suppressed for other elements.</li>
+          <li><strong><code>min_width</code> Grow freezing:</strong> In <code>arrange_children</code>, <code>Size::Grow</code> children whose proportional share drops below <code>min_width</code> freeze at <code>min_width</code> and redistribute the remainder — keeping the transport bar centered at 1280 px while preventing Export button overflow down to 720 px.</li>
+        </ul>
+
+        <h2>Views Built on Top</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>File</th>
+              <th>What It Builds</th>
+              <th class="num">Lines</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="path">transport.rs</td>
+              <td>3-zone macOS unified titlebar: RTZ/Play/Loop icons, LCD (bar/time/BPM drag+scroll), master meter, Export button.</td>
+              <td class="num">728</td>
+            </tr>
+            <tr>
+              <td class="path">arrangement/clip.rs</td>
+              <td>Clip culling, 16 px header move/Alt-dup, body IBeam cursor, adaptive edge trim handles, OKLab tinting &amp; waveform draw.</td>
+              <td class="num">608</td>
+            </tr>
+            <tr>
+              <td class="path">arrangement/ruler.rs</td>
+              <td>Bar/beat ticks, top loop brace (move + left/right handles — clicking never toggles looping), playhead flag.</td>
+              <td class="num">347</td>
+            </tr>
+            <tr>
+              <td class="path">arrangement/track_headers.rs</td>
+              <td>Scrollable track rows: 3 px hue strip, M/S toggle pills, gain rail + dB readout, vertical stereo meter.</td>
+              <td class="num">342</td>
+            </tr>
+            <tr>
+              <td class="path">arrangement/timeline.rs</td>
+              <td>Lanes, non-overlapping grid hierarchy, loop tint, z-ordered clips (selected last), playhead &amp; insert marker.</td>
+              <td class="num">239</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>What Breaks If You Remove X?</h2>
+        <div class="probe-list">
+          <details class="probe">
+            <summary>Why must <code>render_ui_frame</code> only re-run <code>paint()</code> — and never <code>prepaint()</code> — when the glyph atlas rolls over mid-frame?</summary>
+            <div class="probe-body">
+              <p><code>Div::prepaint</code> moves its <code>on_click</code>, <code>on_scroll</code>, and <code>on_middle_drag</code> closures into <code>PrepaintCx</code> using <code>.take()</code>. Running <code>prepaint</code> a second time on the same <code>Div</code> tree would register empty handlers and silently break all buttons for that frame.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>timeline.rs</code> skip <code>sub_step</code> grid lines that fall on <code>beat_step</code> multiples and <code>beat_step</code> lines on <code>major_step</code> multiples?</summary>
+            <div class="probe-body">
+              <p>Grid hairlines use translucent white alphas (3%, 5.5%, 10%). Drawing a sub-line, beat-line, and bar-line on top of the exact same physical pixel column stacks their alphas together, making bar lines brighter than intended and creating inconsistent visual weight across zoom levels.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>Div::paint</code> require <code>active &amp;&amp; hovered</code> before showing <code>active_bg</code>?</summary>
+            <div class="probe-body">
+              <p>Standard native button behavior: pressing down on a button and dragging your pointer off it before releasing should visually un-press the button so the user knows releasing outside will cancel the click.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ==================== 07. GPU RENDERER ==================== -->
+      <section class="page" id="page-gpu-renderer">
+        <p class="eyebrow">07 · Layer 6</p>
+        <h1>GPU Renderer &amp; WGSL Pipelines</h1>
+        <p class="lead">
+          Every pixel on screen — chrome, hairlines, rounded buttons, triangles, waveforms, and text — is drawn in
+          a single Metal render pass by replaying painter's-order <code>DrawRun</code>s across three instanced pipelines.
+        </p>
+
+        <h2 class="first">SceneBatch → UiRenderer → Three WGSL Pipelines</h2>
+        <div class="diagram">
+          <div class="diagram-head">
+            <span>Unified Render Path (Shared by Live Surface &amp; Offscreen PNG)</span>
+            <span>crates/tempo/src/{gpu,quad,waveform,text}.rs</span>
+          </div>
+          <svg viewBox="0 0 780 236" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="GPU Rendering Pipelines">
+            <defs>
+              <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-arrow)"/>
+              </marker>
+              <marker id="arr-ga" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-accent-stroke)"/>
+              </marker>
+            </defs>
+
+            <!-- SceneBatch -->
+            <rect x="20" y="34" width="186" height="168" rx="8" fill="var(--svg-node)" stroke="var(--svg-stroke-strong)"/>
+            <text x="34" y="58" class="svg-title">SceneBatch</text>
+            <text x="34" y="75" class="svg-label">exact painter's order</text>
+            <text x="34" y="102" class="svg-sub">runs: Vec&lt;DrawRun&gt;</text>
+            <text x="34" y="122" class="svg-sub">· Quads(0..42)</text>
+            <text x="34" y="138" class="svg-sub">· Waveform{id, 0..2}</text>
+            <text x="34" y="154" class="svg-sub">· Glyphs(0..118)</text>
+            <text x="34" y="170" class="svg-sub">· Quads(42..48)</text>
+            <text x="34" y="190" class="svg-accent">UiRenderer::encode_frame</text>
+
+            <!-- Pipeline 1: Quad -->
+            <rect x="260" y="18" width="290" height="60" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="274" y="39" class="svg-title">QuadPipeline · quad.wgsl</text>
+            <text x="274" y="55" class="svg-sub">InstanceBuffer&lt;QuadInstance&gt; (64 B)</text>
+            <text x="274" y="69" class="svg-label">Analytical SDF rects, borders, triangles</text>
+
+            <!-- Pipeline 2: Waveform -->
+            <rect x="260" y="88" width="290" height="64" rx="6" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="274" y="109" class="svg-title">WaveformPipeline · waveform.wgsl</text>
+            <text x="274" y="125" class="svg-sub">5-level mip pyramid: 16..4096</text>
+            <text x="274" y="140" class="svg-label">Cached per (AudioAssetId, Arc::as_ptr)</text>
+
+            <!-- Pipeline 3: Text -->
+            <rect x="260" y="162" width="290" height="60" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="274" y="183" class="svg-title">TextPipeline · text.wgsl</text>
+            <text x="274" y="199" class="svg-sub">FontSystem (4 Geist TTFs) → 1024² R8Unorm</text>
+            <text x="274" y="213" class="svg-label">Shelf-packed atlas + generation rollover</text>
+
+            <!-- Output target -->
+            <rect x="602" y="54" width="158" height="128" rx="8" fill="var(--svg-node-alt)" stroke="var(--svg-stroke-strong)"/>
+            <text x="616" y="78" class="svg-title">Render Target</text>
+            <text x="616" y="98" class="svg-sub">Single RenderPass</text>
+            <text x="616" y="114" class="svg-sub">6 verts / instance</text>
+            <text x="616" y="138" class="svg-accent">Live: CAMetalLayer</text>
+            <text x="616" y="156" class="svg-sub">CLI: --screenshot</text>
+            <text x="616" y="170" class="svg-label">Rgba8UnormSrgb</text>
+
+            <line x1="206" y1="88" x2="258" y2="48" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-g)"/>
+            <line x1="206" y1="120" x2="258" y2="120" stroke="var(--svg-accent-stroke)" stroke-width="1.4" marker-end="url(#arr-ga)"/>
+            <line x1="206" y1="152" x2="258" y2="192" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-g)"/>
+
+            <line x1="550" y1="48" x2="600" y2="96" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-g)"/>
+            <line x1="550" y1="120" x2="600" y2="120" stroke="var(--svg-accent-stroke)" stroke-width="1.4" marker-end="url(#arr-ga)"/>
+            <line x1="550" y1="192" x2="600" y2="144" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-g)"/>
+          </svg>
+        </div>
+
+        <h2>Key Rendering Details</h2>
+        <ul>
+          <li><strong>No vertex buffers:</strong> Every pipeline draws <code>0..6</code> procedural vertices per instance, pulling instance structs from read-only storage buffers managed by generic <code>InstanceBuffer&lt;T&gt;</code> (exponential growth, bind group rebuilt only on reallocation).</li>
+          <li><strong>Linear color &amp; OKLab mixing:</strong> <code>Color::srgb</code> converts to linear light space immediately for <code>*Srgb</code> render targets; UI hover/clip tints interpolate in perceptual OKLab (<code>mix_oklab</code>) so muted or darkened colors never turn muddy.</li>
+          <li><strong>GPU waveform mipmaps:</strong> On first sight of an audio asset, <code>WaveformPipeline::ensure_asset</code> uploads raw mono PCM and runs 5 compute passes (<code>waveform_mip.wgsl</code>) storing <code>(min, max, mean_sq, count)</code> at strides <code>[16, 64, 256, 1024, 4096]</code> using 2D workgroups (staying under Metal's 65,535 per-dimension limit). At draw time, <code>waveform.wgsl</code> chooses the coarsest mip with <code>stride &lt;= spp</code> for fast zoomed-out rendering, and switches to direct sample-by-sample polyline rendering when zoomed in past 2 samples/pixel.</li>
+          <li><strong>Glyph atlas safety:</strong> <code>FontSystem</code> packs 4 embedded Geist faces into a <code>1024×1024</code> <code>R8Unorm</code> atlas. Oversized glyphs (<code>&gt; 1022 px</code>) are skipped instead of triggering an infinite reset loop, and an atlas reset bumps <code>atlas_generation</code> so <code>render_ui_frame</code> cleanly repaints the current frame against the fresh atlas.</li>
+        </ul>
+
+        <h2>What Breaks If You Remove X?</h2>
+        <div class="probe-list">
+          <details class="probe">
+            <summary>Why does <code>GpuWaveformAsset</code> cache <code>data_ptr: Arc::as_ptr(data) as usize</code> alongside <code>AudioAssetId</code>?</summary>
+            <div class="probe-body">
+              <p>If a user drops file A (assigned <code>AudioAssetId(1)</code>), presses <code>Cmd+Z</code> (restoring <code>next_asset_id = 1</code>), and drops a different file B (also assigned <code>AudioAssetId(1)</code>), keying the GPU cache by ID alone would silently render file A's stale waveform for file B. Checking <code>data_ptr</code> detects the replacement and re-uploads.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>waveform.wgsl</code> compute <code>max_rel_samples(pcm_len, start_int)</code> in integer <code>u32</code> arithmetic before converting to <code>f32</code>?</summary>
+            <div class="probe-body">
+              <p>Single-precision <code>f32</code> only has 24 bits of mantissa (exact up to 16,777,216 — about 5.8 minutes at 48 kHz). Subtracting <code>f32(pcm_len) - f32(start_int)</code> on long stems loses sample precision and causes end-of-clip jitter; subtracting in <code>u32</code> first keeps relative offsets exact near the clip window.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>GpuState::from_metal_layer</code> request <code>adapter.limits()</code> instead of wgpu's default limits?</summary>
+            <div class="probe-body">
+              <p>wgpu's default <code>max_storage_buffer_binding_size</code> is 128 MiB (~33M f32 samples). Requesting the Metal adapter's native limits unlocks multi-hour stems without truncating waveform PCM buffers.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ==================== 08. MACOS SHELL ==================== -->
+      <section class="page" id="page-macos-shell">
+        <p class="eyebrow">08 · Layer 7</p>
+        <h1>Native macOS AppKit Shell</h1>
+        <p class="lead">
+          <code>crates/tempo/src/macos.rs</code> replaces cross-platform windowing with direct <code>objc2-app-kit</code>
+          bindings — giving Tempo full control over the unified titlebar, drag-and-drop, 120 Hz display link pacing,
+          and tear-free CoreAnimation live resizing.
+        </p>
+
+        <h2 class="first">View Hierarchy &amp; The Live Resize Handshake</h2>
+        <div class="diagram">
+          <div class="diagram-head">
+            <span>Tear-Free Live Resize on macOS (AppKit + CoreAnimation + Metal)</span>
+            <span>crates/tempo/src/macos.rs &amp; gpu.rs</span>
+          </div>
+          <svg viewBox="0 0 780 218" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="macOS View Hierarchy and Live Resize">
+            <defs>
+              <marker id="arr-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-arrow)"/>
+              </marker>
+              <marker id="arr-ma" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 9 5 L 1 9 z" fill="var(--svg-accent-stroke)"/>
+              </marker>
+            </defs>
+
+            <!-- Left: View Hierarchy -->
+            <rect x="20" y="20" width="252" height="178" rx="8" fill="var(--svg-node)" stroke="var(--svg-stroke-strong)"/>
+            <text x="34" y="42" class="svg-title">NSWindow (FullSizeContentView)</text>
+            <text x="34" y="57" class="svg-label">setReleasedWhenClosed(false)</text>
+
+            <rect x="34" y="70" width="224" height="114" rx="6" fill="var(--svg-node-alt)" stroke="var(--svg-stroke)"/>
+            <text x="46" y="89" class="svg-sub">window.contentView</text>
+
+            <rect x="46" y="99" width="200" height="74" rx="6" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="58" y="118" class="svg-title">TempoView (subview)</text>
+            <text x="58" y="134" class="svg-sub">unflipped · CAMetalLayer</text>
+            <text x="58" y="148" class="svg-sub">wantsUpdateLayer = false</text>
+            <text x="58" y="162" class="svg-accent">DuringViewResize · TopLeft</text>
+
+            <!-- Right: Resize Sequence -->
+            <rect x="316" y="20" width="444" height="44" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
+            <text x="330" y="39" class="svg-title">1. setFrameSize: (inside CA resize transaction)</text>
+            <text x="330" y="54" class="svg-sub">update_drawable_size() → GpuState::resize(phys_w, phys_h, scale)</text>
+
+            <rect x="316" y="86" width="444" height="46" rx="6" fill="var(--svg-node-accent)" stroke="var(--svg-accent-stroke)"/>
+            <text x="330" y="105" class="svg-title">2. CALayerDelegate::displayLayer: (synchronous)</text>
+            <text x="330" y="121" class="svg-sub">Checks inLiveResize() → Controller::render(sync = true)</text>
+
+            <rect x="316" y="154" width="444" height="44" rx="6" fill="var(--svg-node-warn)" stroke="var(--svg-warn-stroke)"/>
+            <text x="330" y="173" class="svg-title">3. Single-frame presentsWithTransaction = YES → NO</text>
+            <text x="330" y="188" class="svg-sub">Locks Metal drawable commit to window border movement</text>
+
+            <line x1="272" y1="109" x2="314" y2="109" stroke="var(--svg-accent-stroke)" stroke-width="1.3" marker-end="url(#arr-ma)"/>
+            <line x1="538" y1="64" x2="538" y2="84" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-m)"/>
+            <line x1="538" y1="132" x2="538" y2="152" stroke="var(--svg-arrow)" stroke-width="1.3" marker-end="url(#arr-m)"/>
+          </svg>
+        </div>
+
+        <h2>Titlebar, Input, and Lifecycle Details</h2>
+        <ul>
+          <li><strong>Unified 44 px titlebar:</strong> <code>FullSizeContentView</code> + transparent titlebar places macOS traffic lights inside the left zone of Tempo's transport bar. Clicking non-interactive chrome in the top 44 px calls <code>performWindowDragWithEvent:</code>; double-clicking respects macOS's <code>AppleActionOnDoubleClick</code> preference (Maximize / Minimize / None).</li>
+          <li><strong><code>CVDisplayLink</code> pacing:</strong> Starts automatically when playing or while meters/bounce status are animating, posting wakes to the main dispatch queue, and stops when idle so the app uses ~0% CPU at rest.</li>
+          <li><strong>Transient surface recovery:</strong> <code>GpuState::render</code> returns <code>RenderOutcome::{Presented, Occluded, Retry}</code>. On <code>Outdated</code>/<code>Lost</code>/<code>Timeout</code> it reconfigures or retries on the next tick instead of panicking; on <code>Occluded</code> it stays quiet until visible.</li>
+          <li><strong>Clean shutdown &amp; focus safety:</strong> Both <code>windowWillClose:</code> and <code>TempoAppDelegate::applicationWillTerminate:</code> (<code>Cmd+Q</code>) invalidate the display link and call <code>gpu.wait_idle()</code>. Losing window focus (<code>windowDidResignKey:</code>) cancels any active drag so drags never stick.</li>
+        </ul>
+
+        <h2>What Breaks If You Remove X?</h2>
+        <div class="probe-list">
+          <details class="probe">
+            <summary>Why must <code>setWantsLayer(true)</code> be called <em>before</em> <code>setLayerContentsRedrawPolicy(DuringViewResize)</code>?</summary>
+            <div class="probe-body">
+              <p>On AppKit, calling <code>setWantsLayer(true)</code> resets the view's layer redraw policy to its default. Setting <code>DuringViewResize</code> beforehand gets silently clobbered, so <code>displayLayer:</code> stops firing during live window drags and the edges rubber-band/lag behind the cursor.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why does <code>macos.rs</code> call <code>window.setReleasedWhenClosed(false)</code>?</summary>
+            <div class="probe-body">
+              <p>By default, AppKit's <code>NSWindow</code> releases itself once when closed. Because <code>objc2::rc::Retained&lt;NSWindow&gt;</code> also issues a release on drop, leaving <code>isReleasedWhenClosed = true</code> causes an over-release / double-free crash on window close.</p>
+            </div>
+          </details>
+          <details class="probe">
+            <summary>Why is <code>presentsWithTransaction</code> toggled off immediately after each resize frame instead of left on permanently?</summary>
+            <div class="probe-body">
+              <p>With <code>presentsWithTransaction = YES</code>, Metal presentation blocks on CoreAnimation's transaction commit, which caps throughput and introduces stalls during normal 120 Hz playback. Toggling it strictly around live resize frames gives tear-free resizing AND smooth 120 Hz playback.</p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ==================== 09. PRACTICE & KATAS ==================== -->
+      <section class="page" id="page-practice">
+        <p class="eyebrow">09 · Active Mastery</p>
+        <h1>Practice Plan, Katas &amp; Socratic Drills</h1>
+        <p class="lead">
+          Reading builds a map; building and debugging burns the map into muscle memory. Use these concrete
+          exercises on a throwaway git branch alongside the installed <code>socratic-tutor</code> skill.
+        </p>
+
+        <h2 class="first">Tier A · Wipe &amp; Reimplement Katas (15–30 min each)</h2>
+        <p>
+          Create a scratch branch (<code>git checkout -b kata/practice</code>), blank the function bodies of one target
+          below while keeping the signatures and tests intact, and rebuild from scratch until <code>cargo test</code> passes.
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Target &amp; File</th>
+              <th>What You Master</th>
+              <th>Verify With</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="num">1</td>
+              <td class="path">tempo-dsp/src/smoother.rs</td>
+              <td>One-pole exponential smoothing, NaN safety, <code>clip_edge_fade</code> boundary symmetry.</td>
+              <td><code>cargo test -p tempo-dsp smoother</code></td>
+            </tr>
+            <tr>
+              <td class="num">2</td>
+              <td class="path">tempo-engine/src/transport.rs</td>
+              <td><code>Transport::next_slice</code> loop boundary splitting (including sub-block loops).</td>
+              <td><code>cargo test -p tempo-engine transport</code></td>
+            </tr>
+            <tr>
+              <td class="num">3</td>
+              <td class="path">tempo/src/app/undo.rs</td>
+              <td><code>UndoStack</code> gesture coalescing, redo invalidation, history cap.</td>
+              <td><code>cargo test -p tempo app::undo</code></td>
+            </tr>
+            <tr>
+              <td class="num">4</td>
+              <td class="path">tempo/src/viewport.rs</td>
+              <td>Anchor-pinned <code>zoom_at</code> + monotonic <code>GridLevels::for_zoom</code> across 4..480 px/beat.</td>
+              <td><code>cargo test -p tempo viewport</code></td>
+            </tr>
+            <tr>
+              <td class="num">5</td>
+              <td class="path">tempo/src/ui/layout.rs</td>
+              <td><code>arrange_children</code> flexbox sizing with <code>Px</code>, <code>Auto</code>, and <code>Grow</code> + <code>min_width</code> freezing.</td>
+              <td><code>cargo test -p tempo transport_bar</code></td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>Tier B · Sabotage Debugging Prompts</h2>
+        <p>
+          Ask the agent to inject a realistic 1–5 line bug on a scratch branch without telling you where, then hunt it down:
+        </p>
+        <ul>
+          <li><em>"Sabotage something in <code>tempo-engine</code> that causes an audible click or RT-safety violation, and let me find and fix it."</em></li>
+          <li><em>"Sabotage something in <code>ui/</code> or <code>arrangement/</code> that breaks drag capture, z-order, or clipping, and let me diagnose it."</em></li>
+          <li><em>"Sabotage something in <code>waveform.wgsl</code> or <code>text.rs</code> and let me track it down."</em></li>
+        </ul>
+
+        <h2>Tier C · Small Real Features (You Drive the Keyboard)</h2>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">1. Track Pan Control (Cross-Stack)</div>
+            <p><code>SnapshotTrack.pan</code> and <code>AudioRenderer</code> equal-power pan smoothing already exist! Add <code>Command::SetTrackPan</code> in <code>tempo-model</code> and a compact pan slider in <code>track_headers.rs</code>.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">2. Arrow-Key Clip Nudge</div>
+            <p>Wire Left/Right arrow keys in <code>macos.rs</code> → <code>AppState</code> to move <code>selected_clip</code> by one adaptive grid step (or 1/16th with Shift), with undo support.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">3. Clip Gain Drag Handle</div>
+            <p>Add a subtle vertical drag handle inside <code>clip.rs</code> emitting <code>Command::SetClipGain</code> (<code>AudioClip.gain</code> is already plumbed to both <code>AudioRenderer</code> and <code>waveform.wgsl</code>!).</p>
+          </div>
+          <div class="card">
+            <div class="card-title">4. Simple DSP Saturation / Filter</div>
+            <p>Implement a zero-alloc soft-clipper or one-pole tone filter in <code>tempo-dsp</code> with unit tests and wire it into <code>AudioRenderer</code>.</p>
+          </div>
+        </div>
+
+        <h2>Starting a Jane Street Socratic Session</h2>
+        <p>
+          The <code>socratic-tutor</code> skill is installed at <code>~/.agents/skills/socratic-tutor/SKILL.md</code>.
+          Paste this into chat whenever you're ready to drill:
+        </p>
+        <pre><code>Teach me the Tempo DAW codebase to mastery using the socratic-tutor skill.
+Break it into the 7 subsystems from docs/wiki/index.html and start with the diagnostic.</code></pre>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
