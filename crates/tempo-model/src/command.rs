@@ -56,6 +56,8 @@ pub enum Command {
         clip_id: ClipId,
         split_at: Tick,
     },
+    /// Punch out any other clips on the same track overlapping `clip_id`.
+    ResolveClipOverlaps(ClipId),
     DeleteClip(ClipId),
 }
 
@@ -87,6 +89,7 @@ impl Command {
             | Command::TrimClipRight { .. }
             | Command::DuplicateClip { .. }
             | Command::SplitClip { .. }
+            | Command::ResolveClipOverlaps(_)
             | Command::DeleteClip(_) => CommandEffects {
                 undoable: true,
                 audio_sync: AudioSync::Snapshot,
@@ -203,6 +206,7 @@ impl Project {
                     return CommandOutcome::NoOp;
                 }
                 let id = self.add_audio_clip(track_id, name, asset_id, start, length);
+                self.resolve_clip_overlaps(id);
                 CommandOutcome::CreatedClip(id)
             }
             Command::MoveClip {
@@ -353,6 +357,13 @@ impl Project {
                 });
                 CommandOutcome::CreatedClip(right_id)
             }
+            Command::ResolveClipOverlaps(clip_id) => {
+                if self.resolve_clip_overlaps(clip_id) {
+                    CommandOutcome::Applied
+                } else {
+                    CommandOutcome::NoOp
+                }
+            }
             Command::DeleteClip(clip_id) => {
                 let before = self.clips.len();
                 self.clips.retain(|c| c.id != clip_id);
@@ -364,6 +375,94 @@ impl Project {
                 }
             }
         }
+    }
+
+    /// Trim, split, or remove any other clips on the same track overlapping `winner_id`.
+    /// Touching boundaries (`end == start`) are preserved; remainders shorter than
+    /// `MIN_CLIP_LENGTH` are dropped, and unused assets are pruned if any clip is removed.
+    fn resolve_clip_overlaps(&mut self, winner_id: ClipId) -> bool {
+        let Some(winner) = self.clip(winner_id) else {
+            return false;
+        };
+        let track_id = winner.track_id;
+        let w_start = winner.start;
+        let w_end = winner.end();
+        if w_end <= w_start {
+            return false;
+        }
+
+        let tempo = self.tempo.clone();
+        let mut changed = false;
+        let mut removed_any = false;
+        let mut split_rights: Vec<AudioClip> = Vec::new();
+        let old_clips = std::mem::take(&mut self.clips);
+        let mut next_clips = Vec::with_capacity(old_clips.len());
+
+        for mut clip in old_clips {
+            if clip.id == winner_id || clip.track_id != track_id {
+                next_clips.push(clip);
+                continue;
+            }
+            let c_start = clip.start;
+            let c_end = clip.end();
+            if c_end <= w_start || c_start >= w_end {
+                next_clips.push(clip);
+                continue;
+            }
+
+            changed = true;
+            let left_len = w_start - c_start;
+            let right_len = c_end - w_end;
+            let keep_left = left_len >= MIN_CLIP_LENGTH;
+            let keep_right = right_len >= MIN_CLIP_LENGTH;
+
+            let right_offset = if keep_right {
+                let asset_info = self.asset_info(clip.asset_id);
+                let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
+                let delta_samples = tempo.samples_between_ticks(c_start, w_end, sample_rate);
+                let eof = asset_info.map(|(_, total)| total).unwrap_or(u64::MAX);
+                advance_source_offset(clip.source_offset_samples, delta_samples, eof)
+            } else {
+                0
+            };
+
+            match (keep_left, keep_right) {
+                (false, false) => {
+                    removed_any = true;
+                }
+                (true, false) => {
+                    clip.length = left_len;
+                    next_clips.push(clip);
+                }
+                (false, true) => {
+                    clip.start = w_end;
+                    clip.length = right_len;
+                    clip.source_offset_samples = right_offset;
+                    next_clips.push(clip);
+                }
+                (true, true) => {
+                    let right_id = ClipId(self.alloc_id());
+                    let right = AudioClip {
+                        id: right_id,
+                        start: w_end,
+                        length: right_len,
+                        source_offset_samples: right_offset,
+                        ..clip.clone()
+                    };
+                    clip.length = left_len;
+                    next_clips.push(clip);
+                    split_rights.push(right);
+                }
+            }
+        }
+
+        next_clips.extend(split_rights);
+        self.clips = next_clips;
+
+        if removed_any {
+            self.prune_unused_assets();
+        }
+        changed
     }
 }
 
@@ -654,5 +753,195 @@ mod tests {
         assert_eq!(outcome, CommandOutcome::NoOp);
         assert_eq!(p.clip(c0).unwrap().start, Tick::from_beats(2.0));
         assert_eq!(p.clip(c0).unwrap().length, Tick(30));
+    }
+
+    #[test]
+    fn resolve_overlaps_handles_all_four_cases_and_touching_boundaries() {
+        let mut p = Project::empty(120.0);
+        let t0 = p.add_track("Main", ColorRgb::new(200, 100, 100), 0.8, false);
+        let t1 = p.add_track("Other", ColorRgb::new(100, 200, 100), 0.8, false);
+
+        // Touching clips and clips on other tracks are never modified.
+        let left_touch = p.add_clip(t0, "left", Tick::ZERO, Tick::from_beats(2.0));
+        let winner = p.add_clip(t0, "win", Tick::from_beats(2.0), Tick::from_beats(2.0));
+        let right_touch = p.add_clip(t0, "right", Tick::from_beats(4.0), Tick::from_beats(2.0));
+        let other_track = p.add_clip(t1, "other", Tick::from_beats(2.0), Tick::from_beats(2.0));
+        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::NoOp);
+        assert_eq!(p.clip(left_touch).unwrap().length, Tick::from_beats(2.0));
+        assert_eq!(p.clip(right_touch).unwrap().start, Tick::from_beats(4.0));
+        assert_eq!(p.clip(other_track).unwrap().start, Tick::from_beats(2.0));
+
+        // 1) Right-edge trim: winner [1, 3) cuts left_touch [0, 2) -> [0, 1).
+        p.apply(Command::MoveClip {
+            clip_id: winner,
+            track_id: t0,
+            start: Tick::from_beats(1.0),
+        });
+        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::Applied);
+        let lt = p.clip(left_touch).unwrap();
+        assert_eq!(lt.start, Tick::ZERO);
+        assert_eq!(lt.length, Tick::from_beats(1.0));
+        assert_eq!(lt.source_offset_samples, 0);
+
+        // 2) Left-edge trim: winner [3, 5) cuts right_touch [4, 6) -> [5, 6), offset +1 beat (24,000 smp at 120 BPM).
+        p.apply(Command::MoveClip {
+            clip_id: winner,
+            track_id: t0,
+            start: Tick::from_beats(3.0),
+        });
+        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::Applied);
+        let rt = p.clip(right_touch).unwrap();
+        assert_eq!(rt.start, Tick::from_beats(5.0));
+        assert_eq!(rt.length, Tick::from_beats(1.0));
+        assert_eq!(rt.source_offset_samples, 24_000);
+
+        // 3) Full cover: winner [5, 7) deletes right_touch [5, 6).
+        p.apply(Command::MoveClip {
+            clip_id: winner,
+            track_id: t0,
+            start: Tick::from_beats(5.0),
+        });
+        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::Applied);
+        assert!(p.clip(right_touch).is_none());
+
+        // 4) Middle split: wide [8, 16) punched by winner [10, 12) -> [8, 10) + new [12, 16) with offset 4 beats (96,000 smp).
+        let wide = p.add_clip(t0, "wide", Tick::from_beats(8.0), Tick::from_beats(8.0));
+        p.apply(Command::MoveClip {
+            clip_id: winner,
+            track_id: t0,
+            start: Tick::from_beats(10.0),
+        });
+        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::Applied);
+
+        let left_half = p.clip(wide).unwrap();
+        assert_eq!(left_half.start, Tick::from_beats(8.0));
+        assert_eq!(left_half.length, Tick::from_beats(2.0));
+        assert_eq!(left_half.source_offset_samples, 0);
+
+        let right_half = p
+            .clips
+            .iter()
+            .find(|c| c.track_id == t0 && c.name == "wide" && c.id != wide)
+            .expect("split right half created");
+        assert_eq!(right_half.start, Tick::from_beats(12.0));
+        assert_eq!(right_half.length, Tick::from_beats(4.0));
+        assert_eq!(right_half.source_offset_samples, 96_000);
+        // Other track clip remains untouched throughout.
+        assert_eq!(p.clip(other_track).unwrap().length, Tick::from_beats(2.0));
+    }
+
+    #[test]
+    fn resolve_overlaps_spans_multiple_clips_and_drops_sub_min_slivers() {
+        let mut p = Project::empty(120.0);
+        let t0 = p.add_track("Main", ColorRgb::new(200, 100, 100), 0.8, false);
+
+        // Multi-clip punch: [0, 2), [2, 4), [4, 6) overlapped by winner [1, 5).
+        let b1 = p.add_clip(t0, "b1", Tick::ZERO, Tick::from_beats(2.0));
+        let b2 = p.add_clip(t0, "b2", Tick::from_beats(2.0), Tick::from_beats(2.0));
+        let b3 = p.add_clip(t0, "b3", Tick::from_beats(4.0), Tick::from_beats(2.0));
+        let win = p.add_clip(t0, "win", Tick::from_beats(1.0), Tick::from_beats(4.0));
+        assert_eq!(p.apply(Command::ResolveClipOverlaps(win)), CommandOutcome::Applied);
+
+        assert_eq!(p.clip(b1).unwrap().start, Tick::ZERO);
+        assert_eq!(p.clip(b1).unwrap().length, Tick::from_beats(1.0));
+        assert!(p.clip(b2).is_none());
+        let b3_after = p.clip(b3).unwrap();
+        assert_eq!(b3_after.start, Tick::from_beats(5.0));
+        assert_eq!(b3_after.length, Tick::from_beats(1.0));
+        assert_eq!(b3_after.source_offset_samples, 24_000);
+
+        // Sliver on left (< MIN_CLIP_LENGTH) is dropped while valid right half keeps original ClipId.
+        let mut p2 = Project::empty(120.0);
+        let t = p2.add_track("Sliver", ColorRgb::new(100, 100, 200), 0.8, false);
+        let base = p2.add_clip(t, "base", Tick::ZERO, Tick::from_beats(4.0));
+        let sliver_start = Tick(MIN_CLIP_LENGTH.0 - 1);
+        let punch = p2.add_clip(t, "punch", sliver_start, Tick::from_beats(2.0) - sliver_start);
+        assert_eq!(p2.apply(Command::ResolveClipOverlaps(punch)), CommandOutcome::Applied);
+
+        assert_eq!(p2.clips.len(), 2);
+        let surviving = p2.clip(base).unwrap();
+        assert_eq!(surviving.start, Tick::from_beats(2.0));
+        assert_eq!(surviving.length, Tick::from_beats(2.0));
+        assert_eq!(surviving.source_offset_samples, 48_000);
+    }
+
+    #[test]
+    fn resolve_overlaps_respects_asset_rate_eof_pruning_and_add_audio_clip() {
+        use std::sync::Arc;
+        use crate::audio::AudioData;
+
+        let mut p = Project::empty(123.0);
+        let t0 = p.add_track("Stem", ColorRgb::new(80, 180, 240), 0.8, false);
+
+        let asset_44k = p.register_asset(Arc::new(AudioData {
+            sample_rate: 44_100,
+            channels: vec![vec![0.0; 40_000]; 2],
+            mono_mix: vec![0.0; 40_000],
+        }));
+        let asset_doomed = p.register_asset(Arc::new(AudioData {
+            sample_rate: 48_000,
+            channels: vec![vec![0.0; 4_800]; 2],
+            mono_mix: vec![0.0; 4_800],
+        }));
+
+        // Add base 44.1 kHz clip [0, 4 beats) and doomed clip [6, 7 beats).
+        let CommandOutcome::CreatedClip(base_id) = p.apply(Command::AddAudioClip {
+            track_id: t0,
+            name: "stem.wav".to_string(),
+            asset_id: asset_44k,
+            start: Tick::ZERO,
+            length: Tick::from_beats(4.0),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+        let CommandOutcome::CreatedClip(doomed_id) = p.apply(Command::AddAudioClip {
+            track_id: t0,
+            name: "doomed.wav".to_string(),
+            asset_id: asset_doomed,
+            start: Tick::from_beats(6.0),
+            length: Tick::from_beats(1.0),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+
+        // AddAudioClip at [0.5, 1.0) auto-splits base_id and computes 44.1 kHz offset at 123 BPM.
+        let CommandOutcome::CreatedClip(punch_id) = p.apply(Command::AddAudioClip {
+            track_id: t0,
+            name: "punch.wav".to_string(),
+            asset_id: asset_44k,
+            start: Tick::from_beats(0.5),
+            length: Tick::from_beats(0.5),
+        }) else {
+            panic!("expected CreatedClip");
+        };
+        let right_split = p
+            .clips
+            .iter()
+            .find(|c| c.name == "stem.wav" && c.id != base_id)
+            .expect("auto-split right half");
+        let right_split_id = right_split.id;
+        let expected_offset = p
+            .tempo
+            .samples_between_ticks(Tick::ZERO, Tick::from_beats(1.0), 44_100)
+            as u64;
+        assert!(expected_offset < 40_000);
+        assert_eq!(right_split.start, Tick::from_beats(1.0));
+        assert_eq!(right_split.source_offset_samples, expected_offset);
+        assert_eq!(p.clip(base_id).unwrap().length, Tick::from_beats(0.5));
+
+        // Covering doomed_id [6.0, 7.0) with a clip at [5.5, 7.5) prunes asset_doomed while keeping asset_44k.
+        let cover_doomed = p.add_clip(t0, "cover_doomed", Tick::from_beats(5.5), Tick::from_beats(2.0));
+        assert_eq!(p.apply(Command::ResolveClipOverlaps(cover_doomed)), CommandOutcome::Applied);
+        assert!(p.clip(doomed_id).is_none());
+        assert!(p.asset(asset_doomed).is_none());
+        assert!(p.asset(asset_44k).is_some());
+        let _ = punch_id;
+
+        // Cutting past EOF on the 44.1 kHz asset clamps cleanly to total frames (40,000).
+        let short_cover = p.add_clip(t0, "cover", Tick::from_beats(1.0), Tick::from_beats(2.0));
+        assert_eq!(p.apply(Command::ResolveClipOverlaps(short_cover)), CommandOutcome::Applied);
+        let right_after = p.clip(right_split_id).unwrap();
+        assert_eq!(right_after.start, Tick::from_beats(3.0));
+        assert_eq!(right_after.source_offset_samples, 40_000);
     }
 }

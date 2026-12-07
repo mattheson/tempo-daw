@@ -207,6 +207,12 @@ impl AppState {
             if let Some(entry) = pre_edit {
                 self.undo.record_pre_edit(entry);
             }
+            if self
+                .selected_clip
+                .is_some_and(|id| self.project.clip(id).is_none())
+            {
+                self.selected_clip = None;
+            }
             match effects.audio_sync {
                 AudioSync::None => {}
                 AudioSync::Snapshot => {
@@ -401,7 +407,13 @@ impl AppState {
     }
 
     pub fn end_drag(&mut self) {
-        self.active_drag = None;
+        let ended_clip = match self.active_drag.take() {
+            Some(ActiveDrag::Clip(drag)) => Some(drag.clip_id),
+            _ => None,
+        };
+        if let Some(clip_id) = ended_clip {
+            self.apply(Command::ResolveClipOverlaps(clip_id));
+        }
         self.last_scroll_tempo_at = None;
         self.undo.finish_gesture();
     }
@@ -569,16 +581,20 @@ impl AppState {
         };
         let track_id = clip.track_id;
         let next_start = clip.end();
-        if let CommandOutcome::CreatedClip(new_id) = self.apply(Command::DuplicateClip {
+        self.begin_undo_gesture();
+        let created = if let CommandOutcome::CreatedClip(new_id) = self.apply(Command::DuplicateClip {
             clip_id,
             track_id,
             start: next_start,
         }) {
+            self.apply(Command::ResolveClipOverlaps(new_id));
             self.selected_clip = Some(new_id);
             true
         } else {
             false
-        }
+        };
+        self.undo.finish_gesture();
+        created
     }
 
     /// Split the selected clip at `insert_marker`, selecting the newly created right half.
@@ -862,5 +878,177 @@ mod tests {
         assert!(app.undo());
         assert_eq!(app.project().clips.len(), initial_clips);
         assert!(app.project().asset(asset_id).is_none());
+    }
+
+    #[test]
+    fn drag_over_and_back_is_non_destructive_and_release_punches_in_one_undo() {
+        let mut app = AppState::demo_offline();
+        // Track 0 has kick_a [0, 8) and kick_b [8, 16).
+        let track0 = app.project().tracks[0].id;
+        let kick_a = app.project().clips[0].id;
+        let kick_b = app.project().clips[1].id;
+        let initial_clips = app.project().clips.len();
+
+        // Start drag of kick_a over kick_b, verify kick_b is intact mid-drag, then return to start.
+        app.selected_clip = Some(kick_a);
+        app.begin_undo_gesture();
+        app.set_clip_drag(ClipDrag {
+            clip_id: kick_a,
+            grab_beat: 0.0,
+            kind: DragKind::Move {
+                orig_start: Tick::ZERO,
+                alt_duplicate_pending: false,
+            },
+        });
+        app.apply(Command::MoveClip {
+            clip_id: kick_a,
+            track_id: track0,
+            start: Tick::from_beats(10.0),
+        });
+        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
+        assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
+
+        // Drag back to original spot and release: kick_b was never cut.
+        app.apply(Command::MoveClip {
+            clip_id: kick_a,
+            track_id: track0,
+            start: Tick::ZERO,
+        });
+        app.end_drag();
+        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
+        assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
+        assert_eq!(app.project().clips.len(), initial_clips);
+
+        // Now drag kick_a [0, 8) onto [4, 12) and release: kick_b [8, 16) trims to [12, 16).
+        app.begin_undo_gesture();
+        app.set_clip_drag(ClipDrag {
+            clip_id: kick_a,
+            grab_beat: 0.0,
+            kind: DragKind::Move {
+                orig_start: Tick::ZERO,
+                alt_duplicate_pending: false,
+            },
+        });
+        app.apply(Command::MoveClip {
+            clip_id: kick_a,
+            track_id: track0,
+            start: Tick::from_beats(4.0),
+        });
+        app.end_drag();
+
+        let b_cut = app.project().clip(kick_b).unwrap();
+        assert_eq!(b_cut.start, Tick::from_beats(12.0));
+        assert_eq!(b_cut.length, Tick::from_beats(4.0));
+        assert_eq!(b_cut.source_offset_samples, 96_000);
+
+        // One Undo reverts both the move and the overlap cut.
+        assert!(app.undo());
+        assert_eq!(app.project().clip(kick_a).unwrap().start, Tick::ZERO);
+        let b_restored = app.project().clip(kick_b).unwrap();
+        assert_eq!(b_restored.start, Tick::from_beats(8.0));
+        assert_eq!(b_restored.length, Tick::from_beats(8.0));
+        assert_eq!(b_restored.source_offset_samples, 0);
+
+        // One Redo reapplies both.
+        assert!(app.redo());
+        assert_eq!(app.project().clip(kick_a).unwrap().start, Tick::from_beats(4.0));
+        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(12.0));
+    }
+
+    #[test]
+    fn alt_drag_duplicate_keeps_original_intact_and_cmd_d_punches_in_one_undo() {
+        let mut app = AppState::demo_offline();
+        let track0 = app.project().tracks[0].id;
+        let kick_a = app.project().clips[0].id; // [0, 8)
+        let kick_b = app.project().clips[1].id; // [8, 16)
+        let kick_drop = app.project().clips[2].id; // [16, 24)
+
+        // Alt-drag duplicate starts at orig_start (0) without deleting kick_a mid-drag, then moves to [12, 20).
+        app.selected_clip = Some(kick_a);
+        app.begin_undo_gesture();
+        let CommandOutcome::CreatedClip(dup_id) = app.apply(Command::DuplicateClip {
+            clip_id: kick_a,
+            track_id: track0,
+            start: Tick::ZERO,
+        }) else {
+            panic!("expected CreatedClip");
+        };
+        assert!(app.project().clip(kick_a).is_some());
+        app.set_clip_drag(ClipDrag {
+            clip_id: dup_id,
+            grab_beat: 0.0,
+            kind: DragKind::Move {
+                orig_start: Tick::ZERO,
+                alt_duplicate_pending: false,
+            },
+        });
+        app.selected_clip = Some(dup_id);
+        app.apply(Command::MoveClip {
+            clip_id: dup_id,
+            track_id: track0,
+            start: Tick::from_beats(12.0),
+        });
+        app.end_drag();
+
+        // kick_a intact at [0, 8), kick_b trimmed to [8, 12), kick_drop trimmed to [20, 24).
+        assert_eq!(app.project().clip(kick_a).unwrap().length, Tick::from_beats(8.0));
+        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
+        assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(4.0));
+        assert_eq!(app.project().clip(kick_drop).unwrap().start, Tick::from_beats(20.0));
+        assert_eq!(app.project().clip(kick_drop).unwrap().length, Tick::from_beats(4.0));
+
+        // Single Undo removes dup_id and restores both kick_b and kick_drop.
+        assert!(app.undo());
+        assert!(app.project().clip(dup_id).is_none());
+        assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
+        assert_eq!(app.project().clip(kick_drop).unwrap().start, Tick::from_beats(16.0));
+        assert_eq!(app.project().clip(kick_drop).unwrap().length, Tick::from_beats(8.0));
+
+        // Cmd+D on kick_a [0, 8) creates a duplicate at [8, 16), deleting kick_b in one undo step.
+        app.selected_clip = Some(kick_a);
+        assert!(app.duplicate_selected_clip());
+        let cmd_d_id = app.selected_clip.unwrap();
+        assert_ne!(cmd_d_id, kick_a);
+        assert!(app.project().clip(kick_b).is_none());
+
+        assert!(app.undo());
+        assert!(app.project().clip(cmd_d_id).is_none());
+        assert!(app.project().clip(kick_b).is_some());
+        assert_eq!(app.selected_clip, Some(kick_a));
+    }
+
+    #[test]
+    fn trim_right_over_neighbor_resolves_on_release_and_undoes_cleanly() {
+        let mut app = AppState::demo_offline();
+        let kick_a = app.project().clips[0].id; // [0, 8)
+        let kick_b = app.project().clips[1].id; // [8, 16)
+
+        app.selected_clip = Some(kick_a);
+        app.begin_undo_gesture();
+        app.set_clip_drag(ClipDrag {
+            clip_id: kick_a,
+            grab_beat: 8.0,
+            kind: DragKind::TrimRight {
+                orig_start: Tick::ZERO,
+                orig_length: Tick::from_beats(8.0),
+            },
+        });
+        app.apply(Command::TrimClipRight {
+            clip_id: kick_a,
+            new_length: Tick::from_beats(12.0),
+        });
+        // Mid-drag: kick_b is untouched.
+        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
+
+        // Release: kick_b is trimmed to [12, 16).
+        app.end_drag();
+        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(12.0));
+        assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(4.0));
+
+        // Single Undo restores both clips.
+        assert!(app.undo());
+        assert_eq!(app.project().clip(kick_a).unwrap().length, Tick::from_beats(8.0));
+        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
+        assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
     }
 }
