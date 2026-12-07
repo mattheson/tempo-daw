@@ -4,7 +4,7 @@ mod theme;
 mod timeline;
 mod track_headers;
 
-use tempo_engine::MAX_BLOCK_SIZE;
+use tempo_core::MAX_BLOCK_SIZE;
 
 use crate::app::AppState;
 use crate::transport::build_transport_bar;
@@ -244,12 +244,12 @@ mod tests {
             .find_map(|c| c.asset_id)
             .expect("demo project has at least one asset-backed clip");
         let _ = app.perform(crate::app::AppAction::ApplyCommand(
-            tempo_model::Command::AddAudioClip {
+            tempo_core::Command::AddAudioClip {
                 track_id: track0,
                 name: long_name.to_string(),
                 asset_id,
-                start: tempo_model::Tick::from_beats(32.0),
-                length: tempo_model::Tick::from_beats(4.0),
+                start: tempo_core::Tick::from_beats(32.0),
+                length: tempo_core::Tick::from_beats(4.0),
             },
         ));
         let long_clip_id = app

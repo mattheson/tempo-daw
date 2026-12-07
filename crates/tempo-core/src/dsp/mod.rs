@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 pub mod buffer;
 pub mod db;
 pub mod sanitizer;

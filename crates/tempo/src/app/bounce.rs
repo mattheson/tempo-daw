@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tempo_engine::{
-    ArrangementSnapshot, BounceReport, bounce_snapshot_to_wav, default_bounce_range, linear_to_db,
+use tempo_core::{
+    ArrangementSnapshot, AssetStore, BounceReport, Project, bounce_snapshot_to_wav,
+    default_bounce_range, linear_to_db,
 };
-use tempo_model::{AssetStore, Project};
 
 use crate::jobs::JobRunner;
 

@@ -6,10 +6,9 @@ mod undo;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use tempo_engine::AudioHost;
-use tempo_model::{
-    AssetStore, AudioData, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH,
-    Project, Tick, TrackId,
+use tempo_core::{
+    AssetStore, AudioData, AudioHost, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE,
+    MIN_CLIP_LENGTH, Project, Tick, TrackId,
 };
 
 use crate::jobs::{JobEvent, JobRunner, WakeFn};
@@ -1030,8 +1029,8 @@ mod tests {
             std::process::id()
         ));
         let snapshot =
-            tempo_engine::ArrangementSnapshot::from_project(app.project(), app.assets(), 48_000);
-        tempo_engine::bounce_snapshot_to_wav(&snapshot, 0, 4800, &tmp_wav, None)
+            tempo_core::ArrangementSnapshot::from_project(app.project(), app.assets(), 48_000);
+        tempo_core::bounce_snapshot_to_wav(&snapshot, 0, 4800, &tmp_wav, None)
             .expect("write test wav");
 
         let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1090,8 +1089,8 @@ mod tests {
             std::process::id()
         ));
         let snapshot =
-            tempo_engine::ArrangementSnapshot::from_project(app.project(), app.assets(), 48_000);
-        tempo_engine::bounce_snapshot_to_wav(&snapshot, 0, 48_000, &tmp_wav, None)
+            tempo_core::ArrangementSnapshot::from_project(app.project(), app.assets(), 48_000);
+        tempo_core::bounce_snapshot_to_wav(&snapshot, 0, 48_000, &tmp_wav, None)
             .expect("write test wav");
 
         // Drop at (track 0, Tick::ZERO), creating placeholder immediately.

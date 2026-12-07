@@ -5,8 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use tempo_engine::BounceReport;
-use tempo_model::{AudioAssetId, AudioData};
+use tempo_core::{AudioAssetId, AudioData, BounceReport};
 
 /// Callback invoked by worker threads whenever a job pushes an event for the UI thread.
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;

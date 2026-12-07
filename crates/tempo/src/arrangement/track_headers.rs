@@ -1,5 +1,4 @@
-use tempo_engine::linear_to_db;
-use tempo_model::{Command, Track, TrackId};
+use tempo_core::{Command, Track, TrackId, linear_to_db};
 
 use crate::app::{AppAction, AppState, MeterBallistics, SessionKind};
 use crate::arrangement::{COMPACT_TRACK_HEIGHT, snap_px};

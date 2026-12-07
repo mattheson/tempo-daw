@@ -1,4 +1,4 @@
-use tempo_model::{AudioClip, ClipId, Project, Tick};
+use tempo_core::{AudioClip, ClipId, Project, Tick};
 
 use crate::app::AppState;
 use crate::arrangement::clip::{ClipPaintCx, paint_clip, prepaint_clip, visible_clip_rect};

@@ -1408,28 +1408,15 @@ dependencies = [
  "objc2-foundation",
  "objc2-quartz-core",
  "pollster",
- "tempo-engine",
- "tempo-model",
+ "tempo-core",
  "wgpu",
 ]
 
 [[package]]
-name = "tempo-dsp"
-version = "0.1.0"
-
-[[package]]
-name = "tempo-engine"
+name = "tempo-core"
 version = "0.1.0"
 dependencies = [
  "cpal",
- "tempo-dsp",
- "tempo-model",
-]
-
-[[package]]
-name = "tempo-model"
-version = "0.1.0"
-dependencies = [
  "symphonia",
 ]
 

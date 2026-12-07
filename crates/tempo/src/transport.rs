@@ -1,4 +1,4 @@
-use tempo_model::Command;
+use tempo_core::Command;
 
 use crate::app::{AppAction, AppState, BounceStatus, MeterBallistics, SessionKind};
 use crate::arrangement::Theme;
@@ -17,7 +17,7 @@ const METER_RED_NORM: f32 = 0.98;
 /// Map a linear amplitude to `0.0..=1.0` on a `-60 dBFS .. 0 dBFS` meter scale.
 #[inline]
 pub fn linear_to_meter_norm(linear: f32) -> f32 {
-    tempo_engine::linear_to_meter_norm(linear, METER_MIN_DB)
+    tempo_core::linear_to_meter_norm(linear, METER_MIN_DB)
 }
 
 #[inline]

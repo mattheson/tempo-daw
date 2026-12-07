@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use tempo_model::{AssetStore, AudioData, Project, TrackId};
+use crate::model::{AssetStore, AudioData, Project, TrackId};
 
 /// Pre-resolved track mix parameters for the audio thread, with a contiguous slice into `clips`.
 #[derive(Clone, Debug)]

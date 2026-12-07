@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use tempo_dsp::StereoBuffer;
-use tempo_model::{TempoMap, Tick};
+use crate::dsp::StereoBuffer;
+use crate::model::{TempoMap, Tick};
 
-use crate::renderer::{AudioRenderer, BlockTiming};
-use crate::snapshot::ArrangementSnapshot;
-use crate::telemetry::{Telemetry, TransportTelemetry};
-use crate::triple_buffer::{TripleBufferRx, TripleBufferTx};
+use super::renderer::{AudioRenderer, BlockTiming};
+use super::snapshot::ArrangementSnapshot;
+use super::telemetry::{Telemetry, TransportTelemetry};
+use super::triple_buffer::{TripleBufferRx, TripleBufferTx};
 
 /// Latest desired transport state published from the control thread to the audio thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +54,7 @@ impl AudioEngine {
         }
     }
 
+    #[cfg(test)]
     pub fn playhead_samples(&self) -> u64 {
         self.renderer.playhead_samples()
     }
@@ -119,6 +120,7 @@ impl AudioEngine {
     }
 
     /// Render up to `MAX_BLOCK_SIZE` planar stereo frames into `out`.
+    #[cfg(test)]
     pub fn process(&mut self, out: &mut StereoBuffer, frames: usize) {
         self.drain_control();
         self.renderer
@@ -147,10 +149,10 @@ impl AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::ArrangementSnapshot;
-    use crate::triple_buffer::triple_buffer;
-    use tempo_dsp::MAX_BLOCK_SIZE;
-    use tempo_model::{AudioData, ColorRgb, Project, Tick};
+    use super::super::snapshot::ArrangementSnapshot;
+    use super::super::triple_buffer::triple_buffer;
+    use crate::dsp::MAX_BLOCK_SIZE;
+    use crate::model::{AssetStore, AudioData, ColorRgb, Command, CommandOutcome, Project, Tick};
 
     struct TestRig {
         engine: AudioEngine,
@@ -159,7 +161,7 @@ mod tests {
         transport_rx: TripleBufferRx<TransportTelemetry>,
     }
 
-    fn make_rig(sr: u32, project: &Project, assets: &tempo_model::AssetStore) -> TestRig {
+    fn make_rig(sr: u32, project: &Project, assets: &AssetStore) -> TestRig {
         let (snapshot_tx, snapshot_rx) =
             triple_buffer(ArrangementSnapshot::from_project(project, assets, sr));
         let (cmd_tx, cmd_rx) = triple_buffer(TransportCommand::default());
@@ -178,7 +180,7 @@ mod tests {
     fn renders_clip_at_exact_sample_offset() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let mut assets = tempo_model::AssetStore::new();
+        let mut assets = AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         let data = Arc::new(AudioData {
@@ -218,7 +220,7 @@ mod tests {
     fn seek_mid_clip_crossfades_without_step_click() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let mut assets = tempo_model::AssetStore::new();
+        let mut assets = AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         let samples: Vec<f32> = (0..sr)
@@ -267,7 +269,7 @@ mod tests {
     fn mute_while_paused_does_not_leak_burst_on_play() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let mut assets = tempo_model::AssetStore::new();
+        let mut assets = AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
         let data = Arc::new(AudioData {
             sample_rate: sr,
@@ -282,7 +284,7 @@ mod tests {
         let mut renderer = AudioRenderer::new(sr, &snap0);
 
         // Mute the track while still paused and swap snapshot.
-        project.apply(tempo_model::Command::ToggleTrackMute(track_id), &assets);
+        project.apply(Command::ToggleTrackMute(track_id), &assets);
         let snap1 = ArrangementSnapshot::from_project(&project, &assets, sr);
         renderer.sync_snapshot(&snap1);
 
@@ -296,7 +298,7 @@ mod tests {
     fn loop_wrap_mid_clip_crossfades_without_step_click() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let mut assets = tempo_model::AssetStore::new();
+        let mut assets = AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         // 100 Hz sine wave (1 second).
@@ -342,8 +344,6 @@ mod tests {
 
     #[test]
     fn repeated_splits_at_non_integer_bpm_null_test_outside_edge_fades() {
-        use tempo_model::{Command, CommandOutcome};
-
         let sr = 48_000;
         let bpm = 123.0;
         let total_frames = 96_000usize; // 2.0 seconds (> 4 beats at 123 BPM)
@@ -364,7 +364,7 @@ mod tests {
 
         let build_project = || {
             let mut p = Project::empty(bpm);
-            let mut assets = tempo_model::AssetStore::new();
+            let mut assets = AssetStore::new();
             let tid = p.add_track("Chirp", ColorRgb::new(255, 255, 255), 1.0, false);
             let aid = assets.register(Arc::clone(&asset));
             let cid = p.add_audio_clip(tid, "chirp", aid, Tick::ZERO, Tick::from_beats(4.0));
@@ -390,7 +390,7 @@ mod tests {
         }
 
         let render_offline =
-            |project: &Project, assets: &tempo_model::AssetStore, start_sample: u64, frames: usize| {
+            |project: &Project, assets: &AssetStore, start_sample: u64, frames: usize| {
                 let snap = ArrangementSnapshot::from_project(project, assets, sr);
                 let mut renderer = AudioRenderer::new(sr, &snap);
                 renderer.start_offline(start_sample);
@@ -451,7 +451,7 @@ mod tests {
     fn silent_loop_does_not_bleed_clip_starting_at_loop_end() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let mut assets = tempo_model::AssetStore::new();
+        let mut assets = AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         // Place a loud clip starting right at beat 1 (loop_end) while loop [0, 1) is empty.
@@ -501,7 +501,7 @@ mod tests {
     fn pausing_near_loop_end_does_not_bleed_clip_past_loop_end() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let mut assets = tempo_model::AssetStore::new();
+        let mut assets = AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         // Silent loop [0, 1 beat); loud clip starting right at beat 1 (loop_end).
@@ -567,7 +567,7 @@ mod tests {
     fn seek_and_pause_in_same_block_does_not_leak_target_audio() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let mut assets = tempo_model::AssetStore::new();
+        let mut assets = AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         // Silent region at beat 0..2; loud tone at beat 2..4.
@@ -626,7 +626,7 @@ mod tests {
     fn swap_snapshot_coalesces_burst_and_reclaims_off_audio_thread() {
         let sr = 48_000;
         let project = Project::empty(120.0);
-        let assets = tempo_model::AssetStore::new();
+        let assets = AssetStore::new();
         let mut rig = make_rig(sr, &project, &assets);
         let mut buf = StereoBuffer::new();
 
@@ -651,7 +651,7 @@ mod tests {
     fn live_bpm_changes_rescale_playhead_and_advance_monotonically() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let assets = tempo_model::AssetStore::new();
+        let assets = AssetStore::new();
         let mut rig = make_rig(sr, &project, &assets);
 
         rig.cmd_tx.publish(TransportCommand {
@@ -695,7 +695,7 @@ mod tests {
     fn same_block_seek_and_bpm_change_rescales_seek_to_new_tempo() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let assets = tempo_model::AssetStore::new();
+        let assets = AssetStore::new();
         let mut rig = make_rig(sr, &project, &assets);
 
         // Seek to beat 2.0 and change BPM to 240 BPM in the same block before audio processes either.
@@ -720,7 +720,7 @@ mod tests {
     fn muted_or_active_track_with_nan_inf_never_poisons_other_tracks() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
-        let mut assets = tempo_model::AssetStore::new();
+        let mut assets = AssetStore::new();
         let clean_track = project.add_track("Clean", ColorRgb::new(255, 255, 255), 1.0, false);
         let muted_bad_track = project.add_track("MutedBad", ColorRgb::new(255, 0, 0), 1.0, true);
         let live_bad_track = project.add_track("LiveBad", ColorRgb::new(255, 128, 0), 1.0, false);

@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use tempo_model::{AudioAssetId, AudioData};
+use tempo_core::{AudioAssetId, AudioData};
 
 use crate::gpu::{InstanceBuffer, create_ui_pipeline};
 use crate::quad::{ClipRect, Color};

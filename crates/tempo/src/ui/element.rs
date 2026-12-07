@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use tempo_model::{AudioAssetId, AudioData};
+use tempo_core::{AudioAssetId, AudioData};
 
 use crate::gpu::SceneBatch;
 use crate::quad::{ClipRect, Color, Direction};

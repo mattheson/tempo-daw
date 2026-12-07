@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use tempo_engine::{MeterReading, Telemetry, db_to_linear};
+use tempo_core::{MeterReading, Telemetry, db_to_linear};
 
 const METER_FALLOFF_DB_PER_SEC: f32 = 30.0;
 const PEAK_HOLD_SECONDS: f32 = 0.65;

@@ -1,10 +1,10 @@
-use tempo_dsp::{
+use crate::dsp::{
     MAX_BLOCK_SIZE, Smoother, StereoBuffer, clip_edge_fade, sanitize_slice, sanitize_track_slice,
 };
-use tempo_model::TrackId;
+use crate::model::TrackId;
 
-use crate::snapshot::{ArrangementSnapshot, SnapshotClip};
-use crate::telemetry::{AudibleSlice, MAX_METER_TRACKS, Telemetry, measure_stereo_block};
+use super::snapshot::{ArrangementSnapshot, SnapshotClip};
+use super::telemetry::{AudibleSlice, MAX_METER_TRACKS, Telemetry, measure_stereo_block};
 
 /// One monotonic time range inside a rendered audio block (loop-wrap safe).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,4 +1,4 @@
-use tempo_model::ColorRgb;
+use tempo_core::ColorRgb;
 
 use crate::quad::Color;
 

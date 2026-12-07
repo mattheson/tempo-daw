@@ -106,13 +106,13 @@ impl Viewport {
     }
 
     /// Snap a musical beat to the active adaptive grid unless `bypass` is held.
-    pub fn snap_tick(&self, beat: f64, bypass: bool) -> tempo_model::Tick {
-        let raw = tempo_model::Tick::from_beats(beat.max(0.0));
+    pub fn snap_tick(&self, beat: f64, bypass: bool) -> tempo_core::Tick {
+        let raw = tempo_core::Tick::from_beats(beat.max(0.0));
         if bypass {
             raw
         } else {
             let step =
-                tempo_model::Tick::from_beats(GridLevels::for_zoom(self.px_per_beat).snap_beats());
+                tempo_core::Tick::from_beats(GridLevels::for_zoom(self.px_per_beat).snap_beats());
             raw.snap_to(step)
         }
     }

@@ -9,6 +9,8 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use crate::dsp::sanitize_internal_sample;
+
 /// Immutable decoded PCM audio shared zero-copy between GPU waveform rendering and audio playback.
 #[derive(Debug)]
 pub struct AudioData {
@@ -173,13 +175,13 @@ impl AudioData {
             let interleaved = buf.samples();
 
             for frame in interleaved.chunks_exact(ch_count) {
-                let left = sanitize_decoded_sample(frame[0]);
+                let left = sanitize_internal_sample(frame[0]);
                 if channels.len() == 1 {
                     channels[0].push(left);
                     mono_mix.push(left);
                 } else {
                     let right = if ch_count > 1 {
-                        sanitize_decoded_sample(frame[1])
+                        sanitize_internal_sample(frame[1])
                     } else {
                         left
                     };
@@ -206,20 +208,6 @@ fn format_options() -> FormatOptions {
     FormatOptions {
         enable_gapless: true,
         ..Default::default()
-    }
-}
-
-/// Sanitize decoded `f32` PCM samples so corrupted 32-bit float files containing `NaN`, `Inf`,
-/// subnormals, or overflow-prone extreme values cannot poison waveform mipmaps or audio buses.
-#[inline]
-fn sanitize_decoded_sample(s: f32) -> f32 {
-    const DECODED_CEILING: f32 = 1000.0; // +60 dBFS headroom
-    if !s.is_finite() || s.abs() < 1e-24 {
-        0.0
-    } else if s.abs() > DECODED_CEILING {
-        s.clamp(-DECODED_CEILING, DECODED_CEILING)
-    } else {
-        s
     }
 }
 

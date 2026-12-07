@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
-use tempo_model::{TempoMap, Tick};
+use crate::model::{TempoMap, Tick};
 
-use crate::engine::TransportCommand;
-use crate::telemetry::{AudibleSlice, TransportTelemetry};
+use super::engine::TransportCommand;
+use super::telemetry::{AudibleSlice, TransportTelemetry};
 
 /// Cap forward extrapolation between audio callbacks to prevent runaway on audio stalls.
 pub(crate) const MAX_EXTRAPOLATION_SEC: f64 = 0.03;
@@ -204,14 +204,14 @@ impl PlayheadEstimator {
 mod tests {
     use std::sync::Arc;
 
-    use tempo_dsp::{MAX_BLOCK_SIZE, StereoBuffer};
-    use tempo_model::{AssetStore, Project};
+    use crate::dsp::{MAX_BLOCK_SIZE, StereoBuffer};
+    use crate::model::{AssetStore, Project};
 
     use super::*;
-    use crate::engine::AudioEngine;
-    use crate::snapshot::ArrangementSnapshot;
-    use crate::telemetry::Telemetry;
-    use crate::triple_buffer::{TripleBufferRx, TripleBufferTx, triple_buffer};
+    use super::super::engine::AudioEngine;
+    use super::super::snapshot::ArrangementSnapshot;
+    use super::super::telemetry::Telemetry;
+    use super::super::triple_buffer::{TripleBufferRx, TripleBufferTx, triple_buffer};
 
     const SR: u32 = 48_000;
     const MS: u64 = 1_000_000;

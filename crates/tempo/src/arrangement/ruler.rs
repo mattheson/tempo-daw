@@ -1,4 +1,4 @@
-use tempo_model::{Command, MIN_CLIP_LENGTH, Project, Tick};
+use tempo_core::{Command, MIN_CLIP_LENGTH, Project, Tick};
 
 use crate::app::{AppState, LoopDrag, LoopDragKind, SessionKind};
 use crate::arrangement::{for_each_grid_line, snap_px, zoom_from_pinch, zoom_from_scroll};

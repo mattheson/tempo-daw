@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tempo_model::Command;
+use tempo_core::Command;
 
 use crate::ui::Rect;
 

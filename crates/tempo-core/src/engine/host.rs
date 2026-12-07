@@ -4,14 +4,14 @@ use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{OutputCallbackInfo, SampleFormat, Stream, StreamConfig};
-use tempo_dsp::{MAX_BLOCK_SIZE, StereoBuffer};
-use tempo_model::{AssetStore, Project, TempoMap, Tick};
+use crate::dsp::{MAX_BLOCK_SIZE, StereoBuffer};
+use crate::model::{AssetStore, Project, TempoMap, Tick};
 
-use crate::engine::{AudioEngine, TransportCommand};
-use crate::playhead::{MAX_OUTPUT_LATENCY_NS, PlayheadEstimator};
-use crate::snapshot::ArrangementSnapshot;
-use crate::telemetry::{Telemetry, TransportTelemetry};
-use crate::triple_buffer::{TripleBufferRx, TripleBufferTx, triple_buffer};
+use super::engine::{AudioEngine, TransportCommand};
+use super::playhead::{MAX_OUTPUT_LATENCY_NS, PlayheadEstimator};
+use super::snapshot::ArrangementSnapshot;
+use super::telemetry::{Telemetry, TransportTelemetry};
+use super::triple_buffer::{TripleBufferRx, TripleBufferTx, triple_buffer};
 
 /// Control-thread handle owning the live `cpal::Stream` and wait-free SPSC triple buffers.
 pub struct AudioHost {

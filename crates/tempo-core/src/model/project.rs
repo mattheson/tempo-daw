@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::audio::AudioData;
-use crate::time::{TempoMap, Tick};
+use super::audio::AudioData;
+use super::time::{TempoMap, Tick};
 
 /// Minimum allowed clip length (1/32nd note).
-pub const MIN_CLIP_LENGTH: Tick = Tick(crate::time::PPQN / 8);
+pub const MIN_CLIP_LENGTH: Tick = Tick(super::time::PPQN / 8);
 
 /// Nominal sample rate used when converting left-edge trims into `source_offset_samples`.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -457,7 +457,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::{Command, CommandOutcome};
+    use crate::model::command::{Command, CommandOutcome};
 
     fn dummy_audio(frames: usize, sample_rate: u32) -> Arc<AudioData> {
         Arc::new(AudioData {

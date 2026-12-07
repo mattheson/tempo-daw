@@ -4,11 +4,11 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use tempo_dsp::{StereoBuffer, MAX_BLOCK_SIZE};
-use tempo_model::{Project, Tick};
+use crate::dsp::{MAX_BLOCK_SIZE, StereoBuffer};
+use crate::model::{Project, Tick};
 
-use crate::renderer::AudioRenderer;
-use crate::snapshot::ArrangementSnapshot;
+use super::renderer::AudioRenderer;
+use super::snapshot::ArrangementSnapshot;
 
 /// Summary returned after an offline `.wav` bounce finishes.
 #[derive(Clone, Debug)]
@@ -256,7 +256,7 @@ fn write_wav_header<W: Write>(
 mod tests {
     use std::sync::Arc;
 
-    use tempo_model::{AssetStore, AudioData, ColorRgb};
+    use crate::model::{AssetStore, AudioData, ColorRgb};
 
     use super::*;
 

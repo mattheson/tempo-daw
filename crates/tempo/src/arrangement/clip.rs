@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tempo_model::{
+use tempo_core::{
     AssetStore, AudioClip, ClipId, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Track,
     TrimAnchor,
 };
@@ -522,7 +522,7 @@ fn paint_clip_waveform(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempo_model::{Tick, TrackId};
+    use tempo_core::{Tick, TrackId};
 
     #[test]
     fn display_clip_name_handles_utf8_and_case_insensitive_extensions() {

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use tempo_model::{AudioAssetId, ClipId, Project};
+use tempo_core::{AudioAssetId, ClipId, Project};
 
 const MAX_UNDO_HISTORY: usize = 100;
 

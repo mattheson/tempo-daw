@@ -1,8 +1,8 @@
-use crate::project::{
+use super::project::{
     AssetStore, AudioAssetId, AudioClip, ClipId, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH, Project,
     TrackId,
 };
-use crate::time::Tick;
+use super::time::Tick;
 
 /// Immutable drag-origin anchor used by left-edge trim so repeated drag frames never drift.
 #[derive(Clone, Copy, Debug)]
@@ -79,7 +79,7 @@ fn asset_info(assets: &AssetStore, asset_id: Option<AudioAssetId>) -> Option<(u3
 /// Advance a clip's `source_offset_samples` across `[from, to]` in its asset's native sample rate,
 /// clamping to `[0, eof]`.
 fn shifted_source_offset(
-    tempo: &crate::time::TempoMap,
+    tempo: &super::time::TempoMap,
     assets: &AssetStore,
     asset_id: Option<AudioAssetId>,
     base_offset: u64,
@@ -445,7 +445,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::ColorRgb;
+    use crate::model::project::ColorRgb;
 
     #[test]
     fn move_trim_duplicate_and_delete_clip() {
@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn split_clip_asset_backed_uses_asset_rate_and_clamps_eof() {
         use std::sync::Arc;
-        use crate::audio::AudioData;
+        use crate::model::audio::AudioData;
 
         fn setup_44k(frames: usize) -> (Project, AssetStore, ClipId) {
             let mut p = Project::empty(123.0);
@@ -948,7 +948,7 @@ mod tests {
     #[test]
     fn resolve_overlaps_respects_asset_rate_eof_and_add_audio_clip() {
         use std::sync::Arc;
-        use crate::audio::AudioData;
+        use crate::model::audio::AudioData;
 
         let mut p = Project::empty(123.0);
         let mut assets = AssetStore::new();
