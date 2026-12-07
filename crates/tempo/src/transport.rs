@@ -4,7 +4,8 @@ use crate::app::{AppAction, AppState, BounceStatus, MeterBallistics, SessionKind
 use crate::arrangement::Theme;
 use crate::quad::{Color, Direction};
 use crate::ui::{
-    Align, CursorHint, Div, ElementId, FontFace, Justify, PaintCx, Rect, canvas, div, text,
+    Align, CursorHint, Div, ElementId, FontFace, Justify, PaintCx, Rect, canvas, div, paint_canvas,
+    text,
 };
 
 pub const TRANSPORT_BAR_HEIGHT: f32 = 44.0;
@@ -111,16 +112,7 @@ pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterB
     ];
 
     for (x, peak, rms, hold) in channels {
-        cx.rounded_rect(
-            x,
-            bounds.y,
-            bar_w,
-            inner_h,
-            1.5,
-            Theme::well(),
-            0.0,
-            Color::TRANSPARENT,
-        );
+        cx.fill_rounded_rect(x, bounds.y, bar_w, inner_h, 1.5, Theme::well());
 
         let peak_n = linear_to_meter_norm(peak);
         let rms_n = linear_to_meter_norm(rms);
@@ -157,16 +149,7 @@ pub fn paint_stereo_meter_horizontal(
     ];
 
     for (y, peak, rms, hold) in channels {
-        cx.rounded_rect(
-            x0,
-            y,
-            inner_w,
-            bar_h,
-            1.5,
-            Theme::well(),
-            0.0,
-            Color::TRANSPARENT,
-        );
+        cx.fill_rounded_rect(x0, y, inner_w, bar_h, 1.5, Theme::well());
 
         let peak_n = linear_to_meter_norm(peak);
         let rms_n = linear_to_meter_norm(rms);
@@ -180,16 +163,7 @@ pub fn paint_stereo_meter_horizontal(
         }
         if clipped {
             let latch_w = (inner_w * 0.035).max(2.5);
-            cx.rounded_rect(
-                x0 + inner_w - latch_w,
-                y,
-                latch_w,
-                bar_h,
-                1.0,
-                Theme::rec(),
-                0.0,
-                Color::TRANSPARENT,
-            );
+            cx.fill_rounded_rect(x0 + inner_w - latch_w, y, latch_w, bar_h, 1.0, Theme::rec());
         }
     }
 }
@@ -209,16 +183,7 @@ fn format_elapsed_time(seconds: f64) -> String {
 fn paint_home_icon(cx: &mut PaintCx, bounds: Rect, color: Color) {
     let mid_x = bounds.x + bounds.w * 0.5;
     let mid_y = bounds.y + bounds.h * 0.5;
-    cx.rounded_rect(
-        mid_x - 4.5,
-        mid_y - 4.5,
-        1.6,
-        9.0,
-        0.5,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
+    cx.fill_rounded_rect(mid_x - 4.5, mid_y - 4.5, 1.6, 9.0, 0.5, color);
     cx.triangle(mid_x - 2.0, mid_y - 4.5, 6.5, 9.0, Direction::Left, color);
 }
 
@@ -231,64 +196,19 @@ fn paint_play_icon(cx: &mut PaintCx, bounds: Rect, color: Color) {
 fn paint_stop_icon(cx: &mut PaintCx, bounds: Rect, color: Color) {
     let mid_x = bounds.x + bounds.w * 0.5;
     let mid_y = bounds.y + bounds.h * 0.5;
-    cx.rounded_rect(
-        mid_x - 4.0,
-        mid_y - 4.0,
-        8.0,
-        8.0,
-        1.4,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
+    cx.fill_rounded_rect(mid_x - 4.0, mid_y - 4.0, 8.0, 8.0, 1.4, color);
 }
 
 fn paint_loop_icon(cx: &mut PaintCx, bounds: Rect, color: Color) {
     let mid_x = bounds.x + bounds.w * 0.5;
     let mid_y = bounds.y + bounds.h * 0.5;
     // Top bar + left down-leg + right-pointing arrowhead.
-    cx.rounded_rect(
-        mid_x - 5.0,
-        mid_y - 3.6,
-        7.8,
-        1.4,
-        0.7,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
-    cx.rounded_rect(
-        mid_x - 5.0,
-        mid_y - 3.6,
-        1.4,
-        3.6,
-        0.7,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
+    cx.fill_rounded_rect(mid_x - 5.0, mid_y - 3.6, 7.8, 1.4, 0.7, color);
+    cx.fill_rounded_rect(mid_x - 5.0, mid_y - 3.6, 1.4, 3.6, 0.7, color);
     cx.triangle(mid_x + 2.2, mid_y - 5.2, 3.2, 4.6, Direction::Right, color);
     // Bottom bar + right up-leg + left-pointing arrowhead.
-    cx.rounded_rect(
-        mid_x - 2.8,
-        mid_y + 2.2,
-        7.8,
-        1.4,
-        0.7,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
-    cx.rounded_rect(
-        mid_x + 3.6,
-        mid_y,
-        1.4,
-        3.6,
-        0.7,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
+    cx.fill_rounded_rect(mid_x - 2.8, mid_y + 2.2, 7.8, 1.4, 0.7, color);
+    cx.fill_rounded_rect(mid_x + 3.6, mid_y, 1.4, 3.6, 0.7, color);
     cx.triangle(mid_x - 5.4, mid_y + 0.6, 3.2, 4.6, Direction::Left, color);
 }
 
@@ -296,48 +216,12 @@ fn paint_export_icon(cx: &mut PaintCx, bounds: Rect, color: Color) {
     let mid_x = bounds.x + bounds.w * 0.5;
     let mid_y = bounds.y + bounds.h * 0.5;
     // Upward arrow stem + head.
-    cx.rounded_rect(
-        mid_x - 0.7,
-        mid_y - 2.5,
-        1.4,
-        4.8,
-        0.5,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
+    cx.fill_rounded_rect(mid_x - 0.7, mid_y - 2.5, 1.4, 4.8, 0.5, color);
     cx.triangle(mid_x - 3.0, mid_y - 5.2, 6.0, 3.4, Direction::Up, color);
     // Open tray along the bottom.
-    cx.rounded_rect(
-        mid_x - 4.8,
-        mid_y + 3.4,
-        9.6,
-        1.4,
-        0.7,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
-    cx.rounded_rect(
-        mid_x - 4.8,
-        mid_y + 1.4,
-        1.4,
-        3.4,
-        0.5,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
-    cx.rounded_rect(
-        mid_x + 3.4,
-        mid_y + 1.4,
-        1.4,
-        3.4,
-        0.5,
-        color,
-        0.0,
-        Color::TRANSPARENT,
-    );
+    cx.fill_rounded_rect(mid_x - 4.8, mid_y + 3.4, 9.6, 1.4, 0.7, color);
+    cx.fill_rounded_rect(mid_x - 4.8, mid_y + 1.4, 1.4, 3.4, 0.5, color);
+    cx.fill_rounded_rect(mid_x + 3.4, mid_y + 1.4, 1.4, 3.4, 0.5, color);
 }
 
 fn transport_icon_button<'a>(
@@ -367,20 +251,17 @@ fn transport_icon_button<'a>(
         .active_bg(active_bg)
         .id(id)
         .on_click(on_click)
-        .child(div().size(14.0, 14.0).child(canvas(
-            |_bounds, _cx| {},
-            move |bounds, cx| {
-                let hovered = cx.is_hovered(ElementId::new(id));
-                let col = if engaged {
-                    Theme::accent_ink()
-                } else if hovered {
-                    Theme::text_primary()
-                } else {
-                    Theme::text_secondary()
-                };
-                paint_icon(cx, bounds, col);
-            },
-        )));
+        .child(div().size(14.0, 14.0).child(paint_canvas(move |bounds, cx| {
+            let hovered = cx.is_hovered(ElementId::new(id));
+            let col = if engaged {
+                Theme::accent_ink()
+            } else if hovered {
+                Theme::text_primary()
+            } else {
+                Theme::text_secondary()
+            };
+            paint_icon(cx, bounds, col);
+        })));
     if engaged {
         btn = btn.bg(accent);
     }
@@ -555,12 +436,9 @@ fn build_right_zone<'a>(
                 .on_click(|app: &mut AppState| {
                     app.perform(AppAction::ClearMasterClip);
                 })
-                .child(div().size(92.0, 14.0).child(canvas(
-                    |_bounds, _cx| {},
-                    move |bounds, cx| {
-                        paint_stereo_meter_horizontal(cx, bounds, master_meter, clipped);
-                    },
-                ))),
+                .child(div().size(92.0, 14.0).child(paint_canvas(move |bounds, cx| {
+                    paint_stereo_meter_horizontal(cx, bounds, master_meter, clipped);
+                }))),
         )
         // Offline WAV bounce button (Cmd+Shift+R).
         .child(
@@ -578,12 +456,9 @@ fn build_right_zone<'a>(
                 .on_click(|app: &mut AppState| {
                     app.perform(AppAction::StartBounce);
                 })
-                .child(div().size(13.0, 13.0).child(canvas(
-                    |_bounds, _cx| {},
-                    move |bounds, cx| {
-                        paint_export_icon(cx, bounds, export_fg);
-                    },
-                )))
+                .child(div().size(13.0, 13.0).child(paint_canvas(move |bounds, cx| {
+                    paint_export_icon(cx, bounds, export_fg);
+                })))
                 .child(text(export_label).size(11.5).medium().color(export_fg)),
         )
 }

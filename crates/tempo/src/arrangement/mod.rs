@@ -24,6 +24,16 @@ pub fn timeline_id() -> ElementId {
     ElementId::new("arrangement_timeline")
 }
 
+/// Compute the arrangement timeline height for a window of height `logical_h` before first layout.
+pub fn fallback_timeline_height(logical_h: f32, ruler_height: f32, scale: f32) -> f32 {
+    (logical_h
+        - crate::transport::TRANSPORT_BAR_HEIGHT
+        - ruler_height
+        - STATUS_BAR_HEIGHT
+        - 3.0 / scale.max(1.0))
+    .max(0.0)
+}
+
 /// Snap a logical coordinate to the nearest physical pixel edge so 1px hairlines stay crisp.
 pub(crate) fn snap_px(val_logical: f32, scale: f32) -> f32 {
     (val_logical * scale).floor() / scale

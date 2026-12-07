@@ -205,9 +205,6 @@ fn prepaint_clip_header(
             start: target_start,
         });
     });
-    cx.on_mouse_up(header_id, |app: &mut AppState| {
-        app.commit_session();
-    });
 }
 
 fn prepaint_clip_trim_handles(
@@ -265,9 +262,6 @@ fn prepaint_clip_trim_handles(
             }),
         });
     });
-    cx.on_mouse_up(left_id, |app: &mut AppState| {
-        app.commit_session();
-    });
 
     let right_id = clip_trim_right_id(cid);
     cx.insert_hitbox(
@@ -314,9 +308,6 @@ fn prepaint_clip_trim_handles(
             clip_id: drag.clip_id,
             new_length,
         });
-    });
-    cx.on_mouse_up(right_id, |app: &mut AppState| {
-        app.commit_session();
     });
 }
 

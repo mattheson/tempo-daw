@@ -11,7 +11,9 @@ use objc2_foundation::{NSUserDefaults, ns_string};
 use objc2_quartz_core::CADisplayLink;
 
 use crate::app::{AppAction, AppState};
-use crate::arrangement::{STATUS_BAR_HEIGHT, build_arrangement_ui, timeline_id};
+use crate::arrangement::{
+    STATUS_BAR_HEIGHT, build_arrangement_ui, fallback_timeline_height, timeline_id,
+};
 use crate::gpu::{GpuState, RenderOutcome};
 use crate::transport::TRANSPORT_BAR_HEIGHT;
 use crate::ui::{CursorHint, InteractionState, Modifiers, PinchEvent, Rect, ScrollEvent};
@@ -100,12 +102,7 @@ impl Controller {
             .bounds_of(timeline_id())
             .map(|r| (logical_h - r.y - STATUS_BAR_HEIGHT - 1.0 / scale).max(0.0))
             .unwrap_or_else(|| {
-                (logical_h
-                    - TRANSPORT_BAR_HEIGHT
-                    - self.state.viewport.ruler_height
-                    - STATUS_BAR_HEIGHT
-                    - 3.0 / scale)
-                    .max(0.0)
+                fallback_timeline_height(logical_h, self.state.viewport.ruler_height, scale)
             });
         self.state.on_resize(timeline_h);
     }

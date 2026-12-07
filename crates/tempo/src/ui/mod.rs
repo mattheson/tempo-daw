@@ -4,7 +4,7 @@ mod fnv;
 pub mod layout;
 pub mod text;
 
-pub use div::{Div, canvas, div};
+pub use div::{Div, canvas, div, paint_canvas};
 pub use element::{
     CursorHint, Element, ElementId, InteractionState, MeasureCx, Modifiers, PaintCx, PinchEvent,
     PrepaintCx, ScrollEvent,

@@ -104,7 +104,6 @@ type PinchHandler<S> = Box<dyn FnMut(PinchEvent, &mut S)>;
 
 pub struct ElementHandlers<S> {
     pub on_mouse_down: Option<PointerHandler<S>>,
-    pub on_mouse_up: Option<ClickHandler<S>>,
     pub on_drag: Option<PointerHandler<S>>,
     pub on_middle_drag: Option<PointerHandler<S>>,
     pub on_click: Option<ClickHandler<S>>,
@@ -117,7 +116,6 @@ impl<S> Default for ElementHandlers<S> {
     fn default() -> Self {
         Self {
             on_mouse_down: None,
-            on_mouse_up: None,
             on_drag: None,
             on_middle_drag: None,
             on_click: None,
@@ -398,15 +396,6 @@ impl<S> InteractionState<S> {
         self.dragging = false;
         self.hovered = self.compute_hovered();
 
-        if let Some(id) = prev_active {
-            if let Some(cb) = self
-                .handlers
-                .get_mut(&id)
-                .and_then(|h| h.on_mouse_up.as_mut())
-            {
-                cb(state);
-            }
-        }
         if let Some(id) = clicked {
             if let Some(cb) = self.handlers.get_mut(&id).and_then(|h| h.on_click.as_mut()) {
                 cb(state);
@@ -418,7 +407,7 @@ impl<S> InteractionState<S> {
         self.active.is_some()
     }
 
-    /// Release pointer capture without firing `on_mouse_up` or `on_click` (used for `Esc` cancel).
+    /// Release pointer capture without firing `on_click` (used for `Esc` cancel).
     pub fn cancel_active(&mut self) -> bool {
         let had = self.active.is_some();
         self.active = None;
@@ -548,10 +537,6 @@ impl<S> PrepaintCx<S> {
         self.handlers_mut(id).on_mouse_down = Some(Box::new(f));
     }
 
-    pub fn on_mouse_up(&mut self, id: ElementId, f: impl FnMut(&mut S) + 'static) {
-        self.handlers_mut(id).on_mouse_up = Some(Box::new(f));
-    }
-
     pub fn set_cursor(&mut self, id: ElementId, cursor: CursorHint) {
         self.handlers_mut(id).cursor = cursor;
     }
@@ -636,6 +621,10 @@ impl<'a> PaintCx<'a> {
         self.scene.rect(x, y, w, h, fill, clip);
     }
 
+    pub fn fill_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: Color) {
+        self.rounded_rect(x, y, w, h, radius, fill, 0.0, Color::TRANSPARENT);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn rounded_rect(
         &mut self,
@@ -673,8 +662,7 @@ impl<'a> PaintCx<'a> {
 
     pub fn triangle(&mut self, x: f32, y: f32, w: f32, h: f32, dir: Direction, fill: Color) {
         let clip = self.current_clip();
-        self.scene
-            .triangle(x, y, w, h, dir, fill, 0.0, Color::TRANSPARENT, clip);
+        self.scene.triangle(x, y, w, h, dir, fill, clip);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -776,19 +764,7 @@ impl<'a> PaintCx<'a> {
         if fitted.is_empty() {
             return;
         }
-        let clip = self.current_clip();
-        let range = self.fonts.push_text(
-            x,
-            y,
-            &fitted,
-            size,
-            face,
-            self.scale_factor,
-            color,
-            clip,
-            &mut self.scene.glyphs,
-        );
-        self.scene.record_glyph_range(range);
+        self.draw_text(x, y, &fitted, size, face, color);
     }
 }
 

@@ -3,7 +3,7 @@ use tempo_model::{Command, MIN_CLIP_LENGTH, Project, Tick};
 use crate::app::{AppState, LoopDrag, LoopDragKind, SessionKind};
 use crate::arrangement::{snap_px, zoom_from_pinch, zoom_from_scroll};
 use crate::arrangement::theme::Theme;
-use crate::quad::{Color, Direction};
+use crate::quad::Direction;
 use crate::ui::{CursorHint, Element, ElementId, FontFace, PaintCx, PrepaintCx, Rect, canvas};
 use crate::viewport::{GridLevels, Viewport};
 
@@ -144,9 +144,6 @@ fn register_loop_handle(
             enabled: None,
         });
     });
-    cx.on_mouse_up(id, |app: &mut AppState| {
-        app.commit_session();
-    });
 }
 
 fn prepaint_loop_brace(
@@ -284,25 +281,14 @@ fn paint_loop_brace(bounds: Rect, project: &Project, vp: &Viewport, cx: &mut Pai
 
     // Thin 4px strip flush with the top edge of the ruler + 11px end hooks.
     cx.rect(lx0, bounds.y, lw, LOOP_STRIP_H, bar_color);
-    cx.rounded_rect(
-        lx0,
-        bounds.y,
-        LOOP_HOOK_W,
-        LOOP_HOOK_H,
-        1.0,
-        left_color,
-        0.0,
-        Color::TRANSPARENT,
-    );
-    cx.rounded_rect(
+    cx.fill_rounded_rect(lx0, bounds.y, LOOP_HOOK_W, LOOP_HOOK_H, 1.0, left_color);
+    cx.fill_rounded_rect(
         lx0 + lw - LOOP_HOOK_W,
         bounds.y,
         LOOP_HOOK_W,
         LOOP_HOOK_H,
         1.0,
         right_color,
-        0.0,
-        Color::TRANSPARENT,
     );
 }
 

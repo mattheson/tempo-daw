@@ -156,8 +156,6 @@ impl SceneBatch {
         h: f32,
         dir: Direction,
         fill: Color,
-        border_width: f32,
-        border_color: Color,
         clip: ClipRect,
     ) {
         if w <= 0.0 || h <= 0.0 {
@@ -166,9 +164,9 @@ impl SceneBatch {
         let idx = self.quads.push(QuadInstance {
             bounds: [x, y, w, h],
             fill_color: fill.to_array(),
-            border_color: border_color.to_array(),
+            border_color: Color::TRANSPARENT.to_array(),
             clip_rect: clip.to_array(),
-            style: [0.0, border_width, 1.0, (dir as u32) as f32],
+            style: [0.0, 0.0, 1.0, (dir as u32) as f32],
         });
         self.record_quad(idx);
     }

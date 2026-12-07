@@ -370,6 +370,16 @@ where
     }
 }
 
+/// Shorthand for a `Canvas` that only paints and registers no hitboxes or handlers.
+pub fn paint_canvas<S, Paint>(
+    paint_fn: Paint,
+) -> Canvas<S, fn(Rect, &mut PrepaintCx<S>), Paint>
+where
+    Paint: FnMut(Rect, &mut PaintCx),
+{
+    canvas(|_, _| {}, paint_fn)
+}
+
 impl<S, Prepaint, Paint> Element<S> for Canvas<S, Prepaint, Paint>
 where
     Prepaint: FnMut(Rect, &mut PrepaintCx<S>),
@@ -380,15 +390,7 @@ where
     }
 
     fn measure(&mut self, _cx: &MeasureCx) -> (f32, f32) {
-        let w = match self.style.width {
-            Size::Px(px) => px,
-            _ => 0.0,
-        };
-        let h = match self.style.height {
-            Size::Px(px) => px,
-            _ => 0.0,
-        };
-        (w, h)
+        (0.0, 0.0)
     }
 
     fn arrange(&mut self, bounds: Rect) {

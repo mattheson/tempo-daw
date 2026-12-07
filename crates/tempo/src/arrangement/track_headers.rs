@@ -6,7 +6,7 @@ use crate::arrangement::{COMPACT_TRACK_HEIGHT, snap_px};
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::quad::Color;
 use crate::transport::paint_stereo_meter_vertical;
-use crate::ui::{Align, CursorHint, Div, Edges, ElementId, canvas, div, text};
+use crate::ui::{Align, CursorHint, Div, Edges, ElementId, canvas, div, paint_canvas, text};
 
 fn track_gain_id(track_id: TrackId) -> ElementId {
     ElementId::new(("track_gain", track_id))
@@ -149,26 +149,15 @@ fn track_gain_slider<'a>(track_id: TrackId, gain: f32, gain_alpha: f32) -> Div<'
                 let fill_w = (bounds.w * gain).clamp(0.0, bounds.w);
 
                 // 2px neutral rail + filled gain portion.
-                cx.rounded_rect(
-                    bounds.x,
-                    rail_y,
-                    bounds.w,
-                    2.0,
-                    1.0,
-                    Theme::control_hover(),
-                    0.0,
-                    Color::TRANSPARENT,
-                );
+                cx.fill_rounded_rect(bounds.x, rail_y, bounds.w, 2.0, 1.0, Theme::control_hover());
                 if fill_w > 0.0 {
-                    cx.rounded_rect(
+                    cx.fill_rounded_rect(
                         bounds.x,
                         rail_y,
                         fill_w,
                         2.0,
                         1.0,
                         Theme::text_secondary().with_alpha(gain_alpha),
-                        0.0,
-                        Color::TRANSPARENT,
                     );
                 }
 
@@ -181,16 +170,7 @@ fn track_gain_slider<'a>(track_id: TrackId, gain: f32, gain_alpha: f32) -> Div<'
                 } else {
                     Theme::text_primary().with_alpha(gain_alpha)
                 };
-                cx.rounded_rect(
-                    thumb_x,
-                    thumb_y,
-                    3.0,
-                    10.0,
-                    1.5,
-                    thumb_color,
-                    0.0,
-                    Color::TRANSPARENT,
-                );
+                cx.fill_rounded_rect(thumb_x, thumb_y, 3.0, 10.0, 1.5, thumb_color);
             },
         )))
         .child(
@@ -330,12 +310,9 @@ fn track_header_row<'a>(
                             bottom: 7.0,
                             left: 0.0,
                         })
-                        .child(canvas(
-                            |_bounds, _cx| {},
-                            move |bounds, cx| {
-                                paint_stereo_meter_vertical(cx, bounds, meter);
-                            },
-                        )),
+                        .child(paint_canvas(move |bounds, cx| {
+                            paint_stereo_meter_vertical(cx, bounds, meter);
+                        })),
                 ),
         )
         .child(div().h(px1).fill_w().bg(Theme::line()))
