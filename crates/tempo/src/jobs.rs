@@ -1,9 +1,8 @@
-use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use tempo_engine::BounceReport;
@@ -25,128 +24,37 @@ pub enum JobEvent {
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
-struct QueueState {
-    tasks: VecDeque<Task>,
-    closed: bool,
-}
-
-/// Small bounded OS thread pool for CPU- and I/O-bound background DAW jobs.
-/// Workers are spawned lazily up to `max_workers` so offline tests and headless runs spawn no threads.
-pub struct WorkerPool {
-    max_workers: usize,
-    workers: Vec<JoinHandle<()>>,
-    shared: Arc<(Mutex<QueueState>, Condvar)>,
-}
-
-impl WorkerPool {
-    pub fn new(max_workers: usize) -> Self {
-        Self {
-            max_workers: max_workers.max(1),
-            workers: Vec::new(),
-            shared: Arc::new((
-                Mutex::new(QueueState {
-                    tasks: VecDeque::new(),
-                    closed: false,
-                }),
-                Condvar::new(),
-            )),
-        }
-    }
-
-    pub fn default_bounded() -> Self {
-        let workers = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 4);
-        Self::new(workers)
-    }
-
-    /// Enqueue `task`, ensuring at least one worker thread is alive to run it.
-    /// Returns `Err` if the pool is already shut down or if no worker thread can be started.
-    pub fn spawn(&mut self, task: impl FnOnce() + Send + 'static) -> Result<(), String> {
-        let (lock, cvar) = &*self.shared;
-        {
-            let queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if queue.closed {
-                return Err("worker pool is shut down".to_string());
-            }
-        }
-
-        if self.workers.len() < self.max_workers {
-            let shared = Arc::clone(&self.shared);
-            let idx = self.workers.len();
-            match thread::Builder::new()
-                .name(format!("tempo-worker-{idx}"))
-                .spawn(move || worker_loop(shared))
-            {
-                Ok(handle) => self.workers.push(handle),
-                Err(err) if self.workers.is_empty() => {
-                    return Err(format!("failed to spawn worker thread: {err}"));
-                }
-                Err(_) => {
-                    // Existing workers will still drain the queue.
-                }
-            }
-        }
-
-        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.closed {
-            return Err("worker pool is shut down".to_string());
-        }
-        queue.tasks.push_back(Box::new(task));
-        cvar.notify_one();
-        Ok(())
-    }
-
-    /// Close the queue, drop any unstarted tasks, and join all worker threads (idempotent).
-    pub fn shutdown(&mut self) {
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-            queue.closed = true;
-            queue.tasks.clear();
-            cvar.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for WorkerPool {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>) {
-    let (lock, cvar) = &*shared;
+fn worker_loop(task_rx: Arc<Mutex<Receiver<Task>>>, cancel: Arc<AtomicBool>) {
     loop {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         let task = {
-            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(task) = queue.tasks.pop_front() {
-                    break Some(task);
-                }
-                if queue.closed {
-                    break None;
-                }
-                queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
+            let rx = task_rx.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.load(Ordering::Acquire) {
+                break;
             }
+            rx.recv().ok()
         };
         let Some(task) = task else {
             break;
         };
-        let _ = catch_unwind(AssertUnwindSafe(task));
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        task();
     }
 }
 
-/// Coordinates background jobs, delivers completion events, and wakes the UI thread.
+/// Coordinates background jobs on a small lazily spawned worker pool, delivers completion events,
+/// and wakes the UI thread.
 pub struct JobRunner {
-    // Drop `rx` before joining `pool` so in-flight workers skip waking the UI during shutdown.
     rx: Receiver<JobEvent>,
     tx: Sender<JobEvent>,
-    pool: WorkerPool,
+    task_tx: Option<Sender<Task>>,
+    task_rx: Arc<Mutex<Receiver<Task>>>,
+    workers: Vec<JoinHandle<()>>,
+    max_workers: usize,
     cancel: Arc<AtomicBool>,
     waker: WakeFn,
     pending_imports: usize,
@@ -155,10 +63,18 @@ pub struct JobRunner {
 impl JobRunner {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
+        let (task_tx, task_rx) = mpsc::channel();
+        let max_workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4);
         Self {
             rx,
             tx,
-            pool: WorkerPool::default_bounded(),
+            task_tx: Some(task_tx),
+            task_rx: Arc::new(Mutex::new(task_rx)),
+            workers: Vec::new(),
+            max_workers,
             cancel: Arc::new(AtomicBool::new(false)),
             waker: Arc::new(|| {}),
             pending_imports: 0,
@@ -174,32 +90,64 @@ impl JobRunner {
         self.pending_imports
     }
 
-    /// Cooperatively cancel in-flight jobs, discard unstarted queued tasks, and join all workers.
-    /// Idempotent so it can be called from both `windowShouldClose:` and `applicationWillTerminate:`.
+    /// Cooperatively cancel in-flight jobs, disconnect the queue, and join all workers (idempotent).
     pub fn shutdown(&mut self) {
         self.cancel.store(true, Ordering::Release);
-        self.pool.shutdown();
+        self.task_tx = None;
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    fn dispatch<T, F, E>(&mut self, panic_msg: &'static str, work: F, wrap: E) -> Result<(), String>
+    where
+        F: FnOnce(&AtomicBool) -> Result<T, String> + Send + 'static,
+        E: FnOnce(Result<T, String>) -> JobEvent + Send + 'static,
+    {
+        if self.cancel.load(Ordering::Acquire) || self.task_tx.is_none() {
+            return Err("background job runner is shut down".to_string());
+        }
+        if self.workers.len() < self.max_workers {
+            let task_rx = Arc::clone(&self.task_rx);
+            let cancel = Arc::clone(&self.cancel);
+            let idx = self.workers.len();
+            match thread::Builder::new()
+                .name(format!("tempo-worker-{idx}"))
+                .spawn(move || worker_loop(task_rx, cancel))
+            {
+                Ok(handle) => self.workers.push(handle),
+                Err(err) if self.workers.is_empty() => {
+                    return Err(format!("failed to spawn worker thread: {err}"));
+                }
+                Err(_) => {
+                    // Existing workers will still drain the queue.
+                }
+            }
+        }
+        let tx = self.tx.clone();
+        let cancel = Arc::clone(&self.cancel);
+        let waker = Arc::clone(&self.waker);
+        let task: Task = Box::new(move || {
+            let result = match catch_unwind(AssertUnwindSafe(|| work(&cancel))) {
+                Ok(res) => res,
+                Err(_) => Err(panic_msg.to_string()),
+            };
+            if !cancel.load(Ordering::Acquire) && tx.send(wrap(result)).is_ok() {
+                waker();
+            }
+        });
+        self.task_tx
+            .as_ref()
+            .ok_or_else(|| "background job runner is shut down".to_string())?
+            .send(task)
+            .map_err(|_| "background job runner is shut down".to_string())
     }
 
     pub fn submit_bounce(
         &mut self,
         job: impl FnOnce(&AtomicBool) -> Result<BounceReport, String> + Send + 'static,
     ) -> Result<(), String> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err("background job runner is shut down".to_string());
-        }
-        let tx = self.tx.clone();
-        let cancel = Arc::clone(&self.cancel);
-        let waker = Arc::clone(&self.waker);
-        self.pool.spawn(move || {
-            let result = match catch_unwind(AssertUnwindSafe(|| job(&cancel))) {
-                Ok(res) => res,
-                Err(_) => Err("bounce worker panicked".to_string()),
-            };
-            if !cancel.load(Ordering::Acquire) && tx.send(JobEvent::BounceFinished(result)).is_ok() {
-                waker();
-            }
-        })
+        self.dispatch("bounce worker panicked", job, JobEvent::BounceFinished)
     }
 
     pub fn submit_asset_decode(
@@ -209,35 +157,16 @@ impl JobRunner {
         asset_id: AudioAssetId,
         expand_unknown_duration: bool,
     ) -> Result<(), String> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err("background job runner is shut down".to_string());
-        }
-        let tx = self.tx.clone();
-        let cancel = Arc::clone(&self.cancel);
-        let waker = Arc::clone(&self.waker);
-        self.pool.spawn(move || {
-            if cancel.load(Ordering::Acquire) {
-                return;
-            }
-            let result = match catch_unwind(AssertUnwindSafe(move || {
-                AudioData::decode_file(&path).map(Arc::new)
-            })) {
-                Ok(res) => res,
-                Err(_) => Err("audio import worker panicked".to_string()),
-            };
-            if !cancel.load(Ordering::Acquire)
-                && tx
-                    .send(JobEvent::AssetDecoded {
-                        asset_id,
-                        name,
-                        expand_unknown_duration,
-                        result,
-                    })
-                    .is_ok()
-            {
-                waker();
-            }
-        })?;
+        self.dispatch(
+            "audio import worker panicked",
+            move |_| AudioData::decode_file(&path).map(Arc::new),
+            move |result| JobEvent::AssetDecoded {
+                asset_id,
+                name,
+                expand_unknown_duration,
+                result,
+            },
+        )?;
         self.pending_imports += 1;
         Ok(())
     }
