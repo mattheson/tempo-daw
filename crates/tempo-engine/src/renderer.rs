@@ -3,7 +3,7 @@ use tempo_model::TrackId;
 
 use crate::snapshot::{ArrangementSnapshot, SnapshotClip};
 use crate::telemetry::{MAX_METER_TRACKS, Telemetry, measure_stereo_block};
-use crate::transport::{Transport, TransportSlice};
+use crate::transport::Transport;
 
 const GAIN_SMOOTH_MS: f32 = 5.0;
 const PAN_SMOOTH_MS: f32 = 5.0;
@@ -244,18 +244,7 @@ impl AudioRenderer {
         let mut out_offset = 0;
         while out_offset < frames {
             let remaining = frames - out_offset;
-            let (slice, next_pos) = if self.transport.is_playing {
-                self.transport.next_slice(cur_pos, remaining)
-            } else {
-                (
-                    TransportSlice {
-                        start_sample: cur_pos,
-                        frames: remaining,
-                        wrapped_loop: false,
-                    },
-                    cur_pos + remaining as u64,
-                )
-            };
+            let (slice, next_pos) = self.transport.next_slice(cur_pos, remaining);
 
             self.render_monotonic_slice(
                 snapshot,

@@ -451,6 +451,72 @@ mod tests {
     }
 
     #[test]
+    fn pausing_near_loop_end_does_not_bleed_clip_past_loop_end() {
+        let sr = 48_000;
+        let mut project = Project::empty(120.0);
+        let mut assets = tempo_model::AssetStore::new();
+        let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
+
+        // Silent loop [0, 1 beat); loud clip starting right at beat 1 (loop_end).
+        let samples = vec![0.9f32; 48_000];
+        let asset = Arc::new(AudioData {
+            sample_rate: sr,
+            channels: vec![samples.clone(), samples.clone()],
+            mono_mix: samples,
+        });
+        let asset_id = assets.register(asset);
+        project.add_audio_clip(
+            track_id,
+            "drop.wav",
+            asset_id,
+            Tick::from_beats(1.0),
+            Tick::from_beats(2.0),
+        );
+        project.loop_region.start = Tick::ZERO;
+        project.loop_region.end = Tick::from_beats(1.0);
+        project.loop_region.enabled = true;
+
+        let loop_end_sample = project.tempo.tick_to_samples(Tick::from_beats(1.0), sr);
+        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
+        let telemetry = Arc::new(Telemetry::new());
+        let mut engine = AudioEngine::new(sr, rx, telemetry);
+
+        // Start playing 640 samples before loop_end so play_fade ramps up, then pause 128 samples before loop_end.
+        tx.publish_transport(TransportCommand {
+            playing: true,
+            seek_sample: loop_end_sample - 640,
+            seek_gen: 1,
+            seek_bpm: 120.0,
+        });
+        let mut buf = StereoBuffer::new();
+        for _ in 0..4 {
+            engine.process(&mut buf, MAX_BLOCK_SIZE);
+        }
+        assert_eq!(engine.playhead_samples(), loop_end_sample - 128);
+
+        // Pause just before loop_end: fade-out tail must wrap inside the silent loop and never read past loop_end.
+        tx.publish_transport(TransportCommand {
+            playing: false,
+            seek_sample: loop_end_sample - 640,
+            seek_gen: 1,
+            seek_bpm: 120.0,
+        });
+        let mut max_abs = 0.0f32;
+        for _ in 0..16 {
+            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            for &s in &buf.left()[..MAX_BLOCK_SIZE] {
+                max_abs = max_abs.max(s.abs());
+            }
+        }
+        assert!(
+            max_abs < 1e-6,
+            "pause fade-out leaked clip starting at loop_end: max_abs={max_abs}"
+        );
+        // Playhead stays parked where we paused.
+        assert_eq!(engine.playhead_samples(), loop_end_sample - 128);
+    }
+
+    #[test]
     fn seek_and_pause_in_same_block_does_not_leak_target_audio() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
