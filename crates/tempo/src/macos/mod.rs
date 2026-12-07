@@ -1,5 +1,4 @@
 mod controller;
-mod delegates;
 mod view;
 
 use std::cell::RefCell;
@@ -7,7 +6,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
@@ -16,13 +15,14 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, ns_string};
+use objc2_foundation::{
+    NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, ns_string,
+};
 use objc2_quartz_core::CAMetalLayer;
 
 use crate::gpu::GpuState;
 
 use controller::{Controller, register_main_controller};
-use delegates::{TempoAppDelegate, TempoWindowDelegate};
 use view::TempoView;
 
 const INITIAL_WINDOW_W: f64 = 1280.0;
@@ -30,65 +30,61 @@ const INITIAL_WINDOW_H: f64 = 760.0;
 const MIN_WINDOW_W: f64 = 720.0;
 const MIN_WINDOW_H: f64 = 420.0;
 
+fn menu_item(
+    mtm: MainThreadMarker,
+    title: &NSString,
+    action: Sel,
+    key: &NSString,
+) -> Retained<NSMenuItem> {
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(action), key)
+    }
+}
+
 fn setup_menu_bar(mtm: MainThreadMarker, app: &NSApplication) {
     let menubar = NSMenu::new(mtm);
 
     // Application menu (Quit, Hide).
     let app_menu_item = NSMenuItem::new(mtm);
     let app_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Tempo"));
-    let hide_item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            ns_string!("Hide Tempo"),
-            Some(sel!(hide:)),
-            ns_string!("h"),
-        )
-    };
-    let quit_item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            ns_string!("Quit Tempo"),
-            Some(sel!(terminate:)),
-            ns_string!("q"),
-        )
-    };
-    app_menu.addItem(&hide_item);
+    app_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Hide Tempo"),
+        sel!(hide:),
+        ns_string!("h"),
+    ));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&quit_item);
+    app_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Quit Tempo"),
+        sel!(terminate:),
+        ns_string!("q"),
+    ));
     app_menu_item.setSubmenu(Some(&app_menu));
     menubar.addItem(&app_menu_item);
 
     // Window menu (Minimize, Zoom, Close).
     let window_menu_item = NSMenuItem::new(mtm);
     let window_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Window"));
-    let min_item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            ns_string!("Minimize"),
-            Some(sel!(performMiniaturize:)),
-            ns_string!("m"),
-        )
-    };
-    let zoom_item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            ns_string!("Zoom"),
-            Some(sel!(performZoom:)),
-            ns_string!(""),
-        )
-    };
-    let close_item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            ns_string!("Close Window"),
-            Some(sel!(performClose:)),
-            ns_string!("w"),
-        )
-    };
-    window_menu.addItem(&min_item);
-    window_menu.addItem(&zoom_item);
+    window_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Minimize"),
+        sel!(performMiniaturize:),
+        ns_string!("m"),
+    ));
+    window_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Zoom"),
+        sel!(performZoom:),
+        ns_string!(""),
+    ));
     window_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    window_menu.addItem(&close_item);
+    window_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Close Window"),
+        sel!(performClose:),
+        ns_string!("w"),
+    ));
     window_menu_item.setSubmenu(Some(&window_menu));
     menubar.addItem(&window_menu_item);
 
@@ -100,9 +96,6 @@ pub fn run() {
     let mtm = MainThreadMarker::new().expect("macOS UI must start on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-
-    let app_delegate = TempoAppDelegate::new(mtm);
-    app.setDelegate(Some(ProtocolObject::from_ref(&*app_delegate)));
     setup_menu_bar(mtm, &app);
 
     let content_rect = NSRect::new(
@@ -164,13 +157,14 @@ pub fn run() {
     };
     let controller = Rc::new(RefCell::new(Controller::new(gpu)));
     register_main_controller(&controller);
-    app_delegate.set_controller(&controller);
 
     let content_view = window.contentView().expect("NSWindow has a contentView");
     let content_bounds = content_view.bounds();
     let view = TempoView::new(mtm, content_bounds, metal_layer.clone(), controller.clone());
     content_view.addSubview(&view);
     window.makeFirstResponder(Some(&view));
+    window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
+    app.setDelegate(Some(ProtocolObject::from_ref(&*view)));
 
     let display_link = unsafe { view.displayLinkWithTarget_selector(&view, sel!(onDisplayLink:)) };
     unsafe {
@@ -178,9 +172,6 @@ pub fn run() {
     }
     display_link.setPaused(true);
     controller.borrow_mut().set_display_link(display_link);
-
-    let win_delegate = TempoWindowDelegate::new(mtm, controller.clone());
-    window.setDelegate(Some(ProtocolObject::from_ref(&*win_delegate)));
 
     window.makeKeyAndOrderFront(None);
     #[allow(deprecated)]
@@ -190,7 +181,8 @@ pub fn run() {
     metal_layer.setNeedsDisplay();
     app.run();
 
-    // Keep delegates alive until `app.run()` exits.
-    drop(win_delegate);
-    drop(app_delegate);
+    // Detach non-retaining AppKit delegate references before releasing `view`.
+    window.setDelegate(None);
+    app.setDelegate(None);
+    drop(view);
 }

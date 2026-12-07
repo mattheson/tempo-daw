@@ -4,11 +4,14 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
-    NSPasteboardTypeFileURL, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSViewLayerContentsRedrawPolicy, NSWindowStyleMask,
+    NSApplication, NSApplicationDelegate, NSAutoresizingMaskOptions, NSDragOperation,
+    NSDraggingDestination, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSWindow, NSWindowDelegate,
+    NSWindowOcclusionState, NSWindowStyleMask,
 };
-use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSURL};
+use objc2_foundation::{
+    NSArray, NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+};
 use objc2_quartz_core::{CADisplayLink, CALayer, CALayerDelegate, CAMetalLayer, CATransaction};
 
 use super::controller::{SharedController, TitlebarAction, modifiers_from_flags};
@@ -33,32 +36,70 @@ define_class!(
         }
     }
 
+    unsafe impl NSWindowDelegate for TempoView {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            self.ivars().controller.borrow_mut().shutdown();
+            true
+        }
+
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, notification: &NSNotification) {
+            let Some(obj) = notification.object() else {
+                return;
+            };
+            let Ok(window) = obj.downcast::<NSWindow>() else {
+                return;
+            };
+            let visible = window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
+            let mut ctrl = self.ivars().controller.borrow_mut();
+            ctrl.occluded = !visible;
+            if visible {
+                ctrl.request_redraw();
+            } else {
+                ctrl.sync_display_link();
+            }
+        }
+
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            let mut ctrl = self.ivars().controller.borrow_mut();
+            ctrl.occluded = false;
+            ctrl.request_redraw();
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            self.ivars().controller.borrow_mut().on_resign_key();
+        }
+    }
+
+    unsafe impl NSApplicationDelegate for TempoView {
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn application_should_terminate_after_last_window_closed(
+            &self,
+            _sender: &NSApplication,
+        ) -> bool {
+            true
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().controller.borrow_mut().shutdown();
+        }
+    }
+
     unsafe impl NSDraggingDestination for TempoView {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if !pasteboard_has_single_file_url(sender) {
-                return NSDragOperation::None;
-            }
-            let pos = self.convert_window_point(sender.draggingLocation());
-            if self.ivars().controller.borrow().can_accept_drop_at(pos) {
-                NSDragOperation::Copy
-            } else {
-                NSDragOperation::None
-            }
+            self.drag_operation(sender)
         }
 
         #[unsafe(method(draggingUpdated:))]
         fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if !pasteboard_has_single_file_url(sender) {
-                return NSDragOperation::None;
-            }
-            let pos = self.convert_window_point(sender.draggingLocation());
-            let ctrl = self.ivars().controller.borrow();
-            if ctrl.can_accept_drop_at(pos) {
-                NSDragOperation::Copy
-            } else {
-                NSDragOperation::None
-            }
+            self.drag_operation(sender)
         }
 
         #[unsafe(method(draggingExited:))]
@@ -359,6 +400,18 @@ impl TempoView {
         (pt.x as f32, (height - pt.y) as f32)
     }
 
+    fn drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        if pasteboard_single_file_url(sender).is_none() {
+            return NSDragOperation::None;
+        }
+        let pos = self.convert_window_point(sender.draggingLocation());
+        if self.ivars().controller.borrow().can_accept_drop_at(pos) {
+            NSDragOperation::Copy
+        } else {
+            NSDragOperation::None
+        }
+    }
+
     fn handle_mouse_moved(&self, event: &NSEvent) {
         let pos = self.convert_window_point(event.locationInWindow());
         let mods = modifiers_from_flags(event.modifierFlags());
@@ -372,26 +425,20 @@ impl TempoView {
 // TODO: Support multi-file Finder drops (default to stacking vertically across consecutive
 // tracks, auto-creating tracks as needed, with a modifier key to place horizontally end-to-end
 // on a single track).
-fn pasteboard_has_single_file_url(sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-    let pb = sender.draggingPasteboard();
-    let Some(items) = pb.pasteboardItems() else {
-        return false;
-    };
-    if items.len() != 1 {
-        return false;
-    }
-    let item = items.objectAtIndex(0);
-    item.stringForType(unsafe { NSPasteboardTypeFileURL }).is_some()
-}
-
-fn pasteboard_single_file_path(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
-    let pb = sender.draggingPasteboard();
-    let items = pb.pasteboardItems()?;
+fn pasteboard_single_file_url(
+    sender: &ProtocolObject<dyn NSDraggingInfo>,
+) -> Option<Retained<NSString>> {
+    let items = sender.draggingPasteboard().pasteboardItems()?;
     if items.len() != 1 {
         return None;
     }
-    let item = items.objectAtIndex(0);
-    let url_str = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+    items
+        .objectAtIndex(0)
+        .stringForType(unsafe { NSPasteboardTypeFileURL })
+}
+
+fn pasteboard_single_file_path(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
+    let url_str = pasteboard_single_file_url(sender)?;
     let url = NSURL::URLWithString(&url_str)?;
     let path = url.path()?;
     Some(PathBuf::from(path.to_string()))
