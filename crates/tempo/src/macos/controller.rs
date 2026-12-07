@@ -311,6 +311,9 @@ impl Controller {
         if let Some(link) = self.display_link.take() {
             link.invalidate();
         }
+        // Cancel and join background workers (including GPU waveform builds and WAV bounces)
+        // and stop CoreAudio before waiting for GPU idle and letting AppKit call `exit(0)`.
+        self.state.shutdown();
         self.gpu.wait_idle();
     }
 }

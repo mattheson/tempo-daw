@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tempo_dsp::{StereoBuffer, MAX_BLOCK_SIZE};
 use tempo_model::{AssetStore, Project, Tick};
@@ -54,6 +54,22 @@ pub fn bounce_snapshot_to_wav(
     end_sample: u64,
     path: &Path,
 ) -> Result<BounceReport, String> {
+    let never_cancel = AtomicBool::new(false);
+    bounce_snapshot_to_wav_cancellable(snapshot, start_sample, end_sample, path, &never_cancel)
+}
+
+/// Render `[start_sample, end_sample)` from a pre-compiled `ArrangementSnapshot` to a 24-bit stereo WAV file,
+/// cooperatively aborting and removing the staged `.tmp` file if `cancel` becomes `true`.
+pub fn bounce_snapshot_to_wav_cancellable(
+    snapshot: &ArrangementSnapshot,
+    start_sample: u64,
+    end_sample: u64,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<BounceReport, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("bounce cancelled".to_string());
+    }
     if end_sample <= start_sample {
         return Err("bounce range is empty".to_string());
     }
@@ -96,6 +112,10 @@ pub fn bounce_snapshot_to_wav(
     let mut pcm_chunk = [0u8; MAX_BLOCK_SIZE * 6];
 
     while remaining > 0 {
+        if cancel.load(Ordering::Acquire) {
+            drop(writer);
+            return Err("bounce cancelled".to_string());
+        }
         let frames = (remaining as usize).min(MAX_BLOCK_SIZE);
         renderer.render_block(snapshot, &mut buf, frames, None);
 
@@ -127,6 +147,10 @@ pub fn bounce_snapshot_to_wav(
         .flush()
         .map_err(|e| format!("failed to flush WAV file: {e}"))?;
     drop(writer);
+
+    if cancel.load(Ordering::Acquire) {
+        return Err("bounce cancelled".to_string());
+    }
 
     std::fs::rename(tmp_guard.path(), path)
         .map_err(|e| format!("failed to finalize {}: {e}", path.display()))?;
@@ -359,5 +383,63 @@ mod tests {
 
         let _ = std::fs::remove_file(&pre_existing_tmp);
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn bounce_cancellable_aborts_and_removes_temp_file() {
+        let sr = 48_000;
+        let mut project = Project::empty(120.0);
+        let mut assets = AssetStore::new();
+        let track_id = project.add_track("Tone", ColorRgb::new(255, 255, 255), 0.8, false);
+        let frames = 48_000usize;
+        let samples = vec![0.3f32; frames];
+        let asset_id = assets.register(Arc::new(AudioData {
+            sample_rate: sr,
+            channels: vec![samples.clone(), samples.clone()],
+            mono_mix: samples,
+        }));
+        project.add_audio_clip(track_id, "tone.wav", asset_id, Tick::ZERO, Tick::from_beats(2.0));
+
+        let dir = std::env::temp_dir().join(format!(
+            "tempo_bounce_cancel_dir_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("cancelled.wav");
+
+        let snap = ArrangementSnapshot::from_project(&project, &assets, sr);
+        let cancel = AtomicBool::new(true);
+        let err = bounce_snapshot_to_wav_cancellable(&snap, 0, frames as u64, &out_path, &cancel)
+            .expect_err("pre-cancelled bounce should fail");
+        assert!(err.contains("cancelled"));
+        assert!(!out_path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Also test mid-bounce cancellation on a longer export.
+        let snap = Arc::new(snap);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let snap_worker = Arc::clone(&snap);
+        let out_worker = out_path.clone();
+        let handle = std::thread::spawn(move || {
+            bounce_snapshot_to_wav_cancellable(
+                &snap_worker,
+                0,
+                sr as u64 * 600,
+                &out_worker,
+                &cancel_worker,
+            )
+        });
+        cancel.store(true, Ordering::Release);
+        let res = handle.join().unwrap();
+        assert!(res.is_err());
+        assert!(!out_path.exists());
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "staged .tmp file must be removed on cancellation"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -149,6 +149,13 @@ impl AppState {
         self.jobs.configure(waker, waveform_builder);
     }
 
+    /// Cancel and join background workers and stop the audio stream cleanly before process exit.
+    /// Idempotent so AppKit's window-close and app-terminate hooks can both invoke it safely.
+    pub fn shutdown(&mut self) {
+        self.jobs.shutdown();
+        self.audio = None;
+    }
+
     pub fn pending_imports(&self) -> usize {
         self.jobs.pending_imports()
     }

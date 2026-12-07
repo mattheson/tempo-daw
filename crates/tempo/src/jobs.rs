@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -69,6 +70,16 @@ impl WorkerPool {
     }
 
     pub fn spawn(&mut self, task: impl FnOnce() + Send + 'static) {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.closed {
+                return;
+            }
+            queue.tasks.push_back(Box::new(task));
+            cvar.notify_one();
+        }
+
         if self.workers.len() < self.max_workers {
             let shared = Arc::clone(&self.shared);
             let idx = self.workers.len();
@@ -79,27 +90,26 @@ impl WorkerPool {
                 self.workers.push(handle);
             }
         }
+    }
 
-        let (lock, cvar) = &*self.shared;
-        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !queue.closed {
-            queue.tasks.push_back(Box::new(task));
-            cvar.notify_one();
+    /// Close the queue, drop any unstarted tasks, and join all worker threads (idempotent).
+    pub fn shutdown(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            queue.closed = true;
+            queue.tasks.clear();
+            cvar.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
         }
     }
 }
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-            queue.closed = true;
-            cvar.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -131,6 +141,7 @@ pub struct JobRunner {
     rx: Receiver<JobEvent>,
     tx: Sender<JobEvent>,
     pool: WorkerPool,
+    cancel: Arc<AtomicBool>,
     waker: WakeFn,
     waveform_builder: Option<WaveformBuilder>,
     pending_imports: usize,
@@ -143,6 +154,7 @@ impl JobRunner {
             rx,
             tx,
             pool: WorkerPool::default_bounded(),
+            cancel: Arc::new(AtomicBool::new(false)),
             waker: Arc::new(|| {}),
             waveform_builder: None,
             pending_imports: 0,
@@ -159,18 +171,26 @@ impl JobRunner {
         self.pending_imports
     }
 
+    /// Cooperatively cancel in-flight jobs, discard unstarted queued tasks, and join all workers.
+    /// Idempotent so it can be called from both `windowShouldClose:` and `applicationWillTerminate:`.
+    pub fn shutdown(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.pool.shutdown();
+    }
+
     pub fn submit_bounce(
         &mut self,
-        job: impl FnOnce() -> Result<BounceReport, String> + Send + 'static,
+        job: impl FnOnce(&AtomicBool) -> Result<BounceReport, String> + Send + 'static,
     ) {
         let tx = self.tx.clone();
+        let cancel = Arc::clone(&self.cancel);
         let waker = Arc::clone(&self.waker);
         self.pool.spawn(move || {
-            let result = match catch_unwind(AssertUnwindSafe(job)) {
+            let result = match catch_unwind(AssertUnwindSafe(|| job(&cancel))) {
                 Ok(res) => res,
                 Err(_) => Err("bounce worker panicked".to_string()),
             };
-            if tx.send(JobEvent::BounceFinished(result)).is_ok() {
+            if !cancel.load(Ordering::Acquire) && tx.send(JobEvent::BounceFinished(result)).is_ok() {
                 waker();
             }
         });
@@ -183,14 +203,26 @@ impl JobRunner {
         asset_id: AudioAssetId,
         expand_unknown_duration: bool,
     ) {
+        if self.cancel.load(Ordering::Acquire) {
+            return;
+        }
         self.pending_imports += 1;
         let tx = self.tx.clone();
+        let cancel = Arc::clone(&self.cancel);
         let waker = Arc::clone(&self.waker);
         let builder = self.waveform_builder.clone();
         self.pool.spawn(move || {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let cancel_inner = Arc::clone(&cancel);
             let result = match catch_unwind(AssertUnwindSafe(move || {
                 let audio = Arc::new(AudioData::decode_file(&path)?);
-                let gpu_waveform = builder.as_ref().map(|b| b.build(&audio));
+                let gpu_waveform = if cancel_inner.load(Ordering::Acquire) {
+                    None
+                } else {
+                    builder.as_ref().map(|b| b.build(&audio))
+                };
                 Ok(DecodedAudioAsset {
                     audio,
                     gpu_waveform,
@@ -199,14 +231,15 @@ impl JobRunner {
                 Ok(res) => res,
                 Err(_) => Err("audio import worker panicked".to_string()),
             };
-            if tx
-                .send(JobEvent::AssetDecoded {
-                    asset_id,
-                    name,
-                    expand_unknown_duration,
-                    result,
-                })
-                .is_ok()
+            if !cancel.load(Ordering::Acquire)
+                && tx
+                    .send(JobEvent::AssetDecoded {
+                        asset_id,
+                        name,
+                        expand_unknown_duration,
+                        result,
+                    })
+                    .is_ok()
             {
                 waker();
             }
@@ -219,6 +252,12 @@ impl JobRunner {
             self.pending_imports = self.pending_imports.saturating_sub(1);
         }
         Some(event)
+    }
+}
+
+impl Drop for JobRunner {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -240,8 +279,8 @@ mod tests {
             None,
         );
 
-        runner.submit_bounce(|| panic!("simulated worker panic"));
-        runner.submit_bounce(|| {
+        runner.submit_bounce(|_| panic!("simulated worker panic"));
+        runner.submit_bounce(|_| {
             Ok(BounceReport {
                 path: PathBuf::from("test.wav"),
                 sample_rate: 48_000,
@@ -307,5 +346,34 @@ mod tests {
 
         assert!(received);
         assert_eq!(runner.pending_imports(), 0);
+    }
+
+    #[test]
+    fn shutdown_cancels_in_flight_bounce_and_joins_cleanly() {
+        let started = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let started_w = Arc::clone(&started);
+        let saw_cancel_w = Arc::clone(&saw_cancel);
+
+        let mut runner = JobRunner::new();
+        runner.submit_bounce(move |cancel| {
+            started_w.store(true, Ordering::Release);
+            while !cancel.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            saw_cancel_w.store(true, Ordering::Release);
+            Err("bounce cancelled".to_string())
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(started.load(Ordering::Acquire));
+
+        runner.shutdown();
+        // Second call must be an idempotent no-op.
+        runner.shutdown();
+        assert!(saw_cancel.load(Ordering::Acquire));
     }
 }

@@ -8,7 +8,10 @@ pub mod telemetry;
 pub mod transport;
 pub mod triple_buffer;
 
-pub use bounce::{BounceReport, bounce_project_to_wav, bounce_snapshot_to_wav, default_bounce_range};
+pub use bounce::{
+    BounceReport, bounce_project_to_wav, bounce_snapshot_to_wav,
+    bounce_snapshot_to_wav_cancellable, default_bounce_range,
+};
 pub use control::{EngineControlRx, EngineControlTx, TransportCommand, engine_control};
 pub use engine::AudioEngine;
 pub use host::AudioHost;
