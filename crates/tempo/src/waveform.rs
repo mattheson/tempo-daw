@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -6,7 +5,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use tempo_model::{AudioAssetId, AudioData};
 
-use crate::gpu::InstanceBuffer;
+use crate::gpu::{InstanceBuffer, create_ui_pipeline};
 use crate::quad::{ClipRect, Color};
 
 const WAVEFORM_SHADER_SRC: &str = include_str!("shaders/waveform.wgsl");
@@ -180,10 +179,8 @@ fn create_initialized_buffer(
 
 pub struct WaveformPipeline {
     render_pipeline: wgpu::RenderPipeline,
-    global_bgl: wgpu::BindGroupLayout,
     asset_bgl: wgpu::BindGroupLayout,
     instances: InstanceBuffer<WaveformInstance>,
-    global_bg: wgpu::BindGroup,
 
     assets: HashMap<AudioAssetId, GpuWaveformAsset>,
 }
@@ -194,35 +191,16 @@ impl WaveformPipeline {
     pub fn new(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
+        group0_bgl: &wgpu::BindGroupLayout,
         uniform_buf: &wgpu::Buffer,
     ) -> Self {
-        let instances = InstanceBuffer::new(device, "waveform_instances", Self::INITIAL_CAPACITY);
-
-        let global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("waveform_global_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let instances = InstanceBuffer::new(
+            device,
+            "waveform_instances",
+            Self::INITIAL_CAPACITY,
+            group0_bgl,
+            uniform_buf,
+        );
 
         let asset_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("waveform_asset_bgl"),
@@ -260,79 +238,20 @@ impl WaveformPipeline {
             ],
         });
 
-        let global_bg =
-            Self::create_global_bind_group(device, &global_bgl, uniform_buf, instances.buffer());
-
-        let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("waveform_render_shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WAVEFORM_SHADER_SRC)),
-        });
-        let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("waveform_render_pl"),
-            bind_group_layouts: &[Some(&global_bgl), Some(&asset_bgl)],
-            immediate_size: 0,
-        });
-
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("waveform_render_pipeline"),
-            layout: Some(&render_pl),
-            vertex: wgpu::VertexState {
-                module: &render_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &render_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let render_pipeline = create_ui_pipeline(
+            device,
+            "waveform_render_pipeline",
+            WAVEFORM_SHADER_SRC,
+            &[Some(group0_bgl), Some(&asset_bgl)],
+            target_format,
+        );
 
         Self {
             render_pipeline,
-            global_bgl,
             asset_bgl,
             instances,
-            global_bg,
             assets: HashMap::new(),
         }
-    }
-
-    fn create_global_bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        uniform_buf: &wgpu::Buffer,
-        instance_buf: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("waveform_global_bg"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: instance_buf.as_entire_binding(),
-                },
-            ],
-        })
     }
 
     /// Evict GPU buffers for assets no longer present in `AssetStore`.
@@ -430,6 +349,7 @@ impl WaveformPipeline {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        group0_bgl: &wgpu::BindGroupLayout,
         uniform_buf: &wgpu::Buffer,
         batch: &WaveformBatch,
     ) {
@@ -441,14 +361,8 @@ impl WaveformPipeline {
             self.ensure_asset(device, *id, data);
         }
 
-        if self.instances.upload(device, queue, batch.instances()) {
-            self.global_bg = Self::create_global_bind_group(
-                device,
-                &self.global_bgl,
-                uniform_buf,
-                self.instances.buffer(),
-            );
-        }
+        self.instances
+            .upload(device, queue, group0_bgl, uniform_buf, batch.instances());
     }
 
     pub fn draw_range<'a>(
@@ -462,7 +376,7 @@ impl WaveformPipeline {
         }
         if let Some(asset) = self.assets.get(&asset_id) {
             pass.set_pipeline(&self.render_pipeline);
-            pass.set_bind_group(0, &self.global_bg, &[]);
+            pass.set_bind_group(0, self.instances.bind_group(), &[]);
             pass.set_bind_group(1, &asset.bind_group, &[]);
             pass.draw(0..6, range);
         }

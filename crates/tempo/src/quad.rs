@@ -1,9 +1,8 @@
-use std::borrow::Cow;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::gpu::InstanceBuffer;
+use crate::gpu::{InstanceBuffer, create_ui_pipeline};
 
 const QUAD_SHADER_SRC: &str = include_str!("shaders/quad.wgsl");
 
@@ -171,33 +170,9 @@ pub struct QuadInstance {
     pub style: [f32; 4],
 }
 
-/// CPU-side batch of quads accumulated per frame and uploaded in one `write_buffer`.
-#[derive(Default)]
-pub struct QuadBatch {
-    quads: Vec<QuadInstance>,
-}
-
-impl QuadBatch {
-    pub fn clear(&mut self) {
-        self.quads.clear();
-    }
-
-    pub fn push(&mut self, quad: QuadInstance) -> u32 {
-        let idx = self.quads.len() as u32;
-        self.quads.push(quad);
-        idx
-    }
-
-    pub fn as_slice(&self) -> &[QuadInstance] {
-        &self.quads
-    }
-}
-
 pub struct QuadPipeline {
     pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
     instances: InstanceBuffer<QuadInstance>,
-    bind_group: wgpu::BindGroup,
 }
 
 impl QuadPipeline {
@@ -206,125 +181,39 @@ impl QuadPipeline {
     pub fn new(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
+        group0_bgl: &wgpu::BindGroupLayout,
         uniform_buf: &wgpu::Buffer,
     ) -> Self {
-        let instances = InstanceBuffer::new(device, "quad_instances", Self::INITIAL_CAPACITY);
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("quad_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let bind_group =
-            Self::create_bind_group(device, &bind_group_layout, uniform_buf, instances.buffer());
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("quad_sdf_shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(QUAD_SHADER_SRC)),
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("quad_pipeline_layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("quad_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
+        let instances = InstanceBuffer::new(
+            device,
+            "quad_instances",
+            Self::INITIAL_CAPACITY,
+            group0_bgl,
+            uniform_buf,
+        );
+        let pipeline = create_ui_pipeline(
+            device,
+            "quad_pipeline",
+            QUAD_SHADER_SRC,
+            &[Some(group0_bgl)],
+            target_format,
+        );
         Self {
             pipeline,
-            bind_group_layout,
             instances,
-            bind_group,
         }
-    }
-
-    fn create_bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        uniform_buf: &wgpu::Buffer,
-        instance_buf: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("quad_bind_group"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: instance_buf.as_entire_binding(),
-                },
-            ],
-        })
     }
 
     pub fn upload_batch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        group0_bgl: &wgpu::BindGroupLayout,
         uniform_buf: &wgpu::Buffer,
-        batch: &QuadBatch,
+        quads: &[QuadInstance],
     ) {
-        if self.instances.upload(device, queue, batch.as_slice()) {
-            self.bind_group = Self::create_bind_group(
-                device,
-                &self.bind_group_layout,
-                uniform_buf,
-                self.instances.buffer(),
-            );
-        }
+        self.instances
+            .upload(device, queue, group0_bgl, uniform_buf, quads);
     }
 
     pub fn draw_range<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, range: Range<u32>) {
@@ -332,7 +221,7 @@ impl QuadPipeline {
             return;
         }
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, self.instances.bind_group(), &[]);
         pass.draw(0..6, range);
     }
 }

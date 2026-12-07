@@ -1,11 +1,10 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use fontdue::{Font, FontSettings};
 
-use crate::gpu::InstanceBuffer;
+use crate::gpu::{InstanceBuffer, create_ui_pipeline};
 use crate::quad::{ClipRect, Color};
 
 const TEXT_SHADER_SRC: &str = include_str!("shaders/text.wgsl");
@@ -207,7 +206,7 @@ impl FontSystem {
         scale: f32,
         color: Color,
         clip: ClipRect,
-        batch: &mut GlyphBatch,
+        batch: &mut Vec<GlyphInstance>,
     ) -> Range<u32> {
         let start = batch.len() as u32;
         let size_phys_f = (size_logical * scale).round().max(1.0);
@@ -359,37 +358,11 @@ pub struct GlyphInstance {
     pub clip_rect: [f32; 4],
 }
 
-#[derive(Default)]
-pub struct GlyphBatch {
-    glyphs: Vec<GlyphInstance>,
-}
-
-impl GlyphBatch {
-    pub fn clear(&mut self) {
-        self.glyphs.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.glyphs.len()
-    }
-
-    pub fn push(&mut self, glyph: GlyphInstance) {
-        self.glyphs.push(glyph);
-    }
-
-    pub fn as_slice(&self) -> &[GlyphInstance] {
-        &self.glyphs
-    }
-}
-
 pub struct TextPipeline {
     pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
     instances: InstanceBuffer<GlyphInstance>,
     atlas_tex: wgpu::Texture,
-    atlas_view: wgpu::TextureView,
-    atlas_sampler: wgpu::Sampler,
-    bind_group: wgpu::BindGroup,
+    atlas_bg: wgpu::BindGroup,
 }
 
 impl TextPipeline {
@@ -398,9 +371,16 @@ impl TextPipeline {
     pub fn new(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
+        group0_bgl: &wgpu::BindGroupLayout,
         uniform_buf: &wgpu::Buffer,
     ) -> Self {
-        let instances = InstanceBuffer::new(device, "glyph_instances", Self::INITIAL_CAPACITY);
+        let instances = InstanceBuffer::new(
+            device,
+            "glyph_instances",
+            Self::INITIAL_CAPACITY,
+            group0_bgl,
+            uniform_buf,
+        );
 
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("glyph_atlas"),
@@ -424,31 +404,11 @@ impl TextPipeline {
             ..Default::default()
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("text_bind_group_layout"),
+        let atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("text_atlas_bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -458,105 +418,42 @@ impl TextPipeline {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 3,
+                    binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
         });
-
-        let bind_group = Self::create_bind_group(
-            device,
-            &bind_group_layout,
-            uniform_buf,
-            instances.buffer(),
-            &atlas_view,
-            &atlas_sampler,
-        );
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("text_shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(TEXT_SHADER_SRC)),
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("text_pipeline_layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("text_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        Self {
-            pipeline,
-            bind_group_layout,
-            instances,
-            atlas_tex,
-            atlas_view,
-            atlas_sampler,
-            bind_group,
-        }
-    }
-
-    fn create_bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        uniform_buf: &wgpu::Buffer,
-        instance_buf: &wgpu::Buffer,
-        atlas_view: &wgpu::TextureView,
-        atlas_sampler: &wgpu::Sampler,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("text_bind_group"),
-            layout,
+        let atlas_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("text_atlas_bg"),
+            layout: &atlas_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: instance_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(atlas_sampler),
+                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
                 },
             ],
-        })
+        });
+
+        let pipeline = create_ui_pipeline(
+            device,
+            "text_pipeline",
+            TEXT_SHADER_SRC,
+            &[Some(group0_bgl), Some(&atlas_bgl)],
+            target_format,
+        );
+
+        Self {
+            pipeline,
+            instances,
+            atlas_tex,
+            atlas_bg,
+        }
     }
 
     pub fn upload_atlas_updates(&self, queue: &wgpu::Queue, fonts: &mut FontSystem) {
@@ -614,19 +511,12 @@ impl TextPipeline {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        group0_bgl: &wgpu::BindGroupLayout,
         uniform_buf: &wgpu::Buffer,
-        batch: &GlyphBatch,
+        glyphs: &[GlyphInstance],
     ) {
-        if self.instances.upload(device, queue, batch.as_slice()) {
-            self.bind_group = Self::create_bind_group(
-                device,
-                &self.bind_group_layout,
-                uniform_buf,
-                self.instances.buffer(),
-                &self.atlas_view,
-                &self.atlas_sampler,
-            );
-        }
+        self.instances
+            .upload(device, queue, group0_bgl, uniform_buf, glyphs);
     }
 
     pub fn draw_range<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, range: Range<u32>) {
@@ -634,7 +524,8 @@ impl TextPipeline {
             return;
         }
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, self.instances.bind_group(), &[]);
+        pass.set_bind_group(1, &self.atlas_bg, &[]);
         pass.draw(0..6, range);
     }
 }
@@ -668,7 +559,7 @@ mod tests {
     #[test]
     fn oversized_glyph_does_not_reset_atlas_and_rollover_bumps_generation() {
         let mut fonts = FontSystem::new();
-        let mut batch = GlyphBatch::default();
+        let mut batch = Vec::new();
         let clip = ClipRect::new(0.0, 0.0, 1000.0, 1000.0);
         fonts.push_text(
             0.0,

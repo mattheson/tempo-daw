@@ -21,10 +21,10 @@ var<uniform> u: Uniforms;
 @group(0) @binding(1)
 var<storage, read> glyphs: array<GlyphInstance>;
 
-@group(0) @binding(2)
+@group(1) @binding(0)
 var atlas_tex: texture_2d<f32>;
 
-@group(0) @binding(3)
+@group(1) @binding(1)
 var atlas_sampler: sampler;
 
 struct VertexOut {

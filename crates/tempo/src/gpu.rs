@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -6,8 +7,8 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use tempo_model::{AudioAssetId, AudioData};
 
-use crate::quad::{ClipRect, Color, Direction, QuadBatch, QuadInstance, QuadPipeline};
-use crate::text::{FontSystem, GlyphBatch, TextPipeline};
+use crate::quad::{ClipRect, Color, Direction, QuadInstance, QuadPipeline};
+use crate::text::{FontSystem, GlyphInstance, TextPipeline};
 use crate::ui::{Element, InteractionState, render_ui_frame};
 use crate::waveform::{WaveformBatch, WaveformPipeline};
 
@@ -27,46 +28,140 @@ pub struct FrameUniforms {
     pub _pad: f32,
 }
 
-/// Dynamically growing GPU storage buffer for per-frame UI instance data.
+/// Shared `@group(0)` layout (`FrameUniforms` @ 0 + read-only instance storage array @ 1)
+/// used by every UI render pipeline.
+pub fn create_group0_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("ui_group0_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+/// Shared render pipeline factory for instanced fullscreen-quad UI shaders (`vs_main`/`fs_main`,
+/// alpha blending, no vertex buffers or depth attachment).
+pub fn create_ui_pipeline(
+    device: &wgpu::Device,
+    label: &'static str,
+    wgsl_src: &'static str,
+    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
+    target_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl_src)),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Dynamically growing GPU storage buffer paired with its `@group(0)` bind group.
 pub struct InstanceBuffer<T: Pod> {
     label: &'static str,
     buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
     capacity: usize,
     _marker: PhantomData<T>,
 }
 
 impl<T: Pod> InstanceBuffer<T> {
-    pub fn new(device: &wgpu::Device, label: &'static str, initial_capacity: usize) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        label: &'static str,
+        initial_capacity: usize,
+        group0_bgl: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+    ) -> Self {
         let capacity = initial_capacity.max(1);
         let buffer = Self::allocate(device, label, capacity);
+        let bind_group = Self::create_bind_group(device, label, group0_bgl, uniform_buf, &buffer);
         Self {
             label,
             buffer,
+            bind_group,
             capacity,
             _marker: PhantomData,
         }
     }
 
-    pub fn buffer(&self) -> &wgpu::Buffer {
-        &self.buffer
+    pub fn bind_group(&self) -> &wgpu::BindGroup {
+        &self.bind_group
     }
 
-    /// Upload `instances`, growing the storage buffer exponentially if needed.
-    /// Returns `true` when the underlying buffer was reallocated so callers can rebuild bind groups.
-    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, instances: &[T]) -> bool {
+    /// Upload `instances`, growing the storage buffer exponentially and rebuilding its `@group(0)`
+    /// bind group automatically when reallocated.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        group0_bgl: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        instances: &[T],
+    ) {
         if instances.is_empty() {
-            return false;
+            return;
         }
-        let mut reallocated = false;
         if instances.len() > self.capacity {
             while self.capacity < instances.len() {
                 self.capacity *= 2;
             }
             self.buffer = Self::allocate(device, self.label, self.capacity);
-            reallocated = true;
+            self.bind_group =
+                Self::create_bind_group(device, self.label, group0_bgl, uniform_buf, &self.buffer);
         }
         queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(instances));
-        reallocated
     }
 
     fn allocate(device: &wgpu::Device, label: &'static str, capacity: usize) -> wgpu::Buffer {
@@ -75,6 +170,29 @@ impl<T: Pod> InstanceBuffer<T> {
             size: (capacity * std::mem::size_of::<T>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
+        })
+    }
+
+    fn create_bind_group(
+        device: &wgpu::Device,
+        label: &'static str,
+        layout: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        instance_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: instance_buf.as_entire_binding(),
+                },
+            ],
         })
     }
 }
@@ -93,9 +211,9 @@ pub enum DrawRun {
 /// Unified per-frame scene batch preserving exact painter's order across quads, waveforms, and text.
 #[derive(Default)]
 pub struct SceneBatch {
-    pub quads: QuadBatch,
+    pub quads: Vec<QuadInstance>,
     pub waveforms: WaveformBatch,
-    pub glyphs: GlyphBatch,
+    pub glyphs: Vec<GlyphInstance>,
     pub runs: Vec<DrawRun>,
 }
 
@@ -107,18 +225,23 @@ impl SceneBatch {
         self.runs.clear();
     }
 
+    fn push_quad(&mut self, quad: QuadInstance) {
+        let idx = self.quads.len() as u32;
+        self.quads.push(quad);
+        self.record_quad(idx);
+    }
+
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, clip: ClipRect) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let idx = self.quads.push(QuadInstance {
+        self.push_quad(QuadInstance {
             bounds: [x, y, w, h],
             fill_color: fill.to_array(),
             border_color: Color::TRANSPARENT.to_array(),
             clip_rect: clip.to_array(),
             style: [0.0, 0.0, 0.0, 0.0],
         });
-        self.record_quad(idx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -137,14 +260,13 @@ impl SceneBatch {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let idx = self.quads.push(QuadInstance {
+        self.push_quad(QuadInstance {
             bounds: [x, y, w, h],
             fill_color: fill.to_array(),
             border_color: border_color.to_array(),
             clip_rect: clip.to_array(),
             style: [radius, border_width, 0.0, 0.0],
         });
-        self.record_quad(idx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -161,14 +283,13 @@ impl SceneBatch {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let idx = self.quads.push(QuadInstance {
+        self.push_quad(QuadInstance {
             bounds: [x, y, w, h],
             fill_color: fill.to_array(),
             border_color: Color::TRANSPARENT.to_array(),
             clip_rect: clip.to_array(),
             style: [0.0, 0.0, 1.0, (dir as u32) as f32],
         });
-        self.record_quad(idx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -251,6 +372,7 @@ pub enum RenderOutcome {
 /// Shared UI rendering pipelines, glyph atlas, and scene batch used by both live and offscreen targets.
 struct UiRenderer {
     uniform_buf: wgpu::Buffer,
+    group0_bgl: wgpu::BindGroupLayout,
     quad_pipeline: QuadPipeline,
     waveform_pipeline: WaveformPipeline,
     text_pipeline: TextPipeline,
@@ -266,11 +388,14 @@ impl UiRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let quad_pipeline = QuadPipeline::new(device, target_format, &uniform_buf);
-        let waveform_pipeline = WaveformPipeline::new(device, target_format, &uniform_buf);
-        let text_pipeline = TextPipeline::new(device, target_format, &uniform_buf);
+        let group0_bgl = create_group0_bgl(device);
+        let quad_pipeline = QuadPipeline::new(device, target_format, &group0_bgl, &uniform_buf);
+        let waveform_pipeline =
+            WaveformPipeline::new(device, target_format, &group0_bgl, &uniform_buf);
+        let text_pipeline = TextPipeline::new(device, target_format, &group0_bgl, &uniform_buf);
         Self {
             uniform_buf,
+            group0_bgl,
             quad_pipeline,
             waveform_pipeline,
             text_pipeline,
@@ -312,14 +437,29 @@ impl UiRenderer {
             &mut self.scene,
         );
 
-        self.quad_pipeline
-            .upload_batch(device, queue, &self.uniform_buf, &self.scene.quads);
-        self.waveform_pipeline
-            .upload_batch(device, queue, &self.uniform_buf, &self.scene.waveforms);
+        self.quad_pipeline.upload_batch(
+            device,
+            queue,
+            &self.group0_bgl,
+            &self.uniform_buf,
+            &self.scene.quads,
+        );
+        self.waveform_pipeline.upload_batch(
+            device,
+            queue,
+            &self.group0_bgl,
+            &self.uniform_buf,
+            &self.scene.waveforms,
+        );
         self.text_pipeline
             .upload_atlas_updates(queue, &mut self.fonts);
-        self.text_pipeline
-            .upload_batch(device, queue, &self.uniform_buf, &self.scene.glyphs);
+        self.text_pipeline.upload_batch(
+            device,
+            queue,
+            &self.group0_bgl,
+            &self.uniform_buf,
+            &self.scene.glyphs,
+        );
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui_pass"),
@@ -485,62 +625,53 @@ impl GpuState {
             set_macos_present_with_transaction(&self.surface, true);
         }
 
-        let frame = match self.surface.get_current_texture() {
+        let outcome = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                let scale = self.scale_factor();
+                // Derive logical viewport from the acquired drawable so uniforms always match the render target.
+                let logical_size = (
+                    frame.texture.width() as f32 / scale,
+                    frame.texture.height() as f32 / scale,
+                );
+                let view = frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("frame_encoder"),
+                        });
+                self.ui.encode_frame(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &view,
+                    logical_size,
+                    scale,
+                    root,
+                    interaction,
+                );
+
+                self.queue.submit([encoder.finish()]);
+                self.queue.present(frame);
+                RenderOutcome::Presented
+            }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                if sync_with_transaction {
-                    set_macos_present_with_transaction(&self.surface, false);
-                }
                 self.surface.configure(&self.device, &self.config);
-                return RenderOutcome::Retry;
+                RenderOutcome::Retry
             }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                if sync_with_transaction {
-                    set_macos_present_with_transaction(&self.surface, false);
-                }
-                return RenderOutcome::Occluded;
-            }
+            wgpu::CurrentSurfaceTexture::Occluded => RenderOutcome::Occluded,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Validation => {
-                if sync_with_transaction {
-                    set_macos_present_with_transaction(&self.surface, false);
-                }
-                return RenderOutcome::Retry;
+                RenderOutcome::Retry
             }
         };
 
-        let scale = self.scale_factor();
-        // Derive logical viewport from the acquired drawable so uniforms always match the render target.
-        let logical_size = (
-            frame.texture.width() as f32 / scale,
-            frame.texture.height() as f32 / scale,
-        );
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame_encoder"),
-            });
-        self.ui.encode_frame(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &view,
-            logical_size,
-            scale,
-            root,
-            interaction,
-        );
-
-        self.queue.submit([encoder.finish()]);
-        self.queue.present(frame);
         if sync_with_transaction {
             set_macos_present_with_transaction(&self.surface, false);
         }
-        RenderOutcome::Presented
+        outcome
     }
 }
 
@@ -646,16 +777,11 @@ pub fn render_offscreen_png<S>(
 }
 
 fn set_macos_present_with_transaction(surface: &wgpu::Surface<'_>, enabled: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: Toggled strictly on the main thread around a single resize frame's acquire/present.
-        if let Some(hal_surface) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
-            hal_surface
-                .render_layer()
-                .lock()
-                .setPresentsWithTransaction(enabled);
-        }
+    // SAFETY: Toggled strictly on the main thread around a single resize frame's acquire/present.
+    if let Some(hal_surface) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
+        hal_surface
+            .render_layer()
+            .lock()
+            .setPresentsWithTransaction(enabled);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (surface, enabled);
 }
