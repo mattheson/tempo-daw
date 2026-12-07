@@ -45,7 +45,13 @@ impl Smoother {
         if diff.abs() < 1e-6 {
             self.current = self.target;
         } else {
-            self.current += diff * self.alpha;
+            let next = self.current + diff * self.alpha;
+            // Snap once `diff * alpha` drops below half an `f32` ULP so `is_settled()` always converges.
+            self.current = if next == self.current {
+                self.target
+            } else {
+                next
+            };
         }
         self.current
     }
@@ -81,12 +87,22 @@ mod tests {
         let mut s = Smoother::new(48_000.0, 5.0, 0.0);
         s.set_target(1.0);
         let mut prev = 0.0;
-        for _ in 0..2400 {
+        for _ in 0..4800 {
             let v = s.next();
             assert!(v >= prev && v <= 1.0);
             prev = v;
         }
-        assert!((prev - 1.0).abs() < 1e-3);
+        assert!(s.is_settled(), "smoother stalled at {}", s.current());
+        assert_eq!(s.current(), 1.0);
+
+        // Also verify exact settling at high sample rates (192 kHz) and negative targets.
+        let mut s_hi = Smoother::new(192_000.0, 5.0, 0.0);
+        s_hi.set_target(-1.0);
+        for _ in 0..20_000 {
+            let _ = s_hi.next();
+        }
+        assert!(s_hi.is_settled(), "192 kHz smoother stalled at {}", s_hi.current());
+        assert_eq!(s_hi.current(), -1.0);
 
         // Non-finite targets must be ignored without poisoning state.
         s.set_target(f32::NAN);
