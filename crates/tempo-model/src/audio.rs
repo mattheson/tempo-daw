@@ -32,6 +32,50 @@ impl AudioData {
         self.frame_count() as f64 / self.sample_rate.max(1) as f64
     }
 
+    /// Probe container metadata without decoding audio packets.
+    /// Returns `Ok(Some(seconds))` when the container header reports frame count and sample rate,
+    /// `Ok(None)` when the file is a valid decodable audio stream with unknown total length
+    /// (e.g. headerless VBR MP3), or `Err` if the file cannot be opened/probed/decoded.
+    pub fn probe_duration(path: &Path) -> Result<Option<f64>, String> {
+        let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+
+        let probed = symphonia::default::get_probe()
+            .format(
+                &hint,
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
+            .map_err(|e| format!("failed to probe {}: {e}", path.display()))?;
+
+        let track = probed
+            .format
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .ok_or_else(|| format!("no supported audio track in {}", path.display()))?;
+
+        // Validate that a decoder exists for this track before accepting the drop.
+        symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())
+            .map_err(|e| format!("failed to initialize decoder: {e}"))?;
+
+        let duration = match (
+            track.codec_params.n_frames.filter(|&n| n > 0),
+            track.codec_params.sample_rate.filter(|&r| r > 0),
+        ) {
+            (Some(frames), Some(sr)) => Some(frames as f64 / sr as f64),
+            _ => None,
+        };
+        Ok(duration)
+    }
+
     /// Decode a WAV, MP3, FLAC, or OGG file into planar `f32` channels and a mono mixdown.
     pub fn decode_file(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;

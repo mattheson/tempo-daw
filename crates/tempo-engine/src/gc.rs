@@ -3,24 +3,24 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
-/// Non-null, misaligned sentinel stored in `CollectorInner::head` once `Collector` drops.
+/// Non-zero, misaligned sentinel address stored in `CollectorInner::head` once `Collector` drops.
 /// Any `RtBox` or `RtArc` dropped after shutdown observes this sentinel and frees itself directly
 /// rather than leaking into an uncollected list.
-#[inline]
-fn closed_sentinel() -> *mut NodeHeader {
-    ptr::without_provenance_mut(1)
-}
+const CLOSED_SENTINEL: usize = 1;
 
 struct CollectorInner {
-    head: AtomicPtr<NodeHeader>,
+    /// Exposed address of the stack head (`0` = empty, `CLOSED_SENTINEL` = shut down).
+    /// Stored as `AtomicUsize` with exposed provenance rather than `AtomicPtr` so ABA address
+    /// reuse across `collect()` never carries dead allocation provenance in `next`.
+    head: AtomicUsize,
 }
 
 /// Type-erased intrusive header placed at byte offset 0 of every `BoxNode<T>` and `ArcNode<T>`.
 #[repr(C)]
 struct NodeHeader {
-    next: AtomicPtr<NodeHeader>,
+    next: AtomicUsize,
     drop_fn: unsafe fn(*mut NodeHeader),
     collector: Arc<CollectorInner>,
 }
@@ -64,10 +64,11 @@ unsafe fn queue_drop(node: *mut NodeHeader) {
     // `CollectorInner` alive until the CAS succeeds and transfers `node` to `Collector`.
     let collector_ptr: *const CollectorInner = unsafe { Arc::as_ptr(&(*node).collector) };
     let head_atomic = unsafe { &(*collector_ptr).head };
+    let node_addr = node.expose_provenance();
 
     let mut head = head_atomic.load(Ordering::Relaxed);
     loop {
-        if head == closed_sentinel() {
+        if head == CLOSED_SENTINEL {
             // Collector has already shut down (audio stream stopped); drop directly to avoid leaking.
             // This is unreachable from our audio thread.
             unsafe {
@@ -79,7 +80,12 @@ unsafe fn queue_drop(node: *mut NodeHeader) {
         unsafe {
             (*node).next.store(head, Ordering::Relaxed);
         }
-        match head_atomic.compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed) {
+        match head_atomic.compare_exchange_weak(
+            head,
+            node_addr,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
             Ok(_) => {
                 // Ownership of `node` (and its `Arc<CollectorInner>`) now belongs to `Collector`.
                 // Do not touch `node` or `collector_ptr` after this point.
@@ -90,15 +96,17 @@ unsafe fn queue_drop(node: *mut NodeHeader) {
     }
 }
 
-fn drain_list(mut cur: *mut NodeHeader) -> usize {
+fn drain_list(mut cur: usize) -> usize {
     let mut count = 0;
-    while !cur.is_null() && cur != closed_sentinel() {
-        // SAFETY: Every node on the detached stack was pushed via `queue_drop` with `Ordering::Release`,
-        // synchronized by the `Acquire` swap that detached `cur`. Read `next` and `drop_fn` before freeing.
+    while cur != 0 && cur != CLOSED_SENTINEL {
+        // SAFETY: Every node on the detached stack exposed its provenance in `queue_drop` and was
+        // published with `AcqRel`, synchronized by the `Acquire` swap that detached `cur`.
+        // Reconstitute the live pointer and read `next` / `drop_fn` before freeing.
+        let ptr = ptr::with_exposed_provenance_mut::<NodeHeader>(cur);
         unsafe {
-            let next = (*cur).next.load(Ordering::Relaxed);
-            let drop_fn = (*cur).drop_fn;
-            drop_fn(cur);
+            let next = (*ptr).next.load(Ordering::Relaxed);
+            let drop_fn = (*ptr).drop_fn;
+            drop_fn(ptr);
             cur = next;
         }
         count += 1;
@@ -121,7 +129,7 @@ impl Collector {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(CollectorInner {
-                head: AtomicPtr::new(ptr::null_mut()),
+                head: AtomicUsize::new(0),
             }),
         }
     }
@@ -136,14 +144,14 @@ impl Collector {
     /// Free all retired allocations currently queued by realtime or other threads.
     /// Returns the number of allocations collected.
     pub fn collect(&mut self) -> usize {
-        let head = self.inner.head.swap(ptr::null_mut(), Ordering::Acquire);
+        let head = self.inner.head.swap(0, Ordering::Acquire);
         drain_list(head)
     }
 }
 
 impl Drop for Collector {
     fn drop(&mut self) {
-        let head = self.inner.head.swap(closed_sentinel(), Ordering::AcqRel);
+        let head = self.inner.head.swap(CLOSED_SENTINEL, Ordering::AcqRel);
         drain_list(head);
     }
 }
@@ -172,7 +180,7 @@ impl<T: Send + 'static> RtBox<T> {
     pub fn new(handle: &GcHandle, data: T) -> Self {
         let node = Box::new(BoxNode {
             header: NodeHeader {
-                next: AtomicPtr::new(ptr::null_mut()),
+                next: AtomicUsize::new(0),
                 drop_fn: drop_box_node::<T>,
                 collector: Arc::clone(&handle.inner),
             },
@@ -236,7 +244,7 @@ impl<T: Send + Sync + 'static> RtArc<T> {
     pub fn new(handle: &GcHandle, data: T) -> Self {
         let node = Box::new(ArcNode {
             header: NodeHeader {
-                next: AtomicPtr::new(ptr::null_mut()),
+                next: AtomicUsize::new(0),
                 drop_fn: drop_arc_node::<T>,
                 collector: Arc::clone(&handle.inner),
             },

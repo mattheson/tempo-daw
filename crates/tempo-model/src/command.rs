@@ -1,5 +1,6 @@
 use crate::project::{
-    AudioAssetId, AudioClip, ClipId, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH, Project, TrackId,
+    AssetStore, AudioAssetId, AudioClip, ClipId, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH, Project,
+    TrackId,
 };
 use crate::time::Tick;
 
@@ -115,19 +116,18 @@ fn advance_source_offset(offset: u64, delta: i128, eof: u64) -> u64 {
     (i128::from(offset) + delta).clamp(0, i128::from(eof)) as u64
 }
 
+fn asset_info(assets: &AssetStore, asset_id: Option<AudioAssetId>) -> Option<(u32, u64)> {
+    assets
+        .get(asset_id?)
+        .map(|a| (a.sample_rate, a.frame_count() as u64))
+}
+
 impl Project {
-    fn clip_asset_info(&self, clip_id: ClipId) -> Option<(u32, u64)> {
-        let asset_id = self.clip(clip_id)?.asset_id?;
-        self.asset(asset_id)
-            .map(|a| (a.sample_rate, a.frame_count() as u64))
+    fn clip_asset_info(&self, assets: &AssetStore, clip_id: ClipId) -> Option<(u32, u64)> {
+        asset_info(assets, self.clip(clip_id)?.asset_id)
     }
 
-    fn asset_info(&self, asset_id: Option<AudioAssetId>) -> Option<(u32, u64)> {
-        self.asset(asset_id?)
-            .map(|a| (a.sample_rate, a.frame_count() as u64))
-    }
-
-    pub fn apply(&mut self, cmd: Command) -> CommandOutcome {
+    pub fn apply(&mut self, cmd: Command, assets: &AssetStore) -> CommandOutcome {
         match cmd {
             Command::ToggleTrackMute(track_id) => {
                 if let Some(track) = self.track_mut(track_id) {
@@ -202,11 +202,11 @@ impl Project {
                 start,
                 length,
             } => {
-                if self.track(track_id).is_none() || self.asset(asset_id).is_none() {
+                if self.track(track_id).is_none() || !assets.contains(asset_id) {
                     return CommandOutcome::NoOp;
                 }
                 let id = self.add_audio_clip(track_id, name, asset_id, start, length);
-                self.resolve_clip_overlaps(id);
+                self.resolve_clip_overlaps(id, assets);
                 CommandOutcome::CreatedClip(id)
             }
             Command::MoveClip {
@@ -235,7 +235,7 @@ impl Project {
                 anchor,
             } => {
                 let tempo = self.tempo.clone();
-                let asset_info = self.clip_asset_info(clip_id);
+                let asset_info = self.clip_asset_info(assets, clip_id);
                 let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
 
                 let Some(clip) = self.clip_mut(clip_id) else {
@@ -287,7 +287,9 @@ impl Project {
                 new_length,
             } => {
                 let tempo = self.tempo.clone();
-                let max_length = self.clip_asset_info(clip_id).and_then(|(sr, total_frames)| {
+                let max_length =
+                    self.clip_asset_info(assets, clip_id)
+                        .and_then(|(sr, total_frames)| {
                     let offset = self.clip(clip_id)?.source_offset_samples;
                     let remaining = total_frames.saturating_sub(offset);
                     Some(tempo.samples_to_tick(remaining, sr).max(Tick(1)))
@@ -338,7 +340,7 @@ impl Project {
                     return CommandOutcome::NoOp;
                 }
 
-                let asset_info = self.asset_info(src.asset_id);
+                let asset_info = asset_info(assets, src.asset_id);
                 let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
                 let delta_samples = self.tempo.samples_between_ticks(src.start, split_at, sample_rate);
                 let eof = asset_info.map(|(_, total)| total).unwrap_or(u64::MAX);
@@ -358,7 +360,7 @@ impl Project {
                 CommandOutcome::CreatedClip(right_id)
             }
             Command::ResolveClipOverlaps(clip_id) => {
-                if self.resolve_clip_overlaps(clip_id) {
+                if self.resolve_clip_overlaps(clip_id, assets) {
                     CommandOutcome::Applied
                 } else {
                     CommandOutcome::NoOp
@@ -368,7 +370,6 @@ impl Project {
                 let before = self.clips.len();
                 self.clips.retain(|c| c.id != clip_id);
                 if self.clips.len() != before {
-                    self.prune_unused_assets();
                     CommandOutcome::Applied
                 } else {
                     CommandOutcome::NoOp
@@ -379,8 +380,8 @@ impl Project {
 
     /// Trim, split, or remove any other clips on the same track overlapping `winner_id`.
     /// Touching boundaries (`end == start`) are preserved; remainders shorter than
-    /// `MIN_CLIP_LENGTH` are dropped, and unused assets are pruned if any clip is removed.
-    fn resolve_clip_overlaps(&mut self, winner_id: ClipId) -> bool {
+    /// `MIN_CLIP_LENGTH` are dropped.
+    fn resolve_clip_overlaps(&mut self, winner_id: ClipId, assets: &AssetStore) -> bool {
         let Some(winner) = self.clip(winner_id) else {
             return false;
         };
@@ -393,7 +394,6 @@ impl Project {
 
         let tempo = self.tempo.clone();
         let mut changed = false;
-        let mut removed_any = false;
         let mut split_rights: Vec<AudioClip> = Vec::new();
         let old_clips = std::mem::take(&mut self.clips);
         let mut next_clips = Vec::with_capacity(old_clips.len());
@@ -417,19 +417,17 @@ impl Project {
             let keep_right = right_len >= MIN_CLIP_LENGTH;
 
             let right_offset = if keep_right {
-                let asset_info = self.asset_info(clip.asset_id);
-                let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
+                let info = asset_info(assets, clip.asset_id);
+                let sample_rate = info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
                 let delta_samples = tempo.samples_between_ticks(c_start, w_end, sample_rate);
-                let eof = asset_info.map(|(_, total)| total).unwrap_or(u64::MAX);
+                let eof = info.map(|(_, total)| total).unwrap_or(u64::MAX);
                 advance_source_offset(clip.source_offset_samples, delta_samples, eof)
             } else {
                 0
             };
 
             match (keep_left, keep_right) {
-                (false, false) => {
-                    removed_any = true;
-                }
+                (false, false) => {}
                 (true, false) => {
                     clip.length = left_len;
                     next_clips.push(clip);
@@ -458,10 +456,6 @@ impl Project {
 
         next_clips.extend(split_rights);
         self.clips = next_clips;
-
-        if removed_any {
-            self.prune_unused_assets();
-        }
         changed
     }
 }
@@ -474,25 +468,32 @@ mod tests {
     #[test]
     fn move_trim_duplicate_and_delete_clip() {
         let mut p = Project::empty(120.0);
+        let assets = AssetStore::new();
         let t0 = p.add_track("Kick", ColorRgb::new(255, 0, 0), 0.8, false);
         let t1 = p.add_track("808", ColorRgb::new(128, 0, 255), 0.8, false);
         let c0 = p.add_clip(t0, "808.wav", Tick::from_beats(4.0), Tick::from_beats(8.0));
 
         // Move across tracks and clamp to Tick::ZERO.
-        p.apply(Command::MoveClip {
-            clip_id: c0,
-            track_id: t1,
-            start: Tick::from_beats(-2.0),
-        });
+        p.apply(
+            Command::MoveClip {
+                clip_id: c0,
+                track_id: t1,
+                start: Tick::from_beats(-2.0),
+            },
+            &assets,
+        );
         assert_eq!(p.clip(c0).unwrap().track_id, t1);
         assert_eq!(p.clip(c0).unwrap().start, Tick::ZERO);
 
         // Trim left edge right by 2 beats (1.0s at 120 BPM = 48,000 samples).
-        p.apply(Command::TrimClipLeft {
-            clip_id: c0,
-            new_start: Tick::from_beats(2.0),
-            anchor: None,
-        });
+        p.apply(
+            Command::TrimClipLeft {
+                clip_id: c0,
+                new_start: Tick::from_beats(2.0),
+                anchor: None,
+            },
+            &assets,
+        );
         let c = p.clip(c0).unwrap();
         assert_eq!(c.start, Tick::from_beats(2.0));
         assert_eq!(c.length, Tick::from_beats(6.0));
@@ -500,44 +501,56 @@ mod tests {
 
         // No-op move returns NoOp (prevents redundant audio snapshot swaps).
         assert_eq!(
-            p.apply(Command::MoveClip {
-                clip_id: c0,
-                track_id: t1,
-                start: Tick::from_beats(2.0),
-            }),
+            p.apply(
+                Command::MoveClip {
+                    clip_id: c0,
+                    track_id: t1,
+                    start: Tick::from_beats(2.0),
+                },
+                &assets,
+            ),
             CommandOutcome::NoOp
         );
 
         // NaN gain and tempo are rejected cleanly.
         assert_eq!(
-            p.apply(Command::SetTrackGain {
-                track_id: t1,
-                gain: f32::NAN,
-            }),
+            p.apply(
+                Command::SetTrackGain {
+                    track_id: t1,
+                    gain: f32::NAN,
+                },
+                &assets,
+            ),
             CommandOutcome::NoOp
         );
-        assert_eq!(p.apply(Command::SetTempo(f64::NAN)), CommandOutcome::NoOp);
+        assert_eq!(p.apply(Command::SetTempo(f64::NAN), &assets), CommandOutcome::NoOp);
 
         // Trim right edge clamps to MIN_CLIP_LENGTH.
-        p.apply(Command::TrimClipRight {
-            clip_id: c0,
-            new_length: Tick::ZERO,
-        });
+        p.apply(
+            Command::TrimClipRight {
+                clip_id: c0,
+                new_length: Tick::ZERO,
+            },
+            &assets,
+        );
         assert_eq!(p.clip(c0).unwrap().length, MIN_CLIP_LENGTH);
 
         // Duplicate preserves source_offset_samples and assigns a fresh ClipId.
-        let CommandOutcome::CreatedClip(c1) = p.apply(Command::DuplicateClip {
-            clip_id: c0,
-            track_id: t0,
-            start: Tick::from_beats(8.0),
-        }) else {
+        let CommandOutcome::CreatedClip(c1) = p.apply(
+            Command::DuplicateClip {
+                clip_id: c0,
+                track_id: t0,
+                start: Tick::from_beats(8.0),
+            },
+            &assets,
+        ) else {
             panic!("expected CreatedClip");
         };
         assert_ne!(c0, c1);
         assert_eq!(p.clip(c1).unwrap().source_offset_samples, 48_000);
 
         // Delete removes only the target clip.
-        p.apply(Command::DeleteClip(c0));
+        p.apply(Command::DeleteClip(c0), &assets);
         assert!(p.clip(c0).is_none());
         assert!(p.clip(c1).is_some());
     }
@@ -545,30 +558,40 @@ mod tests {
     #[test]
     fn split_clip_preserves_continuity_and_rejects_short_halves() {
         let mut p = Project::empty(120.0);
+        let assets = AssetStore::new();
         let t0 = p.add_track("808", ColorRgb::new(198, 92, 232), 0.8, false);
         let c0 = p.add_clip(t0, "808.wav", Tick::ZERO, Tick::from_beats(8.0));
 
         // Splitting outside bounds or leaving a half shorter than MIN_CLIP_LENGTH is a NoOp.
         assert_eq!(
-            p.apply(Command::SplitClip {
-                clip_id: c0,
-                split_at: Tick::ZERO,
-            }),
+            p.apply(
+                Command::SplitClip {
+                    clip_id: c0,
+                    split_at: Tick::ZERO,
+                },
+                &assets,
+            ),
             CommandOutcome::NoOp
         );
         assert_eq!(
-            p.apply(Command::SplitClip {
-                clip_id: c0,
-                split_at: Tick::from_beats(8.0),
-            }),
+            p.apply(
+                Command::SplitClip {
+                    clip_id: c0,
+                    split_at: Tick::from_beats(8.0),
+                },
+                &assets,
+            ),
             CommandOutcome::NoOp
         );
 
         // Split at beat 3 (1.5s at 120 BPM = 72,000 samples at 48 kHz).
-        let CommandOutcome::CreatedClip(c_right) = p.apply(Command::SplitClip {
-            clip_id: c0,
-            split_at: Tick::from_beats(3.0),
-        }) else {
+        let CommandOutcome::CreatedClip(c_right) = p.apply(
+            Command::SplitClip {
+                clip_id: c0,
+                split_at: Tick::from_beats(3.0),
+            },
+            &assets,
+        ) else {
             panic!("expected CreatedClip");
         };
 
@@ -584,17 +607,21 @@ mod tests {
 
     #[test]
     fn split_clip_is_independent_of_split_history() {
+        let assets = AssetStore::new();
         fn setup() -> (Project, ClipId) {
             let mut p = Project::empty(123.0);
             let t = p.add_track("test", ColorRgb::new(198, 92, 232), 0.8, false);
             let c = p.add_clip(t, "test.wav", Tick::ZERO, Tick::from_beats(16.0));
             (p, c)
         }
-        fn split(p: &mut Project, clip_id: ClipId, beat: f64) -> ClipId {
-            match p.apply(Command::SplitClip {
-                clip_id,
-                split_at: Tick::from_beats(beat),
-            }) {
+        fn split(p: &mut Project, assets: &AssetStore, clip_id: ClipId, beat: f64) -> ClipId {
+            match p.apply(
+                Command::SplitClip {
+                    clip_id,
+                    split_at: Tick::from_beats(beat),
+                },
+                assets,
+            ) {
                 CommandOutcome::CreatedClip(id) => id,
                 other => panic!("expected CreatedClip, got {other:?}"),
             }
@@ -602,11 +629,11 @@ mod tests {
 
         // Direct half-beat split vs. two sequential quarter-beat splits at 123 BPM / 48 kHz.
         let (mut direct, a) = setup();
-        let a = split(&mut direct, a, 0.5);
+        let a = split(&mut direct, &assets, a, 0.5);
 
         let (mut repeated, mut b) = setup();
-        b = split(&mut repeated, b, 0.25);
-        b = split(&mut repeated, b, 0.5);
+        b = split(&mut repeated, &assets, b, 0.25);
+        b = split(&mut repeated, &assets, b, 0.5);
 
         let a_clip = direct.clip(a).unwrap();
         let b_clip = repeated.clip(b).unwrap();
@@ -617,10 +644,10 @@ mod tests {
 
         // 32 quarter-beat splits must match a single direct 8-beat split with zero cumulative drift.
         let (mut direct_8, d8) = setup();
-        let d8 = split(&mut direct_8, d8, 8.0);
+        let d8 = split(&mut direct_8, &assets, d8, 8.0);
         let (mut sliced_32, mut cur) = setup();
         for step in 1..=32 {
-            cur = split(&mut sliced_32, cur, step as f64 * 0.25);
+            cur = split(&mut sliced_32, &assets, cur, step as f64 * 0.25);
         }
         assert_eq!(
             direct_8.clip(d8).unwrap().source_offset_samples,
@@ -633,45 +660,58 @@ mod tests {
         use std::sync::Arc;
         use crate::audio::AudioData;
 
-        fn setup_44k(frames: usize) -> (Project, ClipId) {
+        fn setup_44k(frames: usize) -> (Project, AssetStore, ClipId) {
             let mut p = Project::empty(123.0);
+            let mut assets = AssetStore::new();
             let t = p.add_track("stem", ColorRgb::new(74, 178, 238), 0.8, false);
-            let asset = p.register_asset(Arc::new(AudioData {
+            let asset = assets.register(Arc::new(AudioData {
                 sample_rate: 44_100,
                 channels: vec![vec![0.0; frames]; 2],
                 mono_mix: vec![0.0; frames],
             }));
-            let CommandOutcome::CreatedClip(cid) = p.apply(Command::AddAudioClip {
-                track_id: t,
-                name: "stem.wav".to_string(),
-                asset_id: asset,
-                start: Tick::ZERO,
-                length: Tick::from_beats(4.0),
-            }) else {
+            let CommandOutcome::CreatedClip(cid) = p.apply(
+                Command::AddAudioClip {
+                    track_id: t,
+                    name: "stem.wav".to_string(),
+                    asset_id: asset,
+                    start: Tick::ZERO,
+                    length: Tick::from_beats(4.0),
+                },
+                &assets,
+            ) else {
                 panic!("expected CreatedClip");
             };
-            (p, cid)
+            (p, assets, cid)
         }
 
         // 44.1 kHz asset with plenty of frames: repeated splits match direct split.
-        let (mut direct, a) = setup_44k(100_000);
-        let CommandOutcome::CreatedClip(a) = direct.apply(Command::SplitClip {
-            clip_id: a,
-            split_at: Tick::from_beats(0.5),
-        }) else {
+        let (mut direct, a_assets, a) = setup_44k(100_000);
+        let CommandOutcome::CreatedClip(a) = direct.apply(
+            Command::SplitClip {
+                clip_id: a,
+                split_at: Tick::from_beats(0.5),
+            },
+            &a_assets,
+        ) else {
             panic!("expected CreatedClip");
         };
-        let (mut repeated, b) = setup_44k(100_000);
-        let CommandOutcome::CreatedClip(b) = repeated.apply(Command::SplitClip {
-            clip_id: b,
-            split_at: Tick::from_beats(0.25),
-        }) else {
+        let (mut repeated, b_assets, b) = setup_44k(100_000);
+        let CommandOutcome::CreatedClip(b) = repeated.apply(
+            Command::SplitClip {
+                clip_id: b,
+                split_at: Tick::from_beats(0.25),
+            },
+            &b_assets,
+        ) else {
             panic!("expected CreatedClip");
         };
-        let CommandOutcome::CreatedClip(b) = repeated.apply(Command::SplitClip {
-            clip_id: b,
-            split_at: Tick::from_beats(0.5),
-        }) else {
+        let CommandOutcome::CreatedClip(b) = repeated.apply(
+            Command::SplitClip {
+                clip_id: b,
+                split_at: Tick::from_beats(0.5),
+            },
+            &b_assets,
+        ) else {
             panic!("expected CreatedClip");
         };
         assert_eq!(
@@ -680,24 +720,33 @@ mod tests {
         );
 
         // Short asset (8,000 frames): forward splits past EOF clamp identically.
-        let (mut short_direct, sa) = setup_44k(8_000);
-        let CommandOutcome::CreatedClip(sa) = short_direct.apply(Command::SplitClip {
-            clip_id: sa,
-            split_at: Tick::from_beats(0.5),
-        }) else {
+        let (mut short_direct, sa_assets, sa) = setup_44k(8_000);
+        let CommandOutcome::CreatedClip(sa) = short_direct.apply(
+            Command::SplitClip {
+                clip_id: sa,
+                split_at: Tick::from_beats(0.5),
+            },
+            &sa_assets,
+        ) else {
             panic!("expected CreatedClip");
         };
-        let (mut short_rep, sb) = setup_44k(8_000);
-        let CommandOutcome::CreatedClip(sb) = short_rep.apply(Command::SplitClip {
-            clip_id: sb,
-            split_at: Tick::from_beats(0.25),
-        }) else {
+        let (mut short_rep, sb_assets, sb) = setup_44k(8_000);
+        let CommandOutcome::CreatedClip(sb) = short_rep.apply(
+            Command::SplitClip {
+                clip_id: sb,
+                split_at: Tick::from_beats(0.25),
+            },
+            &sb_assets,
+        ) else {
             panic!("expected CreatedClip");
         };
-        let CommandOutcome::CreatedClip(sb) = short_rep.apply(Command::SplitClip {
-            clip_id: sb,
-            split_at: Tick::from_beats(0.5),
-        }) else {
+        let CommandOutcome::CreatedClip(sb) = short_rep.apply(
+            Command::SplitClip {
+                clip_id: sb,
+                split_at: Tick::from_beats(0.5),
+            },
+            &sb_assets,
+        ) else {
             panic!("expected CreatedClip");
         };
         assert_eq!(short_direct.clip(sa).unwrap().source_offset_samples, 8_000);
@@ -706,28 +755,38 @@ mod tests {
 
     #[test]
     fn trim_clip_left_is_independent_of_trim_history() {
+        let assets = AssetStore::new();
         let mut direct = Project::empty(123.0);
         let t0 = direct.add_track("test", ColorRgb::new(198, 92, 232), 0.8, false);
         let c0 = direct.add_clip(t0, "test.wav", Tick::ZERO, Tick::from_beats(8.0));
-        direct.apply(Command::TrimClipLeft {
-            clip_id: c0,
-            new_start: Tick::from_beats(0.5),
-            anchor: None,
-        });
+        direct.apply(
+            Command::TrimClipLeft {
+                clip_id: c0,
+                new_start: Tick::from_beats(0.5),
+                anchor: None,
+            },
+            &assets,
+        );
 
         let mut repeated = Project::empty(123.0);
         let t1 = repeated.add_track("test", ColorRgb::new(198, 92, 232), 0.8, false);
         let c1 = repeated.add_clip(t1, "test.wav", Tick::ZERO, Tick::from_beats(8.0));
-        repeated.apply(Command::TrimClipLeft {
-            clip_id: c1,
-            new_start: Tick::from_beats(0.25),
-            anchor: None,
-        });
-        repeated.apply(Command::TrimClipLeft {
-            clip_id: c1,
-            new_start: Tick::from_beats(0.5),
-            anchor: None,
-        });
+        repeated.apply(
+            Command::TrimClipLeft {
+                clip_id: c1,
+                new_start: Tick::from_beats(0.25),
+                anchor: None,
+            },
+            &assets,
+        );
+        repeated.apply(
+            Command::TrimClipLeft {
+                clip_id: c1,
+                new_start: Tick::from_beats(0.5),
+                anchor: None,
+            },
+            &assets,
+        );
 
         assert_eq!(direct.clip(c0).unwrap().source_offset_samples, 11_707);
         assert_eq!(
@@ -739,17 +798,21 @@ mod tests {
     #[test]
     fn trim_clip_left_on_short_clip_does_not_expand_leftward() {
         let mut p = Project::empty(120.0);
+        let assets = AssetStore::new();
         let t0 = p.add_track("short", ColorRgb::new(100, 200, 100), 0.8, false);
         let c0 = p.add_clip(t0, "tick.wav", Tick::from_beats(2.0), Tick::from_beats(1.0));
         if let Some(clip) = p.clip_mut(c0) {
             clip.length = Tick(30);
             clip.source_offset_samples = 4_000;
         }
-        let outcome = p.apply(Command::TrimClipLeft {
-            clip_id: c0,
-            new_start: Tick::from_beats(2.0) + Tick(10),
-            anchor: None,
-        });
+        let outcome = p.apply(
+            Command::TrimClipLeft {
+                clip_id: c0,
+                new_start: Tick::from_beats(2.0) + Tick(10),
+                anchor: None,
+            },
+            &assets,
+        );
         assert_eq!(outcome, CommandOutcome::NoOp);
         assert_eq!(p.clip(c0).unwrap().start, Tick::from_beats(2.0));
         assert_eq!(p.clip(c0).unwrap().length, Tick(30));
@@ -758,6 +821,7 @@ mod tests {
     #[test]
     fn resolve_overlaps_handles_all_four_cases_and_touching_boundaries() {
         let mut p = Project::empty(120.0);
+        let assets = AssetStore::new();
         let t0 = p.add_track("Main", ColorRgb::new(200, 100, 100), 0.8, false);
         let t1 = p.add_track("Other", ColorRgb::new(100, 200, 100), 0.8, false);
 
@@ -766,52 +830,79 @@ mod tests {
         let winner = p.add_clip(t0, "win", Tick::from_beats(2.0), Tick::from_beats(2.0));
         let right_touch = p.add_clip(t0, "right", Tick::from_beats(4.0), Tick::from_beats(2.0));
         let other_track = p.add_clip(t1, "other", Tick::from_beats(2.0), Tick::from_beats(2.0));
-        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::NoOp);
+        assert_eq!(
+            p.apply(Command::ResolveClipOverlaps(winner), &assets),
+            CommandOutcome::NoOp
+        );
         assert_eq!(p.clip(left_touch).unwrap().length, Tick::from_beats(2.0));
         assert_eq!(p.clip(right_touch).unwrap().start, Tick::from_beats(4.0));
         assert_eq!(p.clip(other_track).unwrap().start, Tick::from_beats(2.0));
 
         // 1) Right-edge trim: winner [1, 3) cuts left_touch [0, 2) -> [0, 1).
-        p.apply(Command::MoveClip {
-            clip_id: winner,
-            track_id: t0,
-            start: Tick::from_beats(1.0),
-        });
-        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::Applied);
+        p.apply(
+            Command::MoveClip {
+                clip_id: winner,
+                track_id: t0,
+                start: Tick::from_beats(1.0),
+            },
+            &assets,
+        );
+        assert_eq!(
+            p.apply(Command::ResolveClipOverlaps(winner), &assets),
+            CommandOutcome::Applied
+        );
         let lt = p.clip(left_touch).unwrap();
         assert_eq!(lt.start, Tick::ZERO);
         assert_eq!(lt.length, Tick::from_beats(1.0));
         assert_eq!(lt.source_offset_samples, 0);
 
         // 2) Left-edge trim: winner [3, 5) cuts right_touch [4, 6) -> [5, 6), offset +1 beat (24,000 smp at 120 BPM).
-        p.apply(Command::MoveClip {
-            clip_id: winner,
-            track_id: t0,
-            start: Tick::from_beats(3.0),
-        });
-        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::Applied);
+        p.apply(
+            Command::MoveClip {
+                clip_id: winner,
+                track_id: t0,
+                start: Tick::from_beats(3.0),
+            },
+            &assets,
+        );
+        assert_eq!(
+            p.apply(Command::ResolveClipOverlaps(winner), &assets),
+            CommandOutcome::Applied
+        );
         let rt = p.clip(right_touch).unwrap();
         assert_eq!(rt.start, Tick::from_beats(5.0));
         assert_eq!(rt.length, Tick::from_beats(1.0));
         assert_eq!(rt.source_offset_samples, 24_000);
 
         // 3) Full cover: winner [5, 7) deletes right_touch [5, 6).
-        p.apply(Command::MoveClip {
-            clip_id: winner,
-            track_id: t0,
-            start: Tick::from_beats(5.0),
-        });
-        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::Applied);
+        p.apply(
+            Command::MoveClip {
+                clip_id: winner,
+                track_id: t0,
+                start: Tick::from_beats(5.0),
+            },
+            &assets,
+        );
+        assert_eq!(
+            p.apply(Command::ResolveClipOverlaps(winner), &assets),
+            CommandOutcome::Applied
+        );
         assert!(p.clip(right_touch).is_none());
 
         // 4) Middle split: wide [8, 16) punched by winner [10, 12) -> [8, 10) + new [12, 16) with offset 4 beats (96,000 smp).
         let wide = p.add_clip(t0, "wide", Tick::from_beats(8.0), Tick::from_beats(8.0));
-        p.apply(Command::MoveClip {
-            clip_id: winner,
-            track_id: t0,
-            start: Tick::from_beats(10.0),
-        });
-        assert_eq!(p.apply(Command::ResolveClipOverlaps(winner)), CommandOutcome::Applied);
+        p.apply(
+            Command::MoveClip {
+                clip_id: winner,
+                track_id: t0,
+                start: Tick::from_beats(10.0),
+            },
+            &assets,
+        );
+        assert_eq!(
+            p.apply(Command::ResolveClipOverlaps(winner), &assets),
+            CommandOutcome::Applied
+        );
 
         let left_half = p.clip(wide).unwrap();
         assert_eq!(left_half.start, Tick::from_beats(8.0));
@@ -833,6 +924,7 @@ mod tests {
     #[test]
     fn resolve_overlaps_spans_multiple_clips_and_drops_sub_min_slivers() {
         let mut p = Project::empty(120.0);
+        let assets = AssetStore::new();
         let t0 = p.add_track("Main", ColorRgb::new(200, 100, 100), 0.8, false);
 
         // Multi-clip punch: [0, 2), [2, 4), [4, 6) overlapped by winner [1, 5).
@@ -840,7 +932,10 @@ mod tests {
         let b2 = p.add_clip(t0, "b2", Tick::from_beats(2.0), Tick::from_beats(2.0));
         let b3 = p.add_clip(t0, "b3", Tick::from_beats(4.0), Tick::from_beats(2.0));
         let win = p.add_clip(t0, "win", Tick::from_beats(1.0), Tick::from_beats(4.0));
-        assert_eq!(p.apply(Command::ResolveClipOverlaps(win)), CommandOutcome::Applied);
+        assert_eq!(
+            p.apply(Command::ResolveClipOverlaps(win), &assets),
+            CommandOutcome::Applied
+        );
 
         assert_eq!(p.clip(b1).unwrap().start, Tick::ZERO);
         assert_eq!(p.clip(b1).unwrap().length, Tick::from_beats(1.0));
@@ -856,7 +951,10 @@ mod tests {
         let base = p2.add_clip(t, "base", Tick::ZERO, Tick::from_beats(4.0));
         let sliver_start = Tick(MIN_CLIP_LENGTH.0 - 1);
         let punch = p2.add_clip(t, "punch", sliver_start, Tick::from_beats(2.0) - sliver_start);
-        assert_eq!(p2.apply(Command::ResolveClipOverlaps(punch)), CommandOutcome::Applied);
+        assert_eq!(
+            p2.apply(Command::ResolveClipOverlaps(punch), &assets),
+            CommandOutcome::Applied
+        );
 
         assert_eq!(p2.clips.len(), 2);
         let surviving = p2.clip(base).unwrap();
@@ -866,52 +964,62 @@ mod tests {
     }
 
     #[test]
-    fn resolve_overlaps_respects_asset_rate_eof_pruning_and_add_audio_clip() {
+    fn resolve_overlaps_respects_asset_rate_eof_and_add_audio_clip() {
         use std::sync::Arc;
         use crate::audio::AudioData;
 
         let mut p = Project::empty(123.0);
+        let mut assets = AssetStore::new();
         let t0 = p.add_track("Stem", ColorRgb::new(80, 180, 240), 0.8, false);
 
-        let asset_44k = p.register_asset(Arc::new(AudioData {
+        let asset_44k = assets.register(Arc::new(AudioData {
             sample_rate: 44_100,
             channels: vec![vec![0.0; 40_000]; 2],
             mono_mix: vec![0.0; 40_000],
         }));
-        let asset_doomed = p.register_asset(Arc::new(AudioData {
+        let asset_doomed = assets.register(Arc::new(AudioData {
             sample_rate: 48_000,
             channels: vec![vec![0.0; 4_800]; 2],
             mono_mix: vec![0.0; 4_800],
         }));
 
         // Add base 44.1 kHz clip [0, 4 beats) and doomed clip [6, 7 beats).
-        let CommandOutcome::CreatedClip(base_id) = p.apply(Command::AddAudioClip {
-            track_id: t0,
-            name: "stem.wav".to_string(),
-            asset_id: asset_44k,
-            start: Tick::ZERO,
-            length: Tick::from_beats(4.0),
-        }) else {
+        let CommandOutcome::CreatedClip(base_id) = p.apply(
+            Command::AddAudioClip {
+                track_id: t0,
+                name: "stem.wav".to_string(),
+                asset_id: asset_44k,
+                start: Tick::ZERO,
+                length: Tick::from_beats(4.0),
+            },
+            &assets,
+        ) else {
             panic!("expected CreatedClip");
         };
-        let CommandOutcome::CreatedClip(doomed_id) = p.apply(Command::AddAudioClip {
-            track_id: t0,
-            name: "doomed.wav".to_string(),
-            asset_id: asset_doomed,
-            start: Tick::from_beats(6.0),
-            length: Tick::from_beats(1.0),
-        }) else {
+        let CommandOutcome::CreatedClip(doomed_id) = p.apply(
+            Command::AddAudioClip {
+                track_id: t0,
+                name: "doomed.wav".to_string(),
+                asset_id: asset_doomed,
+                start: Tick::from_beats(6.0),
+                length: Tick::from_beats(1.0),
+            },
+            &assets,
+        ) else {
             panic!("expected CreatedClip");
         };
 
         // AddAudioClip at [0.5, 1.0) auto-splits base_id and computes 44.1 kHz offset at 123 BPM.
-        let CommandOutcome::CreatedClip(punch_id) = p.apply(Command::AddAudioClip {
-            track_id: t0,
-            name: "punch.wav".to_string(),
-            asset_id: asset_44k,
-            start: Tick::from_beats(0.5),
-            length: Tick::from_beats(0.5),
-        }) else {
+        let CommandOutcome::CreatedClip(_punch_id) = p.apply(
+            Command::AddAudioClip {
+                track_id: t0,
+                name: "punch.wav".to_string(),
+                asset_id: asset_44k,
+                start: Tick::from_beats(0.5),
+                length: Tick::from_beats(0.5),
+            },
+            &assets,
+        ) else {
             panic!("expected CreatedClip");
         };
         let right_split = p
@@ -929,17 +1037,22 @@ mod tests {
         assert_eq!(right_split.source_offset_samples, expected_offset);
         assert_eq!(p.clip(base_id).unwrap().length, Tick::from_beats(0.5));
 
-        // Covering doomed_id [6.0, 7.0) with a clip at [5.5, 7.5) prunes asset_doomed while keeping asset_44k.
+        // Covering doomed_id removes all references to asset_doomed while keeping asset_44k referenced.
         let cover_doomed = p.add_clip(t0, "cover_doomed", Tick::from_beats(5.5), Tick::from_beats(2.0));
-        assert_eq!(p.apply(Command::ResolveClipOverlaps(cover_doomed)), CommandOutcome::Applied);
+        assert_eq!(
+            p.apply(Command::ResolveClipOverlaps(cover_doomed), &assets),
+            CommandOutcome::Applied
+        );
         assert!(p.clip(doomed_id).is_none());
-        assert!(p.asset(asset_doomed).is_none());
-        assert!(p.asset(asset_44k).is_some());
-        let _ = punch_id;
+        assert!(!p.references_asset(asset_doomed));
+        assert!(p.references_asset(asset_44k));
 
         // Cutting past EOF on the 44.1 kHz asset clamps cleanly to total frames (40,000).
         let short_cover = p.add_clip(t0, "cover", Tick::from_beats(1.0), Tick::from_beats(2.0));
-        assert_eq!(p.apply(Command::ResolveClipOverlaps(short_cover)), CommandOutcome::Applied);
+        assert_eq!(
+            p.apply(Command::ResolveClipOverlaps(short_cover), &assets),
+            CommandOutcome::Applied
+        );
         let right_after = p.clip(right_split_id).unwrap();
         assert_eq!(right_after.start, Tick::from_beats(3.0));
         assert_eq!(right_after.source_offset_samples, 40_000);

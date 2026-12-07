@@ -4,7 +4,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tempo_engine::{
     ArrangementSnapshot, BounceReport, bounce_snapshot_to_wav, default_bounce_range, linear_to_db,
 };
-use tempo_model::Project;
+use tempo_model::{AssetStore, Project};
 
 use crate::jobs::JobRunner;
 
@@ -33,7 +33,13 @@ impl BounceJob {
     }
 
     /// Submit an offline 24-bit stereo `.wav` bounce onto the shared worker pool.
-    pub fn start(&mut self, project: &Project, sample_rate: u32, jobs: &mut JobRunner) -> bool {
+    pub fn start(
+        &mut self,
+        project: &Project,
+        assets: &AssetStore,
+        sample_rate: u32,
+        jobs: &mut JobRunner,
+    ) -> bool {
         if matches!(self.status, BounceStatus::Running) {
             return false;
         }
@@ -45,7 +51,7 @@ impl BounceJob {
 
         let start_sample = project.tempo.tick_to_samples(start, sample_rate);
         let end_sample = project.tempo.tick_to_samples(end, sample_rate);
-        let snapshot = ArrangementSnapshot::from_project(project, sample_rate);
+        let snapshot = ArrangementSnapshot::from_project(project, assets, sample_rate);
 
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)

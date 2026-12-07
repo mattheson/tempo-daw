@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use tempo_model::{
-    AudioClip, ClipId, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Track, TrimAnchor,
+    AssetStore, AudioClip, ClipId, Command, CommandOutcome, MIN_CLIP_LENGTH, Project, Track,
+    TrimAnchor,
 };
 
 use crate::app::{AppState, ClipDrag, DragKind};
@@ -322,6 +323,7 @@ pub(crate) fn paint_clip(
     track: &Track,
     rect: Rect,
     project: &Project,
+    assets: &AssetStore,
     vp: &Viewport,
     selected: bool,
     active_drag_clip: Option<ClipId>,
@@ -421,6 +423,7 @@ pub(crate) fn paint_clip(
         rect,
         header_h,
         project,
+        assets,
         vp,
         audible,
         ink,
@@ -521,6 +524,7 @@ fn paint_clip_waveform(
     rect: Rect,
     header_h: f32,
     project: &Project,
+    assets: &AssetStore,
     vp: &Viewport,
     audible: bool,
     ink: Color,
@@ -543,14 +547,26 @@ fn paint_clip_waveform(
     let Some(asset_id) = item.asset_id else {
         return;
     };
-    let Some(asset) = project.asset(asset_id) else {
-        return;
-    };
     let wf_clip =
         ClipRect::new(rect.x + 2.0, body_y, (rect.w - 4.0).max(0.0), body_h).intersect(outer_clip);
     if wf_clip.is_empty() {
         return;
     }
+    let Some(asset) = assets.get(asset_id) else {
+        if assets.is_loading(asset_id) && body_h >= 12.0 && rect.w >= 44.0 {
+            let label_y = (body_y + (body_h - 11.0) * 0.5).max(body_y);
+            cx.draw_text_clipped(
+                rect.x + 6.0,
+                label_y,
+                "Loading...",
+                9.5,
+                FontFace::MonoRegular,
+                ink.with_alpha(0.55),
+                wf_clip,
+            );
+        }
+        return;
+    };
 
     let samples_per_beat = project.tempo.samples_per_beat(asset.sample_rate);
     let spp_logical = (samples_per_beat / vp.px_per_beat as f64) as f32;

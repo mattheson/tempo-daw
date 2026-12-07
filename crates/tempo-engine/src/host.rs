@@ -6,7 +6,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use rtrb::{Producer, RingBuffer};
 use tempo_dsp::{MAX_BLOCK_SIZE, StereoBuffer};
-use tempo_model::{LoopRegion, Project, TempoMap, Tick};
+use tempo_model::{AssetStore, LoopRegion, Project, TempoMap, Tick};
 
 use crate::engine::{AudioEngine, EngineCommand};
 use crate::gc::{Collector, GcHandle, RtBox};
@@ -34,7 +34,7 @@ pub struct AudioHost {
 }
 
 impl AudioHost {
-    pub fn start(project: &Project) -> Result<Self, String> {
+    pub fn start(project: &Project, assets: &AssetStore) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -56,7 +56,7 @@ impl AudioHost {
 
         let initial_snap = RtBox::new(
             &gc_handle,
-            ArrangementSnapshot::from_project(project, sample_rate),
+            ArrangementSnapshot::from_project(project, assets, sample_rate),
         );
         let mut engine = AudioEngine::new(
             sample_rate,
@@ -232,20 +232,24 @@ impl AudioHost {
     }
 
     /// Free all retired RT allocations (`RtBox`/`RtArc`) on the control thread.
+    // TODO: Move `Collector` onto a background reaper thread (or trigger collection on the
+    // worker pool from the UI thread after swaps) once hosted plugins or heavyweight DSP
+    // nodes make `Drop` expensive enough to hitch UI frames. Never signal workers from the
+    // RT audio thread.
     pub fn collect_garbage(&mut self) {
         self.collector.collect();
     }
 
     /// Compile a fresh `ArrangementSnapshot` from `project` and swap it onto the audio thread.
     /// Returns `false` if the command queue is momentarily full so the caller can retry next frame.
-    pub fn sync_project(&mut self, project: &Project) -> bool {
+    pub fn sync_project(&mut self, project: &Project, assets: &AssetStore) -> bool {
         self.collect_garbage();
         if self.cmd_tx.is_full() {
             return false;
         }
         let snap = RtBox::new(
             &self.gc_handle,
-            ArrangementSnapshot::from_project(project, self.sample_rate),
+            ArrangementSnapshot::from_project(project, assets, self.sample_rate),
         );
         self.cmd_tx.push(EngineCommand::SwapSnapshot(snap)).is_ok()
     }

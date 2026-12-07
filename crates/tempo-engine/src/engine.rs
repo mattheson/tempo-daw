@@ -115,6 +115,7 @@ mod tests {
     fn renders_clip_at_exact_sample_offset() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
+        let mut assets = tempo_model::AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         let data = Arc::new(AudioData {
@@ -122,14 +123,14 @@ mod tests {
             channels: vec![vec![0.5; 1000], vec![0.5; 1000]],
             mono_mix: vec![0.5; 1000],
         });
-        let asset_id = project.register_asset(data);
+        let asset_id = assets.register(data);
         let start = project.tempo.samples_to_tick(64, sr);
         let len = project.tempo.samples_to_tick(1000, sr);
         project.add_audio_clip(track_id, "test", asset_id, start, len);
 
         let mut collector = crate::gc::Collector::new();
         let gc = collector.handle();
-        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
+        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
         let telemetry = Arc::new(Telemetry::new());
 
@@ -159,6 +160,7 @@ mod tests {
     fn seek_mid_clip_crossfades_without_step_click() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
+        let mut assets = tempo_model::AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         let samples: Vec<f32> = (0..sr)
@@ -169,13 +171,13 @@ mod tests {
             channels: vec![samples.clone(), samples.clone()],
             mono_mix: samples,
         });
-        let asset_id = project.register_asset(data);
+        let asset_id = assets.register(data);
         let len = project.tempo.samples_to_tick(sr as u64, sr);
         project.add_audio_clip(track_id, "sine", asset_id, Tick::ZERO, len);
 
         let _collector = crate::gc::Collector::new();
         let gc = _collector.handle();
-        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
+        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
         let telemetry = Arc::new(Telemetry::new());
 
@@ -210,22 +212,23 @@ mod tests {
     fn mute_while_paused_does_not_leak_burst_on_play() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
+        let mut assets = tempo_model::AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
         let data = Arc::new(AudioData {
             sample_rate: sr,
             channels: vec![vec![0.8; 4096], vec![0.8; 4096]],
             mono_mix: vec![0.8; 4096],
         });
-        let asset_id = project.register_asset(data);
+        let asset_id = assets.register(data);
         let len = project.tempo.samples_to_tick(4096, sr);
         project.add_audio_clip(track_id, "dc", asset_id, Tick::ZERO, len);
 
-        let snap0 = ArrangementSnapshot::from_project(&project, sr);
+        let snap0 = ArrangementSnapshot::from_project(&project, &assets, sr);
         let mut renderer = AudioRenderer::new(sr, &snap0);
 
         // Mute the track while still paused and swap snapshot.
-        project.apply(tempo_model::Command::ToggleTrackMute(track_id));
-        let snap1 = ArrangementSnapshot::from_project(&project, sr);
+        project.apply(tempo_model::Command::ToggleTrackMute(track_id), &assets);
+        let snap1 = ArrangementSnapshot::from_project(&project, &assets, sr);
         renderer.sync_snapshot(&snap1);
 
         renderer.play();
@@ -238,6 +241,7 @@ mod tests {
     fn loop_wrap_mid_clip_crossfades_without_step_click() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
+        let mut assets = tempo_model::AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         // 100 Hz sine wave (1 second).
@@ -249,7 +253,7 @@ mod tests {
             channels: vec![samples.clone(), samples.clone()],
             mono_mix: samples,
         });
-        let asset_id = project.register_asset(data);
+        let asset_id = assets.register(data);
         let len = project.tempo.samples_to_tick(sr as u64, sr);
         project.add_audio_clip(track_id, "sine", asset_id, Tick::ZERO, len);
 
@@ -258,7 +262,7 @@ mod tests {
         project.loop_region.end = project.tempo.samples_to_tick(7_000, sr);
         project.loop_region.enabled = true;
 
-        let snap = ArrangementSnapshot::from_project(&project, sr);
+        let snap = ArrangementSnapshot::from_project(&project, &assets, sr);
         let mut renderer = AudioRenderer::new(sr, &snap);
         renderer.seek(6_000);
         renderer.play();
@@ -305,47 +309,52 @@ mod tests {
 
         let build_project = || {
             let mut p = Project::empty(bpm);
+            let mut assets = tempo_model::AssetStore::new();
             let tid = p.add_track("Chirp", ColorRgb::new(255, 255, 255), 1.0, false);
-            let aid = p.register_asset(Arc::clone(&asset));
+            let aid = assets.register(Arc::clone(&asset));
             let cid = p.add_audio_clip(tid, "chirp", aid, Tick::ZERO, Tick::from_beats(4.0));
-            (p, cid)
+            (p, assets, cid)
         };
 
-        let (ref_project, _) = build_project();
-        let (mut sliced_project, mut cur_clip) = build_project();
+        let (ref_project, ref_assets, _) = build_project();
+        let (mut sliced_project, sliced_assets, mut cur_clip) = build_project();
         let mut split_samples = Vec::new();
         for step in 1..=12 {
             let split_tick = Tick::from_beats(step as f64 * 0.25);
             split_samples.push(sliced_project.tempo.tick_to_samples(split_tick, sr));
-            let CommandOutcome::CreatedClip(right_id) = sliced_project.apply(Command::SplitClip {
-                clip_id: cur_clip,
-                split_at: split_tick,
-            }) else {
+            let CommandOutcome::CreatedClip(right_id) = sliced_project.apply(
+                Command::SplitClip {
+                    clip_id: cur_clip,
+                    split_at: split_tick,
+                },
+                &sliced_assets,
+            ) else {
                 panic!("expected CreatedClip at step {step}");
             };
             cur_clip = right_id;
         }
 
-        let render_offline = |project: &Project, start_sample: u64, frames: usize| {
-            let snap = ArrangementSnapshot::from_project(project, sr);
-            let mut renderer = AudioRenderer::new(sr, &snap);
-            renderer.start_offline(start_sample);
-            let mut buf = StereoBuffer::new();
-            let mut out = Vec::with_capacity(frames);
-            while out.len() < frames {
-                let n = MAX_BLOCK_SIZE.min(frames - out.len());
-                renderer.render_block(&snap, &mut buf, n, None);
-                out.extend_from_slice(&buf.left()[..n]);
-            }
-            out
-        };
+        let render_offline =
+            |project: &Project, assets: &tempo_model::AssetStore, start_sample: u64, frames: usize| {
+                let snap = ArrangementSnapshot::from_project(project, assets, sr);
+                let mut renderer = AudioRenderer::new(sr, &snap);
+                renderer.start_offline(start_sample);
+                let mut buf = StereoBuffer::new();
+                let mut out = Vec::with_capacity(frames);
+                while out.len() < frames {
+                    let n = MAX_BLOCK_SIZE.min(frames - out.len());
+                    renderer.render_block(&snap, &mut buf, n, None);
+                    out.extend_from_slice(&buf.left()[..n]);
+                }
+                out
+            };
 
         // 1. Fresh-start render well past the 12th split seam (beat 3.0 + 256 samples):
         //    no prior seam fades hit the master 5 Hz DC blocker, so PCM must null to < 1e-6.
         let tail_start = *split_samples.last().unwrap() + 256;
         let tail_frames = 8_192usize;
-        let ref_tail = render_offline(&ref_project, tail_start, tail_frames);
-        let sliced_tail = render_offline(&sliced_project, tail_start, tail_frames);
+        let ref_tail = render_offline(&ref_project, &ref_assets, tail_start, tail_frames);
+        let sliced_tail = render_offline(&sliced_project, &sliced_assets, tail_start, tail_frames);
         let tail_max_err = ref_tail
             .iter()
             .zip(&sliced_tail)
@@ -360,8 +369,8 @@ mod tests {
         //    clip-edge fade window, residual stays tiny (only the 5 Hz DC-blocker ring from the
         //    fade notches, << the >0.2 error a 1-sample phase shift on this chirp would cause).
         let render_len = ref_project.tempo.tick_to_samples(Tick::from_beats(3.5), sr) as usize;
-        let ref_pcm = render_offline(&ref_project, 0, render_len);
-        let sliced_pcm = render_offline(&sliced_project, 0, render_len);
+        let ref_pcm = render_offline(&ref_project, &ref_assets, 0, render_len);
+        let sliced_pcm = render_offline(&sliced_project, &sliced_assets, 0, render_len);
         let fade_margin = 128u64;
         let mut checked = 0usize;
         let mut max_err = 0.0f32;
@@ -387,6 +396,7 @@ mod tests {
     fn silent_loop_does_not_bleed_clip_starting_at_loop_end() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
+        let mut assets = tempo_model::AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         // Place a loud clip starting right at beat 1 (loop_end) while loop [0, 1) is empty.
@@ -396,7 +406,7 @@ mod tests {
             channels: vec![samples.clone(), samples.clone()],
             mono_mix: samples,
         });
-        let asset_id = project.register_asset(asset);
+        let asset_id = assets.register(asset);
         project.add_audio_clip(
             track_id,
             "after_loop.wav",
@@ -411,7 +421,7 @@ mod tests {
         let loop_end_sample = project.tempo.tick_to_samples(Tick::from_beats(1.0), sr);
         let _collector = crate::gc::Collector::new();
         let gc = _collector.handle();
-        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
+        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
         let telemetry = Arc::new(Telemetry::new());
         let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
@@ -442,6 +452,7 @@ mod tests {
     fn seek_and_pause_in_same_block_does_not_leak_target_audio() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
+        let mut assets = tempo_model::AssetStore::new();
         let track_id = project.add_track("Test", ColorRgb::new(255, 255, 255), 1.0, false);
 
         // Silent region at beat 0..2; loud tone at beat 2..4.
@@ -451,7 +462,7 @@ mod tests {
             channels: vec![samples.clone(), samples.clone()],
             mono_mix: samples,
         });
-        let asset_id = project.register_asset(asset);
+        let asset_id = assets.register(asset);
         project.add_audio_clip(
             track_id,
             "later.wav",
@@ -462,7 +473,7 @@ mod tests {
 
         let _collector = crate::gc::Collector::new();
         let gc = _collector.handle();
-        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
+        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
         let telemetry = Arc::new(Telemetry::new());
         let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
@@ -502,9 +513,10 @@ mod tests {
     fn swap_snapshot_defers_old_snapshots_to_gc_without_backpressure() {
         let sr = 48_000;
         let project = Project::empty(120.0);
+        let assets = tempo_model::AssetStore::new();
         let mut collector = crate::gc::Collector::new();
         let gc = collector.handle();
-        let snap0 = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
+        let snap0 = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(128);
         let telemetry = Arc::new(Telemetry::new());
         let mut engine = AudioEngine::new(sr, snap0, cmd_rx, telemetry);
@@ -512,7 +524,7 @@ mod tests {
 
         // Push 100 snapshot swaps + Play in one burst; unbounded intrusive GC accepts all without stalling.
         for _ in 0..100 {
-            let s = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, sr));
+            let s = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
             cmd_tx.push(EngineCommand::SwapSnapshot(s)).unwrap();
         }
         cmd_tx.push(EngineCommand::Play).unwrap();

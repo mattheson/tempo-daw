@@ -10,6 +10,7 @@ use crate::viewport::{GridLevels, Viewport};
 /// Timeline canvas: track lanes, adaptive beat grid, interactive clip editing, and pan/zoom.
 pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a {
     let project = app.project();
+    let assets = app.assets();
     let vp = &app.viewport;
     let selected_clip = app.selected_clip;
     let active_drag_clip = app.clip_drag().map(|d| d.clip_id);
@@ -55,6 +56,7 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                         track,
                         rect,
                         project,
+                        assets,
                         vp,
                         false,
                         active_drag_clip,
@@ -73,6 +75,7 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                             track,
                             rect,
                             project,
+                            assets,
                             vp,
                             true,
                             active_drag_clip,

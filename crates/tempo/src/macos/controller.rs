@@ -141,8 +141,9 @@ impl Controller {
         self.state.sync_from_audio();
         let outcome = {
             let project = self.state.project();
+            let assets = self.state.assets();
             self.gpu
-                .retain_waveform_assets(|id| project.asset(id).is_some());
+                .retain_waveform_assets(|id| project.references_asset(id) && assets.get(id).is_some());
             let scale = self.gpu.scale_factor();
             let mut root = build_arrangement_ui(&self.state, scale);
             self.gpu

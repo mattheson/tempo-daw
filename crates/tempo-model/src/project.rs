@@ -20,6 +20,89 @@ pub struct ClipId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AudioAssetId(pub u64);
 
+/// Lifecycle state of an audio asset in `AssetStore`.
+#[derive(Clone, Debug)]
+pub enum AudioAssetEntry {
+    Loading,
+    Ready(Arc<AudioData>),
+}
+
+/// Non-undoable media pool mapping monotonic `AudioAssetId`s to decoded or in-flight audio.
+/// Kept separate from `Project` so undo/redo snapshots stay pure document state and asset IDs
+/// never rewind or collide across history operations.
+#[derive(Debug)]
+pub struct AssetStore {
+    entries: HashMap<AudioAssetId, AudioAssetEntry>,
+    next_id: u64,
+}
+
+impl Default for AssetStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AssetStore {
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_id: 1,
+        }
+    }
+
+    fn alloc_id(&mut self) -> AudioAssetId {
+        let id = AudioAssetId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    pub fn register(&mut self, data: Arc<AudioData>) -> AudioAssetId {
+        let id = self.alloc_id();
+        self.entries.insert(id, AudioAssetEntry::Ready(data));
+        id
+    }
+
+    pub fn register_loading(&mut self) -> AudioAssetId {
+        let id = self.alloc_id();
+        self.entries.insert(id, AudioAssetEntry::Loading);
+        id
+    }
+
+    pub fn contains(&self, id: AudioAssetId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    pub fn get(&self, id: AudioAssetId) -> Option<&Arc<AudioData>> {
+        match self.entries.get(&id) {
+            Some(AudioAssetEntry::Ready(data)) => Some(data),
+            _ => None,
+        }
+    }
+
+    pub fn is_loading(&self, id: AudioAssetId) -> bool {
+        matches!(self.entries.get(&id), Some(AudioAssetEntry::Loading))
+    }
+
+    /// Transition an in-flight `Loading` entry to `Ready(data)`.
+    /// Returns `false` if `id` was already pruned or hydrated.
+    pub fn hydrate(&mut self, id: AudioAssetId, data: Arc<AudioData>) -> bool {
+        if !matches!(self.entries.get(&id), Some(AudioAssetEntry::Loading)) {
+            return false;
+        }
+        self.entries.insert(id, AudioAssetEntry::Ready(data));
+        true
+    }
+
+    pub fn remove(&mut self, id: AudioAssetId) -> bool {
+        self.entries.remove(&id).is_some()
+    }
+
+    /// Drop any assets not satisfying `keep` (e.g. unreferenced by both live project and undo history).
+    pub fn retain(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
+        self.entries.retain(|&id, _| keep(id));
+    }
+}
+
 /// 8-bit sRGB color stored in project data, independent of any GPU color type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorRgb {
@@ -123,7 +206,6 @@ pub struct Project {
     pub loop_region: LoopRegion,
     pub tracks: Vec<Track>,
     pub clips: Vec<AudioClip>,
-    pub assets: HashMap<AudioAssetId, Arc<AudioData>>,
     next_id: u64,
 }
 
@@ -138,13 +220,13 @@ impl Project {
             },
             tracks: Vec::new(),
             clips: Vec::new(),
-            assets: HashMap::new(),
             next_id: 1,
         }
     }
 
-    pub fn demo() -> Self {
+    pub fn demo() -> (Self, AssetStore) {
         let mut p = Self::empty(120.0);
+        let mut assets = AssetStore::new();
 
         let track_defs = [
             ("Kick",       ColorRgb::track_hue(25.0),  false, 0.78),
@@ -171,7 +253,7 @@ impl Project {
             .find_map(|path| AudioData::decode_file(path).ok())
             .map(|data| {
                 let dur_ticks = p.tempo.seconds_to_tick(data.duration_seconds());
-                let id = p.register_asset(Arc::new(data));
+                let id = assets.register(Arc::new(data));
                 (id, dur_ticks)
             });
 
@@ -222,7 +304,7 @@ impl Project {
             );
         }
 
-        p
+        (p, assets)
     }
 
     pub(crate) fn alloc_id(&mut self) -> u64 {
@@ -231,20 +313,48 @@ impl Project {
         id
     }
 
-    pub fn register_asset(&mut self, data: Arc<AudioData>) -> AudioAssetId {
-        let id = AudioAssetId(self.alloc_id());
-        self.assets.insert(id, data);
-        id
+    pub fn references_asset(&self, id: AudioAssetId) -> bool {
+        self.clips.iter().any(|c| c.asset_id == Some(id))
     }
 
-    pub fn asset(&self, id: AudioAssetId) -> Option<&Arc<AudioData>> {
-        self.assets.get(&id)
+    /// Adjust placeholder clips referencing `id` to `full_len` clamped to available free space
+    /// before the next clip on the same track (never overlaps or punches out neighbors).
+    pub fn expand_clips_to_free_space(&mut self, id: AudioAssetId, full_len: Tick) -> bool {
+        let full_len = full_len.max(MIN_CLIP_LENGTH);
+        let clip_spans: Vec<(ClipId, TrackId, Tick)> = self
+            .clips
+            .iter()
+            .map(|c| (c.id, c.track_id, c.start))
+            .collect();
+        let mut changed = false;
+        for clip in &mut self.clips {
+            if clip.asset_id != Some(id) {
+                continue;
+            }
+            let next_start = clip_spans
+                .iter()
+                .filter(|&&(cid, tid, start)| {
+                    cid != clip.id && tid == clip.track_id && start >= clip.end()
+                })
+                .map(|&(_, _, start)| start)
+                .min();
+            let max_free_len = next_start
+                .map(|ns| (ns - clip.start).max(clip.length))
+                .unwrap_or(Tick(i64::MAX));
+            let next_len = full_len.min(max_free_len).max(MIN_CLIP_LENGTH);
+            if next_len != clip.length {
+                clip.length = next_len;
+                changed = true;
+            }
+        }
+        changed
     }
 
-    /// Drop any registered assets no longer referenced by any clip in this project.
-    pub fn prune_unused_assets(&mut self) {
-        self.assets
-            .retain(|id, _| self.clips.iter().any(|c| c.asset_id == Some(*id)));
+    /// Remove any clips referencing `id` (used when a background decode fails after header probe).
+    pub fn remove_clips_for_asset(&mut self, id: AudioAssetId) -> bool {
+        let before = self.clips.len();
+        self.clips.retain(|c| c.asset_id != Some(id));
+        self.clips.len() != before
     }
 
     pub fn add_track(&mut self, name: impl Into<String>, color: ColorRgb, gain: f32, muted: bool) -> TrackId {
@@ -331,5 +441,68 @@ impl Project {
 
     pub fn any_solo(&self) -> bool {
         self.tracks.iter().any(|t| t.soloed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{Command, CommandOutcome};
+
+    fn dummy_audio(frames: usize, sample_rate: u32) -> Arc<AudioData> {
+        Arc::new(AudioData {
+            sample_rate,
+            channels: vec![vec![0.0; frames]; 2],
+            mono_mix: vec![0.0; frames],
+        })
+    }
+
+    #[test]
+    fn asset_store_hydrates_and_project_expands_only_into_free_space() {
+        let mut p = Project::empty(120.0);
+        let mut assets = AssetStore::new();
+        let t0 = p.add_track("Audio", ColorRgb::new(100, 180, 240), 0.8, false);
+        let neighbor = p.add_clip(t0, "neighbor", Tick::from_beats(6.0), Tick::from_beats(2.0));
+
+        let asset_id = assets.register_loading();
+        let CommandOutcome::CreatedClip(clip_id) = p.apply(
+            Command::AddAudioClip {
+                track_id: t0,
+                name: "vbr.mp3".to_string(),
+                asset_id,
+                start: Tick::ZERO,
+                length: Tick::from_beats(4.0),
+            },
+            &assets,
+        ) else {
+            panic!("expected CreatedClip");
+        };
+        assert!(assets.is_loading(asset_id));
+        assert!(assets.get(asset_id).is_none());
+
+        let audio = dummy_audio(48_000 * 5, 48_000); // 5s = 10 beats at 120 BPM
+        let full_len = p.tempo.seconds_to_tick(audio.duration_seconds());
+        assert!(assets.hydrate(asset_id, audio));
+        assert!(!assets.is_loading(asset_id));
+        assert!(assets.get(asset_id).is_some());
+
+        // Expands from 4 beats to 6 beats, stopping cleanly at `neighbor`.
+        assert!(p.expand_clips_to_free_space(asset_id, full_len));
+        assert_eq!(p.clip(clip_id).unwrap().length, Tick::from_beats(6.0));
+        assert_eq!(p.clip(neighbor).unwrap().start, Tick::from_beats(6.0));
+        assert_eq!(p.clip(neighbor).unwrap().length, Tick::from_beats(2.0));
+    }
+
+    #[test]
+    fn asset_store_ids_are_monotonic_and_retain_prunes_unreferenced() {
+        let mut assets = AssetStore::new();
+        let a1 = assets.register_loading();
+        let a2 = assets.register(dummy_audio(4800, 48_000));
+        assert_ne!(a1, a2);
+        assert!(assets.remove(a1));
+        assert!(!assets.hydrate(a1, dummy_audio(4800, 48_000)));
+        assets.retain(|id| id == a2);
+        assert!(!assets.contains(a1));
+        assert!(assets.contains(a2));
     }
 }

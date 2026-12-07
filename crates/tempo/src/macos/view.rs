@@ -38,7 +38,7 @@ define_class!(
     unsafe impl NSDraggingDestination for TempoView {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if pasteboard_has_file_url(sender) {
+            if pasteboard_has_single_file_url(sender) {
                 NSDragOperation::Copy
             } else {
                 NSDragOperation::None
@@ -47,7 +47,7 @@ define_class!(
 
         #[unsafe(method(draggingUpdated:))]
         fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if pasteboard_has_file_url(sender) {
+            if pasteboard_has_single_file_url(sender) {
                 let pos = self.convert_window_point(sender.draggingLocation());
                 self.ivars()
                     .controller
@@ -66,16 +66,15 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            let pos = self.convert_window_point(sender.draggingLocation());
-            let paths = pasteboard_file_paths(sender);
-            let mut ctrl = self.ivars().controller.borrow_mut();
-            let mut handled = false;
-            for path in paths {
-                if ctrl.on_drop_file(path, pos) {
-                    handled = true;
-                }
+            if let Some(path) = pasteboard_single_file_path(sender) {
+                let pos = self.convert_window_point(sender.draggingLocation());
+                self.ivars()
+                    .controller
+                    .borrow_mut()
+                    .on_drop_file(path, pos)
+            } else {
+                false
             }
-            handled
         }
     }
 
@@ -368,26 +367,27 @@ impl TempoView {
     }
 }
 
-fn pasteboard_has_file_url(sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-    let pb = sender.draggingPasteboard();
-    let types = NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]);
-    pb.availableTypeFromArray(&types).is_some()
-}
-
-fn pasteboard_file_paths(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBuf> {
+fn pasteboard_has_single_file_url(sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
     let pb = sender.draggingPasteboard();
     let Some(items) = pb.pasteboardItems() else {
-        return Vec::new();
+        return false;
     };
-    let mut paths = Vec::new();
-    for item in items {
-        if let Some(url_str) = item.stringForType(unsafe { NSPasteboardTypeFileURL }) {
-            if let Some(url) = NSURL::URLWithString(&url_str) {
-                if let Some(path) = url.path() {
-                    paths.push(PathBuf::from(path.to_string()));
-                }
-            }
-        }
+    if items.len() != 1 {
+        return false;
     }
-    paths
+    let item = items.objectAtIndex(0);
+    item.stringForType(unsafe { NSPasteboardTypeFileURL }).is_some()
+}
+
+fn pasteboard_single_file_path(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
+    let pb = sender.draggingPasteboard();
+    let items = pb.pasteboardItems()?;
+    if items.len() != 1 {
+        return None;
+    }
+    let item = items.objectAtIndex(0);
+    let url_str = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+    let url = NSURL::URLWithString(&url_str)?;
+    let path = url.path()?;
+    Some(PathBuf::from(path.to_string()))
 }

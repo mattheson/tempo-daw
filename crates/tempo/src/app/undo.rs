@@ -1,4 +1,4 @@
-use tempo_model::{ClipId, Project};
+use tempo_model::{AudioAssetId, ClipId, Project, Tick};
 
 const MAX_UNDO_HISTORY: usize = 100;
 
@@ -59,6 +59,45 @@ impl UndoHistory {
         let next = self.redo_stack.pop()?;
         self.undo_stack.push(capture());
         Some(next)
+    }
+
+    pub fn references_asset(&self, asset_id: AudioAssetId) -> bool {
+        self.undo_stack
+            .iter()
+            .chain(self.redo_stack.iter())
+            .chain(self.pending_gesture_entry.iter())
+            .any(|entry| entry.project.references_asset(asset_id))
+    }
+
+    /// Update placeholder clip length across stored snapshots when a headerless audio file's
+    /// true duration becomes known on decode completion.
+    pub fn expand_clips_to_free_space(&mut self, asset_id: AudioAssetId, full_len: Tick) {
+        for entry in self
+            .undo_stack
+            .iter_mut()
+            .chain(self.redo_stack.iter_mut())
+            .chain(self.pending_gesture_entry.iter_mut())
+        {
+            entry.project.expand_clips_to_free_space(asset_id, full_len);
+        }
+    }
+
+    /// Remove placeholder clips for an asset whose background decode failed after header probe.
+    pub fn remove_clips_for_asset(&mut self, asset_id: AudioAssetId) {
+        for entry in self
+            .undo_stack
+            .iter_mut()
+            .chain(self.redo_stack.iter_mut())
+            .chain(self.pending_gesture_entry.iter_mut())
+        {
+            if entry.project.remove_clips_for_asset(asset_id)
+                && entry
+                    .selected_clip
+                    .is_some_and(|cid| entry.project.clip(cid).is_none())
+            {
+                entry.selected_clip = None;
+            }
+        }
     }
 }
 

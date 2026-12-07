@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use tempo_model::{AudioData, Project, TrackId};
+use tempo_model::{AssetStore, AudioData, Project, TrackId};
 
 /// Pre-resolved track mix parameters for the audio thread, with a contiguous slice into `clips`.
 #[derive(Clone, Debug)]
@@ -36,7 +36,7 @@ pub struct ArrangementSnapshot {
 }
 
 impl ArrangementSnapshot {
-    pub fn from_project(project: &Project, engine_sample_rate: u32) -> Self {
+    pub fn from_project(project: &Project, assets: &AssetStore, engine_sample_rate: u32) -> Self {
         let any_solo = project.any_solo();
         let track_count = project.tracks.len();
         let mut per_track: Vec<Vec<SnapshotClip>> = vec![Vec::new(); track_count];
@@ -45,7 +45,7 @@ impl ArrangementSnapshot {
             let Some(asset_id) = clip.asset_id else {
                 continue;
             };
-            let Some(asset) = project.asset(asset_id) else {
+            let Some(asset) = assets.get(asset_id) else {
                 continue;
             };
             let Some(track_index) = project.track_index(clip.track_id) else {

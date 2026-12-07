@@ -6,19 +6,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use tempo_engine::BounceReport;
-use tempo_model::{AudioData, Tick, TrackId};
+use tempo_model::{AudioAssetId, AudioData};
 
 use crate::waveform::{GpuWaveformAsset, WaveformBuilder};
 
 /// Callback invoked by worker threads whenever a job pushes an event for the UI thread.
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
-
-/// Drop location captured on the UI thread when queuing a background audio import.
-#[derive(Clone, Copy, Debug)]
-pub struct ImportTarget {
-    pub track_id: TrackId,
-    pub start_tick: Tick,
-}
 
 /// Decoded PCM audio paired with an optional GPU waveform mipmap cache built on the worker thread.
 pub struct DecodedAudioAsset {
@@ -29,9 +22,10 @@ pub struct DecodedAudioAsset {
 /// Completion messages sent from background worker threads back to `AppState`.
 pub enum JobEvent {
     BounceFinished(Result<BounceReport, String>),
-    AudioImported {
+    AssetDecoded {
+        asset_id: AudioAssetId,
         name: String,
-        target: ImportTarget,
+        expand_unknown_duration: bool,
         result: Result<DecodedAudioAsset, String>,
     },
 }
@@ -182,7 +176,13 @@ impl JobRunner {
         });
     }
 
-    pub fn submit_audio_import(&mut self, path: PathBuf, name: String, target: ImportTarget) {
+    pub fn submit_asset_decode(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        asset_id: AudioAssetId,
+        expand_unknown_duration: bool,
+    ) {
         self.pending_imports += 1;
         let tx = self.tx.clone();
         let waker = Arc::clone(&self.waker);
@@ -200,9 +200,10 @@ impl JobRunner {
                 Err(_) => Err("audio import worker panicked".to_string()),
             };
             if tx
-                .send(JobEvent::AudioImported {
+                .send(JobEvent::AssetDecoded {
+                    asset_id,
                     name,
-                    target,
+                    expand_unknown_duration,
                     result,
                 })
                 .is_ok()
@@ -214,7 +215,7 @@ impl JobRunner {
 
     pub fn try_recv(&mut self) -> Option<JobEvent> {
         let event = self.rx.try_recv().ok()?;
-        if matches!(event, JobEvent::AudioImported { .. }) {
+        if matches!(event, JobEvent::AssetDecoded { .. }) {
             self.pending_imports = self.pending_imports.saturating_sub(1);
         }
         Some(event)
@@ -277,20 +278,25 @@ mod tests {
     #[test]
     fn failed_audio_import_clears_pending_count() {
         let mut runner = JobRunner::new();
-        runner.submit_audio_import(
+        runner.submit_asset_decode(
             PathBuf::from("/nonexistent/tempo-missing-test-audio.wav"),
             "missing.wav".to_string(),
-            ImportTarget {
-                track_id: TrackId(1),
-                start_tick: Tick::ZERO,
-            },
+            AudioAssetId(99),
+            false,
         );
         assert_eq!(runner.pending_imports(), 1);
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut received = false;
         while !received && Instant::now() < deadline {
-            if let Some(JobEvent::AudioImported { name, result, .. }) = runner.try_recv() {
+            if let Some(JobEvent::AssetDecoded {
+                asset_id,
+                name,
+                result,
+                ..
+            }) = runner.try_recv()
+            {
+                assert_eq!(asset_id, AudioAssetId(99));
                 assert_eq!(name, "missing.wav");
                 assert!(result.is_err());
                 received = true;

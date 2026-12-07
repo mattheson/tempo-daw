@@ -3,7 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use tempo_dsp::{StereoBuffer, MAX_BLOCK_SIZE};
-use tempo_model::{Project, Tick};
+use tempo_model::{AssetStore, Project, Tick};
 
 use crate::renderer::AudioRenderer;
 use crate::snapshot::ArrangementSnapshot;
@@ -163,6 +163,7 @@ fn temp_bounce_path(path: &Path) -> PathBuf {
 /// Convenience wrapper compiling `project` into an `ArrangementSnapshot` and bouncing `[start, end)`.
 pub fn bounce_project_to_wav(
     project: &Project,
+    assets: &AssetStore,
     sample_rate: u32,
     start: Tick,
     end: Tick,
@@ -170,7 +171,7 @@ pub fn bounce_project_to_wav(
 ) -> Result<BounceReport, String> {
     let start_sample = project.tempo.tick_to_samples(start, sample_rate);
     let end_sample = project.tempo.tick_to_samples(end, sample_rate);
-    let snapshot = ArrangementSnapshot::from_project(project, sample_rate);
+    let snapshot = ArrangementSnapshot::from_project(project, assets, sample_rate);
     bounce_snapshot_to_wav(&snapshot, start_sample, end_sample, path)
 }
 
@@ -221,6 +222,7 @@ mod tests {
     fn bounce_roundtrips_cleanly_through_wav_decoder() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
+        let mut assets = AssetStore::new();
         let track_id = project.add_track("Tone", ColorRgb::new(255, 255, 255), 0.8, false);
 
         // 440 Hz stereo sine wave for 0.25s (12,000 samples = 0.5 beats at 120 BPM).
@@ -233,7 +235,7 @@ mod tests {
             channels: vec![samples.clone(), samples.clone()],
             mono_mix: samples,
         });
-        let asset_id = project.register_asset(asset);
+        let asset_id = assets.register(asset);
         project.add_audio_clip(
             track_id,
             "tone.wav",
@@ -243,9 +245,15 @@ mod tests {
         );
 
         let out_path = std::env::temp_dir().join("tempo_bounce_test.wav");
-        let report =
-            bounce_project_to_wav(&project, sr, Tick::ZERO, Tick::from_beats(0.5), &out_path)
-                .expect("bounce should succeed");
+        let report = bounce_project_to_wav(
+            &project,
+            &assets,
+            sr,
+            Tick::ZERO,
+            Tick::from_beats(0.5),
+            &out_path,
+        )
+        .expect("bounce should succeed");
 
         assert_eq!(report.sample_rate, sr);
         assert_eq!(report.frames, frames as u64);
