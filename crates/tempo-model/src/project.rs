@@ -317,10 +317,15 @@ impl Project {
         self.clips.iter().any(|c| c.asset_id == Some(id))
     }
 
-    /// Adjust placeholder clips referencing `id` to `full_len` clamped to available free space
-    /// before the next clip on the same track (never overlaps or punches out neighbors).
-    pub fn expand_clips_to_free_space(&mut self, id: AudioAssetId, full_len: Tick) -> bool {
-        let full_len = full_len.max(MIN_CLIP_LENGTH);
+    /// Adjust placeholder clips referencing `id` to the decoded asset's remaining length from each
+    /// clip's `source_offset_samples`, clamped to available free space before the next clip on the
+    /// same track (never overlaps or punches out neighbors).
+    pub fn expand_clips_to_free_space(
+        &mut self,
+        id: AudioAssetId,
+        total_frames: u64,
+        sample_rate: u32,
+    ) -> bool {
         let clip_spans: Vec<(ClipId, TrackId, Tick)> = self
             .clips
             .iter()
@@ -331,6 +336,11 @@ impl Project {
             if clip.asset_id != Some(id) {
                 continue;
             }
+            let remaining_frames = total_frames.saturating_sub(clip.source_offset_samples);
+            let full_len = self
+                .tempo
+                .samples_to_tick(remaining_frames, sample_rate)
+                .max(MIN_CLIP_LENGTH);
             let next_start = clip_spans
                 .iter()
                 .filter(|&&(cid, tid, start)| {
@@ -481,16 +491,30 @@ mod tests {
         assert!(assets.get(asset_id).is_none());
 
         let audio = dummy_audio(48_000 * 5, 48_000); // 5s = 10 beats at 120 BPM
-        let full_len = p.tempo.seconds_to_tick(audio.duration_seconds());
+        let total_frames = audio.frame_count() as u64;
+        let sample_rate = audio.sample_rate;
         assert!(assets.hydrate(asset_id, audio));
         assert!(!assets.is_loading(asset_id));
         assert!(assets.get(asset_id).is_some());
 
         // Expands from 4 beats to 6 beats, stopping cleanly at `neighbor`.
-        assert!(p.expand_clips_to_free_space(asset_id, full_len));
+        assert!(p.expand_clips_to_free_space(asset_id, total_frames, sample_rate));
         assert_eq!(p.clip(clip_id).unwrap().length, Tick::from_beats(6.0));
         assert_eq!(p.clip(neighbor).unwrap().start, Tick::from_beats(6.0));
         assert_eq!(p.clip(neighbor).unwrap().length, Tick::from_beats(2.0));
+
+        // A clip whose `source_offset_samples` is 4 beats in (2s) only expands to the remaining 6 beats.
+        let offset_track = p.add_track("Offset", ColorRgb::new(0, 255, 0), 1.0, false);
+        let offset_clip = p.add_audio_clip(
+            offset_track,
+            "trimmed.ogg",
+            asset_id,
+            Tick::ZERO,
+            Tick::from_beats(2.0),
+        );
+        p.clip_mut(offset_clip).unwrap().source_offset_samples = 48_000 * 2; // 4 beats
+        assert!(p.expand_clips_to_free_space(asset_id, total_frames, sample_rate));
+        assert_eq!(p.clip(offset_clip).unwrap().length, Tick::from_beats(6.0));
     }
 
     #[test]

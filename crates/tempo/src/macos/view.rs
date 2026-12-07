@@ -11,8 +11,6 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSize, NSURL};
 use objc2_quartz_core::{CADisplayLink, CALayer, CALayerDelegate, CAMetalLayer, CATransaction};
 
-use crate::ui::Modifiers;
-
 use super::controller::{SharedController, TitlebarAction, modifiers_from_flags};
 
 pub(super) struct TempoViewIvars {
@@ -55,8 +53,7 @@ define_class!(
                 return NSDragOperation::None;
             }
             let pos = self.convert_window_point(sender.draggingLocation());
-            let mut ctrl = self.ivars().controller.borrow_mut();
-            ctrl.on_cursor_moved(pos, Modifiers::default());
+            let ctrl = self.ivars().controller.borrow();
             if ctrl.can_accept_drop_at(pos) {
                 NSDragOperation::Copy
             } else {

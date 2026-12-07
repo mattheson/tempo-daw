@@ -41,13 +41,14 @@ impl Smoother {
 
     #[inline]
     pub fn next(&mut self) -> f32 {
-        let diff = self.target - self.current;
+        // Compute in `f64` so extreme opposite-sign finite values cannot overflow `target - current` to `Inf`/`NaN`.
+        let diff = self.target as f64 - self.current as f64;
         if diff.abs() < 1e-6 {
             self.current = self.target;
         } else {
-            let next = self.current + diff * self.alpha;
+            let next = (self.current as f64 + diff * self.alpha as f64) as f32;
             // Snap once `diff * alpha` drops below half an `f32` ULP so `is_settled()` always converges.
-            self.current = if next == self.current {
+            self.current = if !next.is_finite() || next == self.current {
                 self.target
             } else {
                 next
@@ -107,6 +108,13 @@ mod tests {
         // Non-finite targets must be ignored without poisoning state.
         s.set_target(f32::NAN);
         assert!(s.next().is_finite());
+
+        // Extreme opposite-sign finite values must not overflow `target - current` into NaN.
+        let mut s_ext = Smoother::new(48_000.0, 5.0, -3.0e38);
+        s_ext.set_target(3.0e38);
+        for _ in 0..8 {
+            assert!(s_ext.next().is_finite());
+        }
     }
 
     #[test]

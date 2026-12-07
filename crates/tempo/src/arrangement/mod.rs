@@ -108,6 +108,7 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
             div()
                 .row()
                 .shrink()
+                .clip()
                 .align_items(Align::Center)
                 .child(
                     text(display_clip_name(&clip.name))

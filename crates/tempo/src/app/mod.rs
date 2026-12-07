@@ -453,16 +453,28 @@ impl AppState {
                         audio,
                         gpu_waveform,
                     }) => {
-                        let duration_secs = audio.duration_seconds();
+                        let total_frames = audio.frame_count() as u64;
+                        let sample_rate = audio.sample_rate;
                         if self.assets.hydrate(asset_id, audio) {
                             if expand_unknown_duration {
-                                let full_len = self.project.tempo.seconds_to_tick(duration_secs);
-                                self.project.expand_clips_to_free_space(asset_id, full_len);
-                                self.undo.expand_clips_to_free_space(asset_id, full_len);
+                                self.project.expand_clips_to_free_space(
+                                    asset_id,
+                                    total_frames,
+                                    sample_rate,
+                                );
+                                self.undo.expand_clips_to_free_space(
+                                    asset_id,
+                                    total_frames,
+                                    sample_rate,
+                                );
                                 if let Some(entry) =
                                     self.session.as_mut().and_then(|s| s.pre_edit.as_mut())
                                 {
-                                    entry.project.expand_clips_to_free_space(asset_id, full_len);
+                                    entry.project.expand_clips_to_free_space(
+                                        asset_id,
+                                        total_frames,
+                                        sample_rate,
+                                    );
                                 }
                             }
                             if let Some(gpu_asset) = gpu_waveform {

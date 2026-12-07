@@ -157,28 +157,6 @@ fn prepaint_clip_header(
             return;
         };
 
-        // Defer Alt-duplication until actual drag begins so accidental Alt-clicks don't duplicate.
-        if alt_duplicate_pending {
-            let orig_track = app.project().clip(drag.clip_id).map(|c| c.track_id);
-            if let Some(track_id) = orig_track {
-                if let CommandOutcome::CreatedClip(new_id) =
-                    app.apply_session_command(Command::DuplicateClip {
-                        clip_id: drag.clip_id,
-                        track_id,
-                        start: orig_start,
-                    })
-                {
-                    drag.clip_id = new_id;
-                    app.selected_clip = Some(new_id);
-                }
-            }
-            drag.kind = DragKind::Move {
-                orig_start,
-                alt_duplicate_pending: false,
-            };
-            app.update_clip_drag(drag);
-        }
-
         let delta_beats = app.viewport.x_to_beat(ev.x, timeline_origin_x) - drag.grab_beat;
         let bypass_snap = ev.modifiers.command();
         let target_start = app
@@ -193,6 +171,33 @@ fn prepaint_clip_header(
             return;
         };
         let target_track = app.project().tracks[row].id;
+
+        // Defer Alt-duplication until the pointer reaches a valid, distinct slot so accidental
+        // Alt-clicks, tiny snapped drags, or off-track drags never create a no-op duplicate.
+        if alt_duplicate_pending {
+            let Some(orig_track) = app.project().clip(drag.clip_id).map(|c| c.track_id) else {
+                return;
+            };
+            if target_track == orig_track && target_start == orig_start {
+                return;
+            }
+            if let CommandOutcome::CreatedClip(new_id) =
+                app.apply_session_command(Command::DuplicateClip {
+                    clip_id: drag.clip_id,
+                    track_id: target_track,
+                    start: target_start,
+                })
+            {
+                drag.clip_id = new_id;
+                app.selected_clip = Some(new_id);
+                drag.kind = DragKind::Move {
+                    orig_start,
+                    alt_duplicate_pending: false,
+                };
+                app.update_clip_drag(drag);
+            }
+            return;
+        }
 
         app.apply_session_command(Command::MoveClip {
             clip_id: drag.clip_id,

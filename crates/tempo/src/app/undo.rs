@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use tempo_model::{AudioAssetId, ClipId, Project, Tick};
+use tempo_model::{AudioAssetId, ClipId, Project};
 
 const MAX_UNDO_HISTORY: usize = 100;
 
@@ -124,7 +124,12 @@ impl UndoHistory {
 
     /// Update placeholder clip length across stored snapshots when a headerless audio file's
     /// true duration becomes known on decode completion.
-    pub fn expand_clips_to_free_space(&mut self, asset_id: AudioAssetId, full_len: Tick) {
+    pub fn expand_clips_to_free_space(
+        &mut self,
+        asset_id: AudioAssetId,
+        total_frames: u64,
+        sample_rate: u32,
+    ) {
         for entry in self
             .undo_stack
             .iter_mut()
@@ -135,7 +140,9 @@ impl UndoHistory {
                     .filter_map(|b| b.pre_edit.as_mut()),
             )
         {
-            entry.project.expand_clips_to_free_space(asset_id, full_len);
+            entry
+                .project
+                .expand_clips_to_free_space(asset_id, total_frames, sample_rate);
         }
     }
 
