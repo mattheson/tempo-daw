@@ -7,6 +7,9 @@ pub struct TransportCommand {
     pub playing: bool,
     pub seek_sample: u64,
     pub seek_gen: u64,
+    /// Monotonically incremented on each playback start so stale in-flight audible slices
+    /// from a previous pause/play cycle are ignored.
+    pub play_gen: u64,
     /// Tempo (BPM) used to compute `seek_sample`, allowing exact rescaling if a tempo change
     /// lands in the same audio block as a seek.
     pub seek_bpm: f64,

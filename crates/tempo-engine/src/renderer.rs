@@ -4,7 +4,7 @@ use tempo_dsp::{
 use tempo_model::TrackId;
 
 use crate::snapshot::{ArrangementSnapshot, SnapshotClip};
-use crate::telemetry::{MAX_METER_TRACKS, Telemetry, measure_stereo_block};
+use crate::telemetry::{AudibleSlice, MAX_METER_TRACKS, Telemetry, measure_stereo_block};
 use crate::transport::Transport;
 
 const GAIN_SMOOTH_MS: f32 = 5.0;
@@ -35,8 +35,17 @@ struct TrackMixBlock<'a> {
     pan_r: &'a [f32],
 }
 
+/// Audible timing metadata for a single realtime `render_block_timed` call.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockTiming {
+    pub block_start_ns: u64,
+    pub seek_gen: u64,
+    pub play_gen: u64,
+}
+
 /// Pure, zero-alloc, pull-based audio renderer shared by realtime playback, unit tests, and offline bounce.
 pub struct AudioRenderer {
+    sample_rate: u32,
     transport: Transport,
     /// Slots kept aligned 1:1 with `snapshot.tracks[0..active_slot_count]` by `sync_snapshot`.
     track_slots: Vec<TrackSmootherSlot>,
@@ -52,13 +61,12 @@ pub struct AudioRenderer {
     seek_xfade: Option<SeekCrossfade>,
     seek_xfade_frames: usize,
     clip_fade_frames: u64,
-    rendered_samples: u64,
-    has_wrapped_loop: bool,
 }
 
 impl AudioRenderer {
     pub fn new(sample_rate: u32, initial_snapshot: &ArrangementSnapshot) -> Self {
-        let sr = sample_rate.max(1) as f32;
+        let sample_rate = sample_rate.max(1);
+        let sr = sample_rate as f32;
         let empty_slot = TrackSmootherSlot {
             track_id: None,
             gain: Smoother::new(sr, GAIN_SMOOTH_MS, 0.0),
@@ -88,6 +96,7 @@ impl AudioRenderer {
         let clip_fade_frames = ((CLIP_FADE_MS * 0.001 * sr).round() as u64).max(1);
 
         Self {
+            sample_rate,
             transport,
             track_slots,
             scratch_slots,
@@ -102,21 +111,11 @@ impl AudioRenderer {
             seek_xfade: None,
             seek_xfade_frames,
             clip_fade_frames,
-            rendered_samples: 0,
-            has_wrapped_loop: false,
         }
     }
 
     pub fn playhead_samples(&self) -> u64 {
         self.transport.playhead_samples
-    }
-
-    pub fn rendered_samples(&self) -> u64 {
-        self.rendered_samples
-    }
-
-    pub fn has_wrapped_loop(&self) -> bool {
-        self.has_wrapped_loop
     }
 
     pub fn render_pos(&self) -> u64 {
@@ -141,10 +140,6 @@ impl AudioRenderer {
         let tail_active = !was_playing && self.play_fade.current() > 1e-5;
         self.transport.is_playing = true;
         self.transport.render_pos = self.transport.playhead_samples;
-        if !was_playing {
-            self.rendered_samples = 0;
-            self.has_wrapped_loop = false;
-        }
         self.play_fade.set_target(1.0);
         // Crossfade seamlessly if Play arrives before a Pause fade-out tail finishes.
         if tail_active && prev_pos != self.transport.render_pos {
@@ -160,18 +155,14 @@ impl AudioRenderer {
     pub fn seek(&mut self, sample: u64) {
         self.transport.playhead_samples = sample;
         self.transport.render_pos = sample;
-        self.rendered_samples = 0;
-        self.has_wrapped_loop = false;
     }
 
-    /// Rescale playhead and continuous playback counter when BPM changes live, preserving
-    /// musical position without resetting output-latency tracking.
+    /// Rescale playhead when BPM changes live, preserving musical position atomically.
     pub fn rescale_for_bpm(&mut self, old_bpm: f64, new_bpm: f64) {
         let ratio = old_bpm / new_bpm;
         let rescaled = (self.transport.playhead_samples as f64 * ratio).round() as u64;
         self.transport.playhead_samples = rescaled;
         self.transport.render_pos = rescaled;
-        self.rendered_samples = (self.rendered_samples as f64 * ratio).round() as u64;
     }
 
     /// Configure the renderer for linear offline bounce starting at `start_sample` at unity gain.
@@ -246,6 +237,30 @@ impl AudioRenderer {
         frames: usize,
         telemetry: Option<&Telemetry>,
     ) {
+        self.render_block_inner(snapshot, out, frames, telemetry, None);
+    }
+
+    /// Render up to `MAX_BLOCK_SIZE` planar stereo frames and record each monotonic playing slice
+    /// with its audible DAC presentation interval into `telemetry`.
+    pub(crate) fn render_block_timed(
+        &mut self,
+        snapshot: &ArrangementSnapshot,
+        out: &mut StereoBuffer,
+        frames: usize,
+        telemetry: Option<&Telemetry>,
+        timing: BlockTiming,
+    ) {
+        self.render_block_inner(snapshot, out, frames, telemetry, Some(timing));
+    }
+
+    fn render_block_inner(
+        &mut self,
+        snapshot: &ArrangementSnapshot,
+        out: &mut StereoBuffer,
+        frames: usize,
+        telemetry: Option<&Telemetry>,
+        timing: Option<BlockTiming>,
+    ) {
         let frames = frames.min(MAX_BLOCK_SIZE);
         out.clear(frames);
 
@@ -271,6 +286,7 @@ impl AudioRenderer {
             return;
         }
 
+        let sr = self.sample_rate as u128;
         let mut cur_pos = self.transport.render_pos;
         let mut out_offset = 0;
         while out_offset < frames {
@@ -285,10 +301,26 @@ impl AudioRenderer {
                 out,
                 telemetry,
             );
-            if slice.wrapped_loop {
-                if self.transport.is_playing {
-                    self.has_wrapped_loop = true;
+            if self.transport.is_playing && slice.frames > 0 {
+                if let (Some(tel), Some(t)) = (telemetry, timing) {
+                    let start_ns = t
+                        .block_start_ns
+                        .saturating_add(((out_offset as u128 * 1_000_000_000) / sr) as u64);
+                    let end_ns = t.block_start_ns.saturating_add(
+                        (((out_offset + slice.frames) as u128 * 1_000_000_000) / sr) as u64,
+                    );
+                    tel.push_audible_slice(AudibleSlice {
+                        start_ns,
+                        end_ns,
+                        start_sample: slice.start_sample,
+                        frames: slice.frames as u32,
+                        bpm: snapshot.bpm,
+                        seek_gen: t.seek_gen,
+                        play_gen: t.play_gen,
+                    });
                 }
+            }
+            if slice.wrapped_loop {
                 // Crossfade only clips already sounding before `loop_end` so clips starting
                 // right at `loop_end` never bleed into a silent loop region.
                 self.start_crossfade(
@@ -313,7 +345,6 @@ impl AudioRenderer {
         self.transport.render_pos = cur_pos;
         if self.transport.is_playing {
             self.transport.playhead_samples = cur_pos;
-            self.rendered_samples = self.rendered_samples.saturating_add(frames as u64);
         }
 
         let (out_l, out_r) = out.stereo_mut(frames);

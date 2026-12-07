@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tempo_dsp::StereoBuffer;
 
 use crate::control::EngineControlRx;
-use crate::renderer::AudioRenderer;
+use crate::renderer::{AudioRenderer, BlockTiming};
 use crate::telemetry::{Telemetry, TransportTelemetry};
 
 /// Realtime wrapper binding `AudioRenderer` to lock-free control and telemetry channels.
@@ -11,6 +11,7 @@ use crate::telemetry::{Telemetry, TransportTelemetry};
 pub struct AudioEngine {
     renderer: AudioRenderer,
     applied_seek_gen: u64,
+    applied_play_gen: u64,
 
     control: EngineControlRx,
     telemetry: Arc<Telemetry>,
@@ -26,6 +27,7 @@ impl AudioEngine {
         Self {
             renderer,
             applied_seek_gen: 0,
+            applied_play_gen: 0,
             control,
             telemetry,
         }
@@ -41,9 +43,8 @@ impl AudioEngine {
             playhead_samples: self.renderer.playhead_samples(),
             host_time_ns,
             applied_seek_gen: self.applied_seek_gen,
+            applied_play_gen: self.applied_play_gen,
             bpm: self.control.snapshot().bpm,
-            rendered_samples: self.renderer.rendered_samples(),
-            has_wrapped_loop: self.renderer.has_wrapped_loop(),
             is_playing: self.renderer.is_playing(),
         });
     }
@@ -82,8 +83,9 @@ impl AudioEngine {
         }
 
         if cmd.playing {
-            if !self.renderer.is_playing() {
+            if !self.renderer.is_playing() || cmd.play_gen != self.applied_play_gen {
                 self.renderer.play();
+                self.applied_play_gen = cmd.play_gen;
             }
         } else if self.renderer.is_playing() {
             self.renderer.pause();
@@ -106,6 +108,24 @@ impl AudioEngine {
         self.drain_control();
         self.renderer
             .render_block(self.control.snapshot(), out, frames, Some(&self.telemetry));
+    }
+
+    /// Render up to `MAX_BLOCK_SIZE` planar stereo frames and stamp each monotonic playing slice
+    /// with its audible DAC presentation time starting at `block_start_ns`.
+    pub fn process_timed(&mut self, out: &mut StereoBuffer, frames: usize, block_start_ns: u64) {
+        self.drain_control();
+        let timing = BlockTiming {
+            block_start_ns,
+            seek_gen: self.applied_seek_gen,
+            play_gen: self.applied_play_gen,
+        };
+        self.renderer.render_block_timed(
+            self.control.snapshot(),
+            out,
+            frames,
+            Some(&self.telemetry),
+            timing,
+        );
     }
 }
 
@@ -156,6 +176,7 @@ mod tests {
             seek_sample: 0,
             seek_gen: 1,
             seek_bpm: 120.0,
+            ..Default::default()
         });
         engine.process(&mut buf, 128);
         assert_eq!(engine.playhead_samples(), 0);
@@ -201,6 +222,7 @@ mod tests {
             seek_sample: 10_000,
             seek_gen: 1,
             seek_bpm: 120.0,
+            ..Default::default()
         });
         engine.process(&mut buf, 128);
 
@@ -434,6 +456,7 @@ mod tests {
             seek_sample: loop_end_sample - 64,
             seek_gen: 1,
             seek_bpm: 120.0,
+            ..Default::default()
         });
 
         let mut buf = StereoBuffer::new();
@@ -487,6 +510,7 @@ mod tests {
             seek_sample: loop_end_sample - 640,
             seek_gen: 1,
             seek_bpm: 120.0,
+            ..Default::default()
         });
         let mut buf = StereoBuffer::new();
         for _ in 0..4 {
@@ -500,6 +524,7 @@ mod tests {
             seek_sample: loop_end_sample - 640,
             seek_gen: 1,
             seek_bpm: 120.0,
+            ..Default::default()
         });
         let mut max_abs = 0.0f32;
         for _ in 0..16 {
@@ -561,6 +586,7 @@ mod tests {
             seek_sample: loud_sample,
             seek_gen: 1,
             seek_bpm: 120.0,
+            ..Default::default()
         });
 
         let mut max_abs = 0.0f32;
@@ -667,6 +693,7 @@ mod tests {
             seek_sample: seek_at_120,
             seek_gen: 1,
             seek_bpm: 120.0,
+            ..Default::default()
         });
         project.tempo.bpm = 240.0;
         tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, sr));

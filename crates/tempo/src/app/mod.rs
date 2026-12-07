@@ -650,7 +650,7 @@ impl AppState {
 
     fn stop_to_insert_marker(&mut self) {
         if let Some(audio) = self.audio.as_mut() {
-            let current = audio.playhead_tick(&self.project.tempo, &self.project.loop_region);
+            let current = audio.playhead_tick(&self.project.tempo);
             self.cursor.paused_playhead = current;
             audio.pause();
         }
@@ -687,8 +687,7 @@ impl AppState {
         };
 
         if audio.is_playing() {
-            self.cursor.playhead =
-                audio.playhead_tick(&self.project.tempo, &self.project.loop_region);
+            self.cursor.playhead = audio.playhead_tick(&self.project.tempo);
         }
 
         let telemetry = audio.telemetry();

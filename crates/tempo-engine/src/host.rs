@@ -5,7 +5,7 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{OutputCallbackInfo, SampleFormat, Stream, StreamConfig};
 use tempo_dsp::{MAX_BLOCK_SIZE, StereoBuffer};
-use tempo_model::{AssetStore, LoopRegion, Project, TempoMap, Tick};
+use tempo_model::{AssetStore, Project, TempoMap, Tick};
 
 use crate::control::{EngineControlTx, TransportCommand, engine_control};
 use crate::engine::AudioEngine;
@@ -113,9 +113,10 @@ impl AudioHost {
                 playing: false,
                 seek_sample: 0,
                 seek_gen: 0,
+                play_gen: 0,
                 seek_bpm: project.tempo.bpm,
             },
-            playhead: PlayheadEstimator::new(sample_rate, project.tempo.bpm),
+            playhead: PlayheadEstimator::new(sample_rate),
         })
     }
 
@@ -132,8 +133,12 @@ impl AudioHost {
     }
 
     pub fn play(&mut self) {
-        self.transport_cmd.playing = true;
-        self.control.publish_transport(self.transport_cmd);
+        if !self.transport_cmd.playing {
+            self.transport_cmd.playing = true;
+            self.transport_cmd.play_gen = self.transport_cmd.play_gen.wrapping_add(1);
+            self.playhead.on_play();
+            self.control.publish_transport(self.transport_cmd);
+        }
     }
 
     pub fn pause(&mut self) {
@@ -150,13 +155,15 @@ impl AudioHost {
         self.playhead.on_seek(sample, tempo.bpm);
     }
 
-    /// Latency-compensated interpolated playhead tick using triple-buffered audio telemetry and
-    /// CPAL's audible output presentation timestamp.
-    pub fn playhead_tick(&mut self, tempo: &TempoMap, loop_region: &LoopRegion) -> Tick {
+    /// Latency-compensated interpolated playhead tick derived from timestamped audible audio
+    /// slices and CPAL's output presentation clock.
+    pub fn playhead_tick(&mut self, tempo: &TempoMap) -> Tick {
+        let cmd = self.transport_cmd;
+        self.telemetry
+            .drain_audible_slices(|slice| self.playhead.ingest_slice(slice, cmd));
         let snap = self.telemetry.read_transport();
         let now_ns = self.start_instant.elapsed().as_nanos() as u64;
-        self.playhead
-            .estimate_tick(snap, now_ns, self.transport_cmd, tempo, loop_region)
+        self.playhead.estimate_tick(snap, now_ns, cmd, tempo)
     }
 
     /// Reclaim and drop any retired `ArrangementSnapshot` once the audio thread has swapped past it.
@@ -198,19 +205,21 @@ fn run_audio_callback<T: Copy>(
             .duration_since(&info.timestamp().callback)
             .map(|d| d.as_nanos().min(MAX_OUTPUT_LATENCY_NS as u128) as u64)
             .unwrap_or(0);
-        let total_frames = data.len() / out_channels;
-        let buffer_duration_ns =
-            ((total_frames as u128 * 1_000_000_000) / sample_rate.max(1) as u128) as u64;
+        let cb_audible_start_ns = cb_now_ns.saturating_add(output_latency_ns);
+        let sr = sample_rate.max(1) as u128;
 
+        let mut cb_frame_offset: u64 = 0;
         let chunk_samples = MAX_BLOCK_SIZE * out_channels;
         for chunk in data.chunks_mut(chunk_samples) {
             let frames = chunk.len() / out_channels;
-            engine.process(scratch, frames);
+            let chunk_start_ns = cb_audible_start_ns
+                .saturating_add(((cb_frame_offset as u128 * 1_000_000_000) / sr) as u64);
+            engine.process_timed(scratch, frames, chunk_start_ns);
             write_interleaved(scratch, frames, chunk, out_channels);
+            cb_frame_offset += frames as u64;
         }
-        let audible_end_ns = cb_now_ns
-            .saturating_add(output_latency_ns)
-            .saturating_add(buffer_duration_ns);
+        let audible_end_ns = cb_audible_start_ns
+            .saturating_add(((cb_frame_offset as u128 * 1_000_000_000) / sr) as u64);
         engine.publish_transport(audible_end_ns);
     }));
     if result.is_err() {
