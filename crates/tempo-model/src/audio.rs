@@ -102,7 +102,7 @@ impl AudioData {
             .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
             .ok_or_else(|| format!("no supported audio track in {}", path.display()))?;
 
-        let mut track_id = track.id;
+        let track_id = track.id;
         let mut sample_rate = track.codec_params.sample_rate.filter(|&r| r > 0);
         let mut decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
@@ -123,22 +123,9 @@ impl AudioData {
                     break;
                 }
                 Err(SymphoniaError::ResetRequired) => {
-                    // Chained containers (e.g. Ogg) expose a new track list and serial on reset.
-                    let Some(next_track) = format
-                        .tracks()
-                        .iter()
-                        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-                    else {
-                        break;
-                    };
-                    track_id = next_track.id;
-                    if sample_rate.is_none() {
-                        sample_rate = next_track.codec_params.sample_rate.filter(|&r| r > 0);
-                    }
-                    decoder = symphonia::default::get_codecs()
-                        .make(&next_track.codec_params, &DecoderOptions::default())
-                        .map_err(|e| format!("failed to reinitialize decoder: {e}"))?;
-                    continue;
+                    // Only decode the first logical stream of chained containers (e.g. chained Ogg)
+                    // so decoded PCM matches `probe_duration` and preserves a single rate/channel layout.
+                    break;
                 }
                 Err(e) => return Err(format!("packet read error: {e}")),
             };
