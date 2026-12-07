@@ -55,6 +55,7 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 - [ ] Track insert FX chains, buses/sends, and automatic Plugin Delay Compensation (PDC).
 - [ ] Built-in core effects in `tempo-dsp` (EQ/filter, delay, reverb, compressor) + ping-pong phosphor oscilloscope / vectorscope (Shader 3).
 - [ ] Disk read-ahead streaming thread for long stems/recordings.
+- [ ] Streaming chunked GPU waveform peak cache: reserve a reusable 64 MiB GPU staging buffer to compute and cache the persistent mipmap pyramid in chunks (supporting multi-hour stems and disk-cached `.peaks` files), uploading only the tiny visible raw-PCM window on demand when zoomed in to sample level (`< 32 spp`).
 
 ---
 

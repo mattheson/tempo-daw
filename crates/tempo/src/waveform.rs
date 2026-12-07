@@ -148,14 +148,26 @@ impl WaveformBuilder {
     }
 
     /// Upload Level-0 mono PCM and build its 5-level `(min, max, mean_sq, count)` mipmap pyramid on the GPU.
+    // TODO: Stream long stems through a reusable 64 MiB GPU staging buffer to build a persistent
+    // mipmap pyramid without keeping full Level-0 PCM resident in VRAM (upload only the visible
+    // raw-PCM window on demand when zoomed in below 32 spp).
     pub fn build(&self, data: &Arc<AudioData>) -> GpuWaveformAsset {
         let data_ptr = Arc::as_ptr(data) as usize;
-        let max_binding_bytes = self.device.limits().max_storage_buffer_binding_size as usize;
-        let max_pcm_samples = (max_binding_bytes / 4).max(1);
+        let limits = self.device.limits();
+        let max_bytes =
+            (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size) as usize;
+        let max_pcm_samples = (max_bytes / 4).max(1);
         let fallback_zero = [0.0f32];
         let pcm_slice: &[f32] = if data.mono_mix.is_empty() {
             &fallback_zero
         } else {
+            if data.mono_mix.len() > max_pcm_samples {
+                eprintln!(
+                    "waveform truncated at {} samples (GPU storage buffer limit); {} total samples",
+                    max_pcm_samples,
+                    data.mono_mix.len()
+                );
+            }
             &data.mono_mix[..data.mono_mix.len().min(max_pcm_samples)]
         };
         let pcm_len = pcm_slice.len() as u32;

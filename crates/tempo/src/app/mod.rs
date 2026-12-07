@@ -446,11 +446,11 @@ impl AppState {
                                     entry.project.expand_clips_to_free_space(asset_id, full_len);
                                 }
                             }
+                            if let Some(gpu_asset) = gpu_waveform {
+                                on_gpu_waveform(asset_id, gpu_asset);
+                            }
                             if self.project.references_asset(asset_id) {
                                 self.audio_dirty = true;
-                                if let Some(gpu_asset) = gpu_waveform {
-                                    on_gpu_waveform(asset_id, gpu_asset);
-                                }
                             }
                         }
                     }

@@ -140,10 +140,11 @@ impl Controller {
         self.state.flush_audio_sync();
         self.state.sync_from_audio();
         let outcome = {
-            let project = self.state.project();
             let assets = self.state.assets();
+            // Align GPU waveform cache lifetime 1:1 with `AssetStore` so Undo/Redo of deleted
+            // stems stays instant instead of rebuilding mipmaps synchronously on the UI thread.
             self.gpu
-                .retain_waveform_assets(|id| project.references_asset(id) && assets.get(id).is_some());
+                .retain_waveform_assets(|id| assets.get(id).is_some());
             let scale = self.gpu.scale_factor();
             let mut root = build_arrangement_ui(&self.state, scale);
             self.gpu
