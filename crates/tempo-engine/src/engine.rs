@@ -35,13 +35,15 @@ impl AudioEngine {
         self.renderer.playhead_samples()
     }
 
-    /// Publish a consistent transport snapshot into the triple buffer with the caller's monotonic clock.
+    /// Publish a consistent transport snapshot into the triple buffer with the audible host clock time.
     pub fn publish_transport(&self, host_time_ns: u64) {
         self.telemetry.publish_transport(TransportTelemetry {
             playhead_samples: self.renderer.playhead_samples(),
             host_time_ns,
             applied_seek_gen: self.applied_seek_gen,
             bpm: self.control.snapshot().bpm,
+            rendered_samples: self.renderer.rendered_samples(),
+            has_wrapped_loop: self.renderer.has_wrapped_loop(),
             is_playing: self.renderer.is_playing(),
         });
     }
@@ -57,9 +59,7 @@ impl AudioEngine {
             let new_bpm = new_snap.bpm;
             if old_bpm > 0.0 && new_bpm > 0.0 && (old_bpm - new_bpm).abs() > 1e-6 {
                 // Preserve musical position atomically on the audio thread when BPM changes.
-                let rescaled =
-                    (self.renderer.playhead_samples() as f64 * (old_bpm / new_bpm)).round() as u64;
-                self.renderer.seek(rescaled);
+                self.renderer.rescale_for_bpm(old_bpm, new_bpm);
                 did_seek = true;
             }
             self.renderer.sync_snapshot(new_snap);

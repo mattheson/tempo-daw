@@ -2,6 +2,7 @@ pub mod bounce;
 pub mod control;
 pub mod engine;
 pub mod host;
+pub mod playhead;
 pub mod renderer;
 pub mod snapshot;
 pub mod telemetry;

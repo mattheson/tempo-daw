@@ -52,6 +52,8 @@ pub struct AudioRenderer {
     seek_xfade: Option<SeekCrossfade>,
     seek_xfade_frames: usize,
     clip_fade_frames: u64,
+    rendered_samples: u64,
+    has_wrapped_loop: bool,
 }
 
 impl AudioRenderer {
@@ -100,11 +102,21 @@ impl AudioRenderer {
             seek_xfade: None,
             seek_xfade_frames,
             clip_fade_frames,
+            rendered_samples: 0,
+            has_wrapped_loop: false,
         }
     }
 
     pub fn playhead_samples(&self) -> u64 {
         self.transport.playhead_samples
+    }
+
+    pub fn rendered_samples(&self) -> u64 {
+        self.rendered_samples
+    }
+
+    pub fn has_wrapped_loop(&self) -> bool {
+        self.has_wrapped_loop
     }
 
     pub fn render_pos(&self) -> u64 {
@@ -125,9 +137,14 @@ impl AudioRenderer {
 
     pub fn play(&mut self) {
         let prev_pos = self.transport.render_pos;
-        let tail_active = !self.transport.is_playing && self.play_fade.current() > 1e-5;
+        let was_playing = self.transport.is_playing;
+        let tail_active = !was_playing && self.play_fade.current() > 1e-5;
         self.transport.is_playing = true;
         self.transport.render_pos = self.transport.playhead_samples;
+        if !was_playing {
+            self.rendered_samples = 0;
+            self.has_wrapped_loop = false;
+        }
         self.play_fade.set_target(1.0);
         // Crossfade seamlessly if Play arrives before a Pause fade-out tail finishes.
         if tail_active && prev_pos != self.transport.render_pos {
@@ -143,6 +160,18 @@ impl AudioRenderer {
     pub fn seek(&mut self, sample: u64) {
         self.transport.playhead_samples = sample;
         self.transport.render_pos = sample;
+        self.rendered_samples = 0;
+        self.has_wrapped_loop = false;
+    }
+
+    /// Rescale playhead and continuous playback counter when BPM changes live, preserving
+    /// musical position without resetting output-latency tracking.
+    pub fn rescale_for_bpm(&mut self, old_bpm: f64, new_bpm: f64) {
+        let ratio = old_bpm / new_bpm;
+        let rescaled = (self.transport.playhead_samples as f64 * ratio).round() as u64;
+        self.transport.playhead_samples = rescaled;
+        self.transport.render_pos = rescaled;
+        self.rendered_samples = (self.rendered_samples as f64 * ratio).round() as u64;
     }
 
     /// Configure the renderer for linear offline bounce starting at `start_sample` at unity gain.
@@ -257,6 +286,9 @@ impl AudioRenderer {
                 telemetry,
             );
             if slice.wrapped_loop {
+                if self.transport.is_playing {
+                    self.has_wrapped_loop = true;
+                }
                 // Crossfade only clips already sounding before `loop_end` so clips starting
                 // right at `loop_end` never bleed into a silent loop region.
                 self.start_crossfade(
@@ -281,6 +313,7 @@ impl AudioRenderer {
         self.transport.render_pos = cur_pos;
         if self.transport.is_playing {
             self.transport.playhead_samples = cur_pos;
+            self.rendered_samples = self.rendered_samples.saturating_add(frames as u64);
         }
 
         let (out_l, out_r) = out.stereo_mut(frames);

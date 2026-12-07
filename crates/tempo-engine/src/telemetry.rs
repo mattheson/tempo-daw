@@ -9,11 +9,15 @@ const SLOT_MASK: u8 = 0b011;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TransportTelemetry {
     pub playhead_samples: u64,
-    /// Monotonic nanoseconds since `AudioHost` startup when `playhead_samples` was captured.
+    /// Monotonic nanoseconds since `AudioHost` startup when `playhead_samples` becomes audible at the DAC.
     pub host_time_ns: u64,
     pub applied_seek_gen: u64,
     /// Tempo (BPM) of the snapshot that produced `playhead_samples`.
     pub bpm: f64,
+    /// Continuous samples rendered since the last play/seek (caps backward latency compensation).
+    pub rendered_samples: u64,
+    /// True once playback has wrapped around `loop_end` since the last play/seek.
+    pub has_wrapped_loop: bool,
     pub is_playing: bool,
 }
 
@@ -23,6 +27,8 @@ struct TransportSlot {
     host_time_ns: AtomicU64,
     applied_seek_gen: AtomicU64,
     bpm_bits: AtomicU64,
+    rendered_samples: AtomicU64,
+    has_wrapped_loop: AtomicBool,
     is_playing: AtomicBool,
 }
 
@@ -36,6 +42,10 @@ impl TransportSlot {
             .store(value.applied_seek_gen, Ordering::Relaxed);
         self.bpm_bits
             .store(value.bpm.to_bits(), Ordering::Relaxed);
+        self.rendered_samples
+            .store(value.rendered_samples, Ordering::Relaxed);
+        self.has_wrapped_loop
+            .store(value.has_wrapped_loop, Ordering::Relaxed);
         self.is_playing
             .store(value.is_playing, Ordering::Relaxed);
     }
@@ -46,6 +56,8 @@ impl TransportSlot {
             host_time_ns: self.host_time_ns.load(Ordering::Relaxed),
             applied_seek_gen: self.applied_seek_gen.load(Ordering::Relaxed),
             bpm: f64::from_bits(self.bpm_bits.load(Ordering::Relaxed)),
+            rendered_samples: self.rendered_samples.load(Ordering::Relaxed),
+            has_wrapped_loop: self.has_wrapped_loop.load(Ordering::Relaxed),
             is_playing: self.is_playing.load(Ordering::Relaxed),
         }
     }
@@ -277,6 +289,8 @@ mod tests {
             host_time_ns: 10_000_000,
             applied_seek_gen: 1,
             bpm: 120.0,
+            rendered_samples: 1024,
+            has_wrapped_loop: false,
             is_playing: true,
         };
         let s2 = TransportTelemetry {
@@ -284,6 +298,8 @@ mod tests {
             host_time_ns: 20_000_000,
             applied_seek_gen: 2,
             bpm: 128.0,
+            rendered_samples: 2048,
+            has_wrapped_loop: true,
             is_playing: true,
         };
         tb.publish(s1);
