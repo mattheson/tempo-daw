@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use tempo_engine::AudioHost;
 use tempo_model::{
-    AssetStore, AudioData, AudioSync, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE,
-    MIN_CLIP_LENGTH, Project, Tick, TrackId,
+    AssetStore, AudioData, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH,
+    Project, Tick, TrackId,
 };
 
 use crate::jobs::{JobEvent, JobRunner, WakeFn};
@@ -275,12 +275,7 @@ impl AppState {
         let Some(session) = &self.session else {
             return CommandOutcome::NoOp;
         };
-        let effects = cmd.effects();
-        let pre_edit = if effects.undoable && session.pre_edit.is_none() {
-            Some(self.capture_undo_entry())
-        } else {
-            None
-        };
+        let pre_edit = session.pre_edit.is_none().then(|| self.capture_undo_entry());
 
         let outcome = self.project.apply(cmd, &self.assets);
         if outcome != CommandOutcome::NoOp {
@@ -289,7 +284,7 @@ impl AppState {
                     session.pre_edit.get_or_insert(entry);
                 }
             }
-            self.after_project_mutation(effects.audio_sync);
+            self.after_project_mutation();
         }
         outcome
     }
@@ -301,7 +296,7 @@ impl AppState {
         }
     }
 
-    fn after_project_mutation(&mut self, audio_sync: AudioSync) {
+    fn after_project_mutation(&mut self) {
         if self
             .selected_clip
             .is_some_and(|id| self.project.clip(id).is_none())
@@ -309,12 +304,7 @@ impl AppState {
             self.selected_clip = None;
         }
         self.prune_unreferenced_assets();
-        match audio_sync {
-            AudioSync::None => {}
-            AudioSync::Snapshot => {
-                self.audio_dirty = true;
-            }
-        }
+        self.audio_dirty = true;
     }
 
     /// Apply a standalone (non-session) `Command` and schedule audio engine synchronization.
@@ -338,19 +328,14 @@ impl AppState {
 
     fn apply_non_session(&mut self, cmd: Command, capture_undo: bool) -> CommandOutcome {
         debug_assert!(!self.is_in_session());
-        let effects = cmd.effects();
-        let pre_edit = if capture_undo && effects.undoable {
-            Some(self.capture_undo_entry())
-        } else {
-            None
-        };
+        let pre_edit = capture_undo.then(|| self.capture_undo_entry());
 
         let outcome = self.project.apply(cmd, &self.assets);
         if outcome != CommandOutcome::NoOp {
             if let Some(entry) = pre_edit {
                 self.undo.push(entry);
             }
-            self.after_project_mutation(effects.audio_sync);
+            self.after_project_mutation();
         }
         outcome
     }
@@ -1073,7 +1058,7 @@ mod tests {
         ));
         let snapshot =
             tempo_engine::ArrangementSnapshot::from_project(app.project(), app.assets(), 48_000);
-        tempo_engine::bounce_snapshot_to_wav(&snapshot, 0, 4800, &tmp_wav)
+        tempo_engine::bounce_snapshot_to_wav(&snapshot, 0, 4800, &tmp_wav, None)
             .expect("write test wav");
 
         let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1133,7 +1118,7 @@ mod tests {
         ));
         let snapshot =
             tempo_engine::ArrangementSnapshot::from_project(app.project(), app.assets(), 48_000);
-        tempo_engine::bounce_snapshot_to_wav(&snapshot, 0, 48_000, &tmp_wav)
+        tempo_engine::bounce_snapshot_to_wav(&snapshot, 0, 48_000, &tmp_wav, None)
             .expect("write test wav");
 
         // Drop at (track 0, Tick::ZERO), creating placeholder immediately.

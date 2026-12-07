@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tempo_dsp::{StereoBuffer, MAX_BLOCK_SIZE};
-use tempo_model::{AssetStore, Project, Tick};
+use tempo_model::{Project, Tick};
 
 use crate::renderer::AudioRenderer;
 use crate::snapshot::ArrangementSnapshot;
@@ -47,27 +47,17 @@ pub fn default_bounce_range(project: &Project) -> Option<(Tick, Tick)> {
 }
 
 /// Render `[start_sample, end_sample)` from a pre-compiled `ArrangementSnapshot` to a 24-bit stereo WAV file.
-/// Uses the exact same `AudioRenderer::render_block` loop as realtime playback.
+/// Uses the exact same `AudioRenderer::render_block` loop as realtime playback, cooperatively
+/// aborting and removing the staged `.tmp` file if `cancel` is provided and becomes `true`.
 pub fn bounce_snapshot_to_wav(
     snapshot: &ArrangementSnapshot,
     start_sample: u64,
     end_sample: u64,
     path: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<BounceReport, String> {
-    let never_cancel = AtomicBool::new(false);
-    bounce_snapshot_to_wav_cancellable(snapshot, start_sample, end_sample, path, &never_cancel)
-}
-
-/// Render `[start_sample, end_sample)` from a pre-compiled `ArrangementSnapshot` to a 24-bit stereo WAV file,
-/// cooperatively aborting and removing the staged `.tmp` file if `cancel` becomes `true`.
-pub fn bounce_snapshot_to_wav_cancellable(
-    snapshot: &ArrangementSnapshot,
-    start_sample: u64,
-    end_sample: u64,
-    path: &Path,
-    cancel: &AtomicBool,
-) -> Result<BounceReport, String> {
-    if cancel.load(Ordering::Acquire) {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
         return Err("bounce cancelled".to_string());
     }
     if end_sample <= start_sample {
@@ -112,7 +102,7 @@ pub fn bounce_snapshot_to_wav_cancellable(
     let mut pcm_chunk = [0u8; MAX_BLOCK_SIZE * 6];
 
     while remaining > 0 {
-        if cancel.load(Ordering::Acquire) {
+        if is_cancelled() {
             drop(writer);
             return Err("bounce cancelled".to_string());
         }
@@ -148,7 +138,7 @@ pub fn bounce_snapshot_to_wav_cancellable(
         .map_err(|e| format!("failed to flush WAV file: {e}"))?;
     drop(writer);
 
-    if cancel.load(Ordering::Acquire) {
+    if is_cancelled() {
         return Err("bounce cancelled".to_string());
     }
 
@@ -227,21 +217,6 @@ fn create_unique_temp_file(dest: &Path) -> Result<(File, TempFileGuard), String>
     ))
 }
 
-/// Convenience wrapper compiling `project` into an `ArrangementSnapshot` and bouncing `[start, end)`.
-pub fn bounce_project_to_wav(
-    project: &Project,
-    assets: &AssetStore,
-    sample_rate: u32,
-    start: Tick,
-    end: Tick,
-    path: &Path,
-) -> Result<BounceReport, String> {
-    let start_sample = project.tempo.tick_to_samples(start, sample_rate);
-    let end_sample = project.tempo.tick_to_samples(end, sample_rate);
-    let snapshot = ArrangementSnapshot::from_project(project, assets, sample_rate);
-    bounce_snapshot_to_wav(&snapshot, start_sample, end_sample, path)
-}
-
 #[inline]
 fn float_to_i24(sample: f32) -> i32 {
     const MAX_I24: f32 = 8_388_607.0; // 2^23 - 1
@@ -281,7 +256,7 @@ fn write_wav_header<W: Write>(
 mod tests {
     use std::sync::Arc;
 
-    use tempo_model::{AudioData, ColorRgb};
+    use tempo_model::{AssetStore, AudioData, ColorRgb};
 
     use super::*;
 
@@ -312,15 +287,10 @@ mod tests {
         );
 
         let out_path = std::env::temp_dir().join("tempo_bounce_test.wav");
-        let report = bounce_project_to_wav(
-            &project,
-            &assets,
-            sr,
-            Tick::ZERO,
-            Tick::from_beats(0.5),
-            &out_path,
-        )
-        .expect("bounce should succeed");
+        let snapshot = ArrangementSnapshot::from_project(&project, &assets, sr);
+        let end_sample = project.tempo.tick_to_samples(Tick::from_beats(0.5), sr);
+        let report = bounce_snapshot_to_wav(&snapshot, 0, end_sample, &out_path, None)
+            .expect("bounce should succeed");
 
         assert_eq!(report.sample_rate, sr);
         assert_eq!(report.frames, frames as u64);
@@ -369,7 +339,7 @@ mod tests {
             .map(|_| {
                 let s = Arc::clone(&snap);
                 let p = out_path.clone();
-                std::thread::spawn(move || bounce_snapshot_to_wav(&s, 0, frames as u64, &p))
+                std::thread::spawn(move || bounce_snapshot_to_wav(&s, 0, frames as u64, &p, None))
             })
             .collect();
         for h in handles {
@@ -410,7 +380,7 @@ mod tests {
 
         let snap = ArrangementSnapshot::from_project(&project, &assets, sr);
         let cancel = AtomicBool::new(true);
-        let err = bounce_snapshot_to_wav_cancellable(&snap, 0, frames as u64, &out_path, &cancel)
+        let err = bounce_snapshot_to_wav(&snap, 0, frames as u64, &out_path, Some(&cancel))
             .expect_err("pre-cancelled bounce should fail");
         assert!(err.contains("cancelled"));
         assert!(!out_path.exists());
@@ -423,12 +393,12 @@ mod tests {
         let snap_worker = Arc::clone(&snap);
         let out_worker = out_path.clone();
         let handle = std::thread::spawn(move || {
-            bounce_snapshot_to_wav_cancellable(
+            bounce_snapshot_to_wav(
                 &snap_worker,
                 0,
                 sr as u64 * 600,
                 &out_worker,
-                &cancel_worker,
+                Some(&cancel_worker),
             )
         });
         cancel.store(true, Ordering::Release);

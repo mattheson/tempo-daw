@@ -62,43 +62,6 @@ pub enum Command {
     DeleteClip(ClipId),
 }
 
-/// How applying a `Command` must be synchronized with the real-time audio engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AudioSync {
-    None,
-    Snapshot,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CommandEffects {
-    pub undoable: bool,
-    pub audio_sync: AudioSync,
-}
-
-impl Command {
-    pub fn effects(&self) -> CommandEffects {
-        match self {
-            Command::ToggleTrackMute(_)
-            | Command::ToggleTrackSolo(_)
-            | Command::SetTrackGain { .. }
-            | Command::SetTempo(_)
-            | Command::ToggleLoop
-            | Command::SetLoopRegion { .. }
-            | Command::AddAudioClip { .. }
-            | Command::MoveClip { .. }
-            | Command::TrimClipLeft { .. }
-            | Command::TrimClipRight { .. }
-            | Command::DuplicateClip { .. }
-            | Command::SplitClip { .. }
-            | Command::ResolveClipOverlaps(_)
-            | Command::DeleteClip(_) => CommandEffects {
-                undoable: true,
-                audio_sync: AudioSync::Snapshot,
-            },
-        }
-    }
-}
-
 /// Optional result returned when applying a `Command`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
@@ -107,15 +70,27 @@ pub enum CommandOutcome {
     NoOp,
 }
 
-/// Advance a clip's `source_offset_samples` by a signed quantized sample delta, clamping to `[0, eof]`.
-fn advance_source_offset(offset: u64, delta: i128, eof: u64) -> u64 {
-    (i128::from(offset) + delta).clamp(0, i128::from(eof)) as u64
-}
-
 fn asset_info(assets: &AssetStore, asset_id: Option<AudioAssetId>) -> Option<(u32, u64)> {
     assets
         .get(asset_id?)
         .map(|a| (a.sample_rate, a.frame_count() as u64))
+}
+
+/// Advance a clip's `source_offset_samples` across `[from, to]` in its asset's native sample rate,
+/// clamping to `[0, eof]`.
+fn shifted_source_offset(
+    tempo: &crate::time::TempoMap,
+    assets: &AssetStore,
+    asset_id: Option<AudioAssetId>,
+    base_offset: u64,
+    from: Tick,
+    to: Tick,
+) -> u64 {
+    let info = asset_info(assets, asset_id);
+    let sample_rate = info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
+    let delta = tempo.samples_between_ticks(from, to, sample_rate);
+    let eof = info.map(|(_, total)| total).unwrap_or(u64::MAX);
+    (i128::from(base_offset) + delta).clamp(0, i128::from(eof)) as u64
 }
 
 impl Project {
@@ -261,9 +236,14 @@ impl Project {
                     max_start
                 };
                 let clamped_start = new_start.max(min_start).min(max_start.max(min_start));
-                let delta_samples = tempo.samples_between_ticks(base_start, clamped_start, sample_rate);
-                let eof = asset_info.map(|(_, total)| total).unwrap_or(u64::MAX);
-                let next_offset = advance_source_offset(base_offset, delta_samples, eof);
+                let next_offset = shifted_source_offset(
+                    &tempo,
+                    assets,
+                    clip.asset_id,
+                    base_offset,
+                    base_start,
+                    clamped_start,
+                );
                 let next_length = end - clamped_start;
 
                 if clamped_start == clip.start
@@ -336,11 +316,14 @@ impl Project {
                     return CommandOutcome::NoOp;
                 }
 
-                let asset_info = asset_info(assets, src.asset_id);
-                let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
-                let delta_samples = self.tempo.samples_between_ticks(src.start, split_at, sample_rate);
-                let eof = asset_info.map(|(_, total)| total).unwrap_or(u64::MAX);
-                let right_offset = advance_source_offset(src.source_offset_samples, delta_samples, eof);
+                let right_offset = shifted_source_offset(
+                    &self.tempo,
+                    assets,
+                    src.asset_id,
+                    src.source_offset_samples,
+                    src.start,
+                    split_at,
+                );
 
                 let right_id = ClipId(self.alloc_id());
                 if let Some(left) = self.clip_mut(clip_id) {
@@ -413,11 +396,14 @@ impl Project {
             let keep_right = right_len >= MIN_CLIP_LENGTH;
 
             let right_offset = if keep_right {
-                let info = asset_info(assets, clip.asset_id);
-                let sample_rate = info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
-                let delta_samples = tempo.samples_between_ticks(c_start, w_end, sample_rate);
-                let eof = info.map(|(_, total)| total).unwrap_or(u64::MAX);
-                advance_source_offset(clip.source_offset_samples, delta_samples, eof)
+                shifted_source_offset(
+                    &tempo,
+                    assets,
+                    clip.asset_id,
+                    clip.source_offset_samples,
+                    c_start,
+                    w_end,
+                )
             } else {
                 0
             };

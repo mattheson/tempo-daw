@@ -2,8 +2,7 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tempo_engine::{
-    ArrangementSnapshot, BounceReport, bounce_snapshot_to_wav_cancellable, default_bounce_range,
-    linear_to_db,
+    ArrangementSnapshot, BounceReport, bounce_snapshot_to_wav, default_bounce_range, linear_to_db,
 };
 use tempo_model::{AssetStore, Project};
 
@@ -63,7 +62,7 @@ impl BounceJob {
         let out_path = PathBuf::from("exports").join(format!("tempo-bounce-{ts_ms}-{seq}.wav"));
 
         if let Err(err) = jobs.submit_bounce(move |cancel| {
-            bounce_snapshot_to_wav_cancellable(&snapshot, start_sample, end_sample, &out_path, cancel)
+            bounce_snapshot_to_wav(&snapshot, start_sample, end_sample, &out_path, Some(cancel))
         }) {
             eprintln!("bounce failed to start: {err}");
             self.status = BounceStatus::Failed { at: Instant::now() };
