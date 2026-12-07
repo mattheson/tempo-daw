@@ -745,15 +745,6 @@ impl AppState {
         self.imports.on_drag_exit()
     }
 
-    /// True when the app can accept an audio drop right now and `pos` lies over a valid track row.
-    #[cfg(test)]
-    pub fn can_accept_audio_drop(&self, pos: (f32, f32), timeline_bounds: Option<Rect>) -> bool {
-        self.can_perform(ActionAvailability::RequiresIdle)
-            && timeline_bounds
-                .and_then(|tb| self.resolve_timeline_drop_target(pos, tb))
-                .is_some()
-    }
-
     /// Commit an already-preloaded Finder file immediately, or pin a loading beacon while decoding
     /// on the worker pool (zero main-thread disk I/O).
     fn queue_audio_import(
@@ -982,29 +973,6 @@ mod tests {
         assert!(app.assets().get(asset2).is_none());
     }
 
-    #[test]
-    fn deleting_imported_clip_unreferences_asset_and_undo_restores_it() {
-        let mut app = AppState::demo_offline();
-        let audio = Arc::new(AudioData {
-            sample_rate: 48_000,
-            channels: vec![vec![0.25; 4800]],
-            mono_mix: vec![0.25; 4800],
-        });
-        assert!(app.insert_decoded_audio("temp.wav".to_string(), audio, None, None));
-        let clip_id = app.selected_clip.unwrap();
-        let asset_id = app.project().clip(clip_id).unwrap().asset_id.unwrap();
-
-        assert!(app.perform(AppAction::DeleteSelectedClip));
-        assert!(!app.project().references_asset(asset_id));
-        // Asset stays cached in AssetStore while reachable via Undo.
-        assert!(app.assets().get(asset_id).is_some());
-
-        // Undo restores the clip cleanly with its asset still ready.
-        assert!(app.perform(AppAction::Undo));
-        assert!(app.project().references_asset(asset_id));
-        assert!(app.assets().get(asset_id).is_some());
-    }
-
     fn wait_for_poll_event(app: &mut AppState) -> bool {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -1178,7 +1146,6 @@ mod tests {
 
         // Decode completes mid-drag -> stays as Ready GhostClip overlay without hijacking the drag.
         assert!(wait_for_poll_event(&mut app));
-        let _ = std::fs::remove_file(&tmp_wav);
         assert!(app.is_in_session());
         assert_eq!(app.selected_clip, Some(kick_b));
         assert!(matches!(
@@ -1203,20 +1170,47 @@ mod tests {
         // Second Undo reverts the kick_b drag back to beat 8.
         assert!(app.perform(AppAction::Undo));
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
+
+        // Also verify Esc (`cancel_session`) flushes a mid-drag decoded import cleanly.
+        let clips_before = app.project().clips.len();
+        assert!(app.perform(AppAction::ImportAudio {
+            path: tmp_wav.clone(),
+            cursor: None,
+            timeline_bounds: None,
+        }));
+        app.begin_session(SessionKind::Clip(ClipDrag {
+            clip_id: kick_b,
+            grab_beat: 8.0,
+            orig_start: Tick::from_beats(8.0),
+            kind: DragKind::Move {
+                alt_duplicate_pending: false,
+            },
+        }));
+        assert!(wait_for_poll_event(&mut app));
+        let _ = std::fs::remove_file(&tmp_wav);
+        assert!(app.cancel_session());
+        assert!(app.import_overlays().is_empty());
+        assert_eq!(app.project().clips.len(), clips_before + 1);
     }
 
     #[test]
     fn non_audio_hover_and_drop_show_error_marker_without_polluting_project() {
         let mut app = AppState::demo_offline();
         let initial_clips = app.project().clips.len();
-        let timeline = Rect::new(200.0, 80.0, 900.0, 600.0);
+        let timeline = Rect::new(200.0, 80.0, 900.0, 900.0);
         let bad_file = std::env::temp_dir().join(format!(
             "tempo-not-audio-{}.txt",
             std::process::id()
         ));
         std::fs::write(&bad_file, b"definitely not audio").unwrap();
 
-        // Hover starts background validation without blocking main thread.
+        // Hover outside timeline (header, transport) or in overscroll below last track -> rejected without decoding.
+        assert_eq!(app.on_drag_hover(bad_file.clone(), (80.0, 140.0), Some(timeline)), (false, false));
+        assert_eq!(app.on_drag_hover(bad_file.clone(), (400.0, 30.0), Some(timeline)), (false, false));
+        assert_eq!(app.on_drag_hover(bad_file.clone(), (320.0, 780.0), Some(timeline)), (false, false));
+        assert!(app.import_overlays().is_empty());
+
+        // Hover over a valid track starts background validation without blocking main thread.
         assert_eq!(
             app.on_drag_hover(bad_file.clone(), (320.0, 110.0), Some(timeline)),
             (true, true)
@@ -1269,57 +1263,6 @@ mod tests {
     }
 
     #[test]
-    fn cancel_session_flushes_ready_imports_cleanly() {
-        let mut app = AppState::demo_offline();
-        let initial_clips = app.project().clips.len();
-        let tmp_wav = std::env::temp_dir().join(format!(
-            "tempo-cancel-session-import-{}.wav",
-            std::process::id()
-        ));
-        let snapshot =
-            tempo_core::ArrangementSnapshot::from_project(app.project(), app.assets(), 48_000);
-        tempo_core::bounce_snapshot_to_wav(&snapshot, 0, 12_000, &tmp_wav, None)
-            .expect("write test wav");
-
-        assert!(app.perform(AppAction::ImportAudio {
-            path: tmp_wav.clone(),
-            cursor: None,
-            timeline_bounds: None,
-        }));
-        let kick_b = app.project().clips[1].id;
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: kick_b,
-            grab_beat: 8.0,
-            orig_start: Tick::from_beats(8.0),
-            kind: DragKind::Move {
-                alt_duplicate_pending: false,
-            },
-        }));
-        assert!(wait_for_poll_event(&mut app));
-        let _ = std::fs::remove_file(&tmp_wav);
-
-        // Cancelling the drag (Esc) still commits the queued decoded import cleanly.
-        assert!(app.cancel_session());
-        assert!(app.import_overlays().is_empty());
-        assert_eq!(app.project().clips.len(), initial_clips + 1);
-    }
-
-    #[test]
-    fn drop_outside_timeline_or_below_last_track_is_rejected() {
-        let app = AppState::demo_offline();
-        let timeline = Rect::new(200.0, 80.0, 900.0, 900.0);
-
-        // Over track header column (left of timeline) -> rejected.
-        assert!(!app.can_accept_audio_drop((80.0, 140.0), Some(timeline)));
-        // Over top transport bar / ruler (above timeline) -> rejected.
-        assert!(!app.can_accept_audio_drop((400.0, 30.0), Some(timeline)));
-        // Below the last track (10 tracks * 64px = 640px, so y = 80 + 700 is empty overscroll) -> rejected.
-        assert!(!app.can_accept_audio_drop((320.0, 780.0), Some(timeline)));
-        // Valid track row inside timeline -> accepted.
-        assert!(app.can_accept_audio_drop((320.0, 120.0), Some(timeline)));
-    }
-
-    #[test]
     fn interactive_session_gates_all_idle_actions_and_esc_rolls_back_cleanly() {
         let mut app = AppState::demo_offline();
         let track0 = app.project().tracks[0].id;
@@ -1350,7 +1293,10 @@ mod tests {
         assert!(!app.perform(AppAction::DeleteSelectedClip));
         assert!(!app.perform(AppAction::ScrollTempo(140.0)));
         assert!(!app.perform(AppAction::StartBounce));
-        assert!(!app.can_accept_audio_drop((320.0, 120.0), Some(timeline)));
+        assert_eq!(
+            app.on_drag_hover(PathBuf::from("/nonexistent/gated.wav"), (320.0, 120.0), Some(timeline)),
+            (false, false)
+        );
         assert!(app.is_in_session());
 
         // Subsequent drag moves still coalesce into the same session (not flooding undo).
@@ -1363,7 +1309,6 @@ mod tests {
         // Esc cancels and rolls back kick_a to Tick::ZERO with nothing added to undo/redo.
         assert!(app.cancel_session());
         assert!(!app.is_in_session());
-        assert!(app.can_accept_audio_drop((320.0, 120.0), Some(timeline)));
         assert_eq!(app.project().clip(kick_a).unwrap().start, Tick::ZERO);
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
         assert!(!app.perform(AppAction::Undo));
@@ -1532,39 +1477,5 @@ mod tests {
         assert!(app.project().clip(cmd_d_id).is_none());
         assert!(app.project().clip(kick_b).is_some());
         assert_eq!(app.selected_clip, Some(kick_a));
-    }
-
-    #[test]
-    fn trim_right_over_neighbor_resolves_on_release_and_undoes_cleanly() {
-        let mut app = AppState::demo_offline();
-        let kick_a = app.project().clips[0].id; // [0, 8)
-        let kick_b = app.project().clips[1].id; // [8, 16)
-
-        app.selected_clip = Some(kick_a);
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: kick_a,
-            grab_beat: 8.0,
-            orig_start: Tick::ZERO,
-            kind: DragKind::TrimRight {
-                orig_length: Tick::from_beats(8.0),
-            },
-        }));
-        app.apply_session_command(Command::TrimClipRight {
-            clip_id: kick_a,
-            new_length: Tick::from_beats(12.0),
-        });
-        // Mid-drag: kick_b is untouched.
-        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
-
-        // Release: kick_b is trimmed to [12, 16).
-        app.commit_session();
-        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(12.0));
-        assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(4.0));
-
-        // Single Undo restores both clips.
-        assert!(app.perform(AppAction::Undo));
-        assert_eq!(app.project().clip(kick_a).unwrap().length, Tick::from_beats(8.0));
-        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
-        assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
     }
 }

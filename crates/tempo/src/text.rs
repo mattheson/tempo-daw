@@ -611,23 +611,24 @@ mod tests {
     }
 
     #[test]
-    fn fit_text_with_ellipsis_guards_non_finite_and_non_positive_inputs() {
+    fn fit_text_with_ellipsis_truncates_cleanly_and_guards_invalid_inputs() {
         let fonts = FontSystem::new();
+        for (max_w, scale) in [(f32::NAN, 2.0), (f32::INFINITY, 2.0), (100.0, f32::NAN), (0.0, 2.0)] {
+            assert_eq!(
+                fonts.fit_text_with_ellipsis("Clip", max_w, 12.0, FontFace::UiRegular, scale),
+                ""
+            );
+        }
+
+        let long = "Splice_128bpm_Fm_Analog_Synth_Arp_Wet_Final_Master_v3_SuperLongExportName_2026";
+        let fitted = fonts.fit_text_with_ellipsis(long, 200.0, 10.5, FontFace::MonoRegular, 2.0);
+        assert!(fitted.ends_with('…'));
+        let (fitted_w, _) = fonts.measure_text(&fitted, 10.5, FontFace::MonoRegular, 2.0);
+        assert!(fitted_w <= 200.5, "fitted width {fitted_w} exceeded 200px");
+
         assert_eq!(
-            fonts.fit_text_with_ellipsis("Clip", f32::NAN, 12.0, FontFace::UiRegular, 2.0),
-            ""
-        );
-        assert_eq!(
-            fonts.fit_text_with_ellipsis("Clip", f32::INFINITY, 12.0, FontFace::UiRegular, 2.0),
-            ""
-        );
-        assert_eq!(
-            fonts.fit_text_with_ellipsis("Clip", 100.0, 12.0, FontFace::UiRegular, f32::NAN),
-            ""
-        );
-        assert_eq!(
-            fonts.fit_text_with_ellipsis("Clip", 0.0, 12.0, FontFace::UiRegular, 2.0),
-            ""
+            fonts.fit_text_with_ellipsis("kick_a", 200.0, 10.5, FontFace::MonoRegular, 2.0),
+            "kick_a"
         );
     }
 }

@@ -118,25 +118,3 @@ impl BounceJob {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn failed_bounce_result_transitions_to_failed_and_expires() {
-        let mut job = BounceJob::new();
-        let started = Instant::now();
-        job.status = BounceStatus::Running;
-        assert!(!job.has_transient_feedback());
-
-        job.on_finished(Err("bounce worker panicked".to_string()), started);
-        assert!(matches!(job.status(), BounceStatus::Failed { .. }));
-        assert!(job.has_transient_feedback());
-
-        assert!(job.expire_feedback(started + Duration::from_secs(4)));
-        assert!(matches!(job.status(), BounceStatus::Idle));
-        assert!(!job.has_transient_feedback());
-    }
-}

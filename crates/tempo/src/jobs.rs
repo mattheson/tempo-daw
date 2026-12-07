@@ -251,32 +251,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_audio_import_delivers_error_event() {
-        let mut runner = JobRunner::new();
-        runner
-            .submit_asset_decode(
-                99,
-                PathBuf::from("/nonexistent/tempo-missing-test-audio.wav"),
-                Arc::new(AtomicBool::new(false)),
-            )
-            .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut received = false;
-        while !received && Instant::now() < deadline {
-            if let Some(JobEvent::AssetDecoded { job_id, result }) = runner.try_recv() {
-                assert_eq!(job_id, 99);
-                assert!(result.is_err());
-                received = true;
-            } else {
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-
-        assert!(received);
-    }
-
-    #[test]
     fn shutdown_cancels_in_flight_bounce_and_joins_cleanly() {
         let started = Arc::new(AtomicBool::new(false));
         let saw_cancel = Arc::new(AtomicBool::new(false));

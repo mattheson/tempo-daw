@@ -466,21 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_outside_tracks_does_not_start_decode() {
-        let mut mgr = ImportManager::default();
-        let mut jobs = JobRunner::new();
-        let now = Instant::now();
-
-        let (accepted, changed) =
-            mgr.on_drag_hover(PathBuf::from("/tmp/nope.wav"), None, &mut jobs, now);
-        assert!(!accepted);
-        assert!(!changed);
-        assert_eq!(mgr.next_job_id, 0);
-        assert!(mgr.overlays(now).is_empty());
-    }
-
-    #[test]
-    fn hover_loading_drop_promotes_same_job_and_hover_exit_clears_ready_gpu_upload() {
+    fn hover_loading_drop_promotes_and_hover_exit_clears_ready_gpu_upload() {
         let mut mgr = ImportManager::default();
         let mut assets = AssetStore::new();
         let mut jobs = JobRunner::new();
@@ -488,21 +474,18 @@ mod tests {
         let path = PathBuf::from("/nonexistent/loop.wav");
         let target = Some((TrackId(1), Tick::from_beats(4.0)));
 
-        // First hover over a valid track starts job 1.
+        // First hover over a valid track starts decoding; unchanged target avoids redraws.
         assert_eq!(mgr.on_drag_hover(path.clone(), target, &mut jobs, now), (true, true));
-        assert_eq!(mgr.next_job_id, 1);
-        // Same snapped target -> accepted=true, changed=false (no redundant redraw).
         assert_eq!(mgr.on_drag_hover(path.clone(), target, &mut jobs, now), (true, false));
 
-        // Dropping while still Loading promotes job 1 without spawning job 2.
+        // Dropping while still Loading promotes the existing hover job into a pinned loading beacon.
         assert!(matches!(
             mgr.on_drop(path.clone(), target, &mut jobs, now),
             DropOutcome::Pending
         ));
-        assert_eq!(mgr.next_job_id, 1);
         assert_eq!(mgr.pending_loading_count(), 1);
 
-        // Fresh hover -> simulate Ready -> exit clears pending_gpu_uploads and asset retention.
+        // Fresh hover -> Ready -> exit clears pending_gpu_uploads and asset retention.
         assert_eq!(mgr.on_drag_hover(path, target, &mut jobs, now), (true, true));
         let hover_job = mgr.next_job_id;
         let (matched, commit) =

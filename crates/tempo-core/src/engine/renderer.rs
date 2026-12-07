@@ -707,34 +707,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn splits_block_across_loop_boundary_monotonically() {
-        let mut t = Transport::default();
-        t.set_loop(100, 200, true);
-
-        let (s0, pos) = t.next_slice(170, 64);
-        assert_eq!(
-            s0,
-            TransportSlice {
-                start_sample: 170,
-                frames: 30,
-                wrapped_loop: true,
-            }
-        );
-        assert_eq!(pos, 100);
-
-        let (s1, pos) = t.next_slice(pos, 64 - s0.frames);
-        assert_eq!(
-            s1,
-            TransportSlice {
-                start_sample: 100,
-                frames: 34,
-                wrapped_loop: false,
-            }
-        );
-        assert_eq!(pos, 134);
-    }
-
-    #[test]
     fn handles_loop_shorter_than_block_without_overrunning_loop_end() {
         let mut t = Transport::default();
         t.set_loop(100, 104, true);

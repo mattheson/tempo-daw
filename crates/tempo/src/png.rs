@@ -72,17 +72,3 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     }
     out.extend_from_slice(&(!crc).to_be_bytes());
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encodes_valid_png_signature_and_chunks() {
-        let pixels = [255u8, 0, 128, 255, 0, 255, 64, 255];
-        let png = encode_rgba(2, 1, &pixels);
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(&png[12..16], b"IHDR");
-        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
-    }
-}

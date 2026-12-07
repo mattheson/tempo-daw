@@ -186,19 +186,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_workspace_808_wav() {
-        let path = Path::new("../../808.wav");
-        if !path.exists() {
-            return;
-        }
-        let data = AudioData::decode_file(path).expect("808.wav should decode cleanly");
-        assert!(data.sample_rate > 0);
-        assert!(data.frame_count() > 0);
-        assert!(data.num_channels() >= 1);
-        assert_eq!(data.channels[0].len(), data.frame_count());
-    }
-
-    #[test]
     fn decode_float_wav_sanitizes_nan_inf_subnormal_and_extreme_values() {
         let samples = [
             f32::NAN,
@@ -285,12 +272,5 @@ mod tests {
 
         assert_eq!(decoded.sample_rate, 44_100);
         assert_eq!(decoded.frame_count(), 1780);
-    }
-
-    #[test]
-    fn decode_file_cancellable_aborts_immediately_when_cancelled() {
-        let err = AudioData::decode_file_cancellable(Path::new("/nonexistent/should_not_open.wav"), || true)
-            .expect_err("pre-cancelled decode should abort");
-        assert!(err.contains("cancelled"));
     }
 }

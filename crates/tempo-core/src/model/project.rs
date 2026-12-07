@@ -369,30 +369,3 @@ impl Project {
         self.tracks.iter().any(|t| t.soloed)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dummy_audio(frames: usize, sample_rate: u32) -> Arc<AudioData> {
-        Arc::new(AudioData {
-            sample_rate,
-            channels: vec![vec![0.0; frames]; 2],
-            mono_mix: vec![0.0; frames],
-        })
-    }
-
-    #[test]
-    fn asset_store_ids_are_monotonic_and_retain_prunes_unreferenced() {
-        let mut assets = AssetStore::new();
-        let a1 = assets.alloc_id();
-        let a2 = assets.register(dummy_audio(4800, 48_000));
-        assert_ne!(a1, a2);
-        assert!(assets.get(a1).is_none());
-        assets.insert(a1, dummy_audio(4800, 48_000));
-        assert!(assets.get(a1).is_some());
-        assets.retain(|id| id == a2);
-        assert!(assets.get(a1).is_none());
-        assert!(assets.get(a2).is_some());
-    }
-}

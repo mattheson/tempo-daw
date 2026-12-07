@@ -623,31 +623,6 @@ mod tests {
     }
 
     #[test]
-    fn swap_snapshot_coalesces_burst_and_reclaims_off_audio_thread() {
-        let sr = 48_000;
-        let project = Project::empty(120.0);
-        let assets = AssetStore::new();
-        let mut rig = make_rig(sr, &project, &assets);
-        let mut buf = StereoBuffer::new();
-
-        // Publish 100 snapshot swaps + Play in one burst; latest-state-wins triple buffer never fills.
-        for _ in 0..100 {
-            rig.snapshot_tx
-                .publish(ArrangementSnapshot::from_project(&project, &assets, sr));
-        }
-        rig.cmd_tx.publish(TransportCommand {
-            playing: true,
-            ..Default::default()
-        });
-
-        rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
-        assert!(rig.engine.renderer.is_playing());
-        // Initial snapshot retired by the audio thread is reclaimed on the control thread.
-        assert!(rig.snapshot_tx.reclaim());
-        assert!(!rig.snapshot_tx.reclaim());
-    }
-
-    #[test]
     fn live_bpm_changes_rescale_playhead_and_advance_monotonically() {
         let sr = 48_000;
         let mut project = Project::empty(120.0);

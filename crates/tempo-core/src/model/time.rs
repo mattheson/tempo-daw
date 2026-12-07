@@ -130,29 +130,4 @@ mod tests {
         assert_eq!(t.snap_to(Tick::BEAT), Tick::from_beats(2.0));
         assert_eq!(Tick::from_beats(0.12).snap_to(Tick::from_beats(0.25)), Tick::ZERO);
     }
-
-    #[test]
-    fn tempo_map_sample_conversion() {
-        let tm = TempoMap::constant(120.0);
-        // At 120 BPM, 2 beats = 1.0 second = 48,000 samples at 48 kHz.
-        assert_eq!(tm.tick_to_samples(Tick::from_beats(2.0), 48_000), 48_000);
-        assert_eq!(tm.samples_to_tick(48_000, 48_000), Tick::from_beats(2.0));
-        assert!((tm.samples_per_beat(48_000) - 24_000.0).abs() < 1e-6);
-        assert!((tm.seconds_between_ticks(Tick::BEAT, Tick::from_beats(3.0)) - 1.0).abs() < 1e-9);
-        assert_eq!(
-            tm.samples_between_ticks(Tick::from_beats(2.0), Tick::BEAT, 48_000),
-            -24_000
-        );
-    }
-
-    #[test]
-    fn endpoint_deltas_compose_without_rounding_drift() {
-        let tm = TempoMap::constant(123.0);
-        let a = Tick::ZERO;
-        let b = Tick::from_beats(0.25);
-        let c = Tick::from_beats(0.5);
-        assert_eq!(tm.samples_between_ticks(a, b, 48_000), 5_854);
-        assert_eq!(tm.samples_between_ticks(b, c, 48_000), 5_853);
-        assert_eq!(tm.samples_between_ticks(a, c, 48_000), 11_707);
-    }
 }

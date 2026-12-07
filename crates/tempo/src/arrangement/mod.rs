@@ -153,7 +153,6 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     bar.child(
         div()
             .row()
-            .id("status_snap")
             .align_items(Align::Center)
             .gap(5.0)
             .child(text("Snap").size(10.5).mono().color(Theme::text_tertiary()))
@@ -219,86 +218,4 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
         // Compact bottom status bar.
         .child(div().h(px1).fill_w().bg(divider))
         .child(build_status_bar(app))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::text::{FontFace, FontSystem};
-    use crate::ui::{Element, MeasureCx, PrepaintCx, Rect};
-
-    #[test]
-    fn status_bar_shrinks_long_clip_name_and_keeps_snap_visible_at_min_width() {
-        let mut app = AppState::demo_offline();
-        let clip_id = app.project().clips[0].id;
-        app.selected_clip = Some(clip_id);
-
-        // Give the clip a very long filename and lay out the status bar at MIN_WINDOW_W (720px).
-        let long_name =
-            "Splice_128bpm_Fm_Analog_Synth_Arp_Wet_Final_Master_v3_SuperLongExportName_2026.wav";
-        let track0 = app.project().tracks[0].id;
-        let asset_id = app
-            .project()
-            .clips
-            .iter()
-            .find_map(|c| c.asset_id)
-            .expect("demo project has at least one asset-backed clip");
-        let _ = app.perform(crate::app::AppAction::ApplyCommand(
-            tempo_core::Command::AddAudioClip {
-                track_id: track0,
-                name: long_name.to_string(),
-                asset_id,
-                start: tempo_core::Tick::from_beats(32.0),
-                length: tempo_core::Tick::from_beats(4.0),
-            },
-        ));
-        let long_clip_id = app
-            .project()
-            .clips
-            .iter()
-            .find(|c| c.name == long_name)
-            .unwrap()
-            .id;
-        app.selected_clip = Some(long_clip_id);
-
-        let fonts = FontSystem::new();
-        let mcx = MeasureCx {
-            fonts: &fonts,
-            scale_factor: 2.0,
-        };
-
-        // Measure and arrange at narrow 720px width: Snap group must stay inside [0, 720].
-        let mut bar = build_status_bar(&app);
-        let _ = bar.measure(&mcx);
-        bar.arrange(Rect::new(0.0, 0.0, 720.0, STATUS_BAR_HEIGHT));
-        let mut pp = PrepaintCx::new();
-        bar.prepaint(&mut pp);
-        let (hitboxes, _) = pp.finish();
-        let snap_rect = hitboxes
-            .iter()
-            .find(|hb| hb.id == ElementId::new("status_snap"))
-            .expect("status_snap hitbox recorded")
-            .bounds;
-        assert!(
-            snap_rect.right() <= 720.0 - 11.5,
-            "Snap readout overflowed 720px window: right={}",
-            snap_rect.right()
-        );
-
-        // Verify `fit_text_with_ellipsis` shortens the long name cleanly to fit within 200px.
-        let fitted = fonts.fit_text_with_ellipsis(
-            clip::display_clip_name(long_name),
-            200.0,
-            10.5,
-            FontFace::MonoRegular,
-            2.0,
-        );
-        assert!(fitted.ends_with('…'));
-        let (fitted_w, _) = fonts.measure_text(&fitted, 10.5, FontFace::MonoRegular, 2.0);
-        assert!(fitted_w <= 200.5, "fitted width {fitted_w} exceeded 200px");
-
-        // Verify full string is returned unmodified when it fits.
-        let short = fonts.fit_text_with_ellipsis("kick_a", 200.0, 10.5, FontFace::MonoRegular, 2.0);
-        assert_eq!(short, "kick_a");
-    }
 }

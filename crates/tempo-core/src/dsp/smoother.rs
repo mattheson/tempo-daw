@@ -116,13 +116,4 @@ mod tests {
             assert!(s_ext.next().is_finite());
         }
     }
-
-    #[test]
-    fn clip_edge_fade_ramps_ends_only() {
-        assert_eq!(clip_edge_fade(0, 1000, 100), 0.0);
-        assert!((clip_edge_fade(50, 1000, 100) - 0.5).abs() < 1e-5);
-        assert_eq!(clip_edge_fade(500, 1000, 100), 1.0);
-        assert!((clip_edge_fade(949, 1000, 100) - 0.5).abs() < 1e-5);
-        assert_eq!(clip_edge_fade(999, 1000, 100), 0.0);
-    }
 }

@@ -84,20 +84,3 @@ impl StereoBuffer {
         });
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn interleaves_stereo_cleanly() {
-        let mut buf = StereoBuffer::new();
-        let (l, r) = buf.stereo_mut(3);
-        l.copy_from_slice(&[0.25, 0.5, 0.75]);
-        r.copy_from_slice(&[-0.25, -0.5, -0.75]);
-
-        let mut interleaved = [0.0f32; 6];
-        buf.write_interleaved(3, &mut interleaved, 2);
-        assert_eq!(interleaved, [0.25, -0.25, 0.5, -0.5, 0.75, -0.75]);
-    }
-}

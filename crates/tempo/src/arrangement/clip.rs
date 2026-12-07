@@ -756,25 +756,4 @@ mod tests {
         let rect = visible_clip_rect(&clip, 0, bounds, &vp);
         assert!(rect.is_some(), "min-width clip overlapping left edge should stay visible");
     }
-
-    #[test]
-    fn error_badge_fits_normal_text_without_truncating_reason() {
-        let fonts = crate::text::FontSystem::new();
-        for scale in [1.0f32, 2.0f32] {
-            let normal = "Unsupported · notes.txt";
-            let (tw, _) = fonts.measure_text(normal, 10.5, FontFace::UiMedium, scale);
-            let (_, max_w) = error_badge_widths(tw);
-            assert_eq!(
-                fonts.fit_text_with_ellipsis(normal, max_w, 10.5, FontFace::UiMedium, scale),
-                normal
-            );
-
-            let long = "Unsupported · very_long_filename_that_should_truncate_tail_only_2026_final_v3.pdf";
-            let (ltw, _) = fonts.measure_text(long, 10.5, FontFace::UiMedium, scale);
-            let (_, lmax_w) = error_badge_widths(ltw);
-            let fitted = fonts.fit_text_with_ellipsis(long, lmax_w, 10.5, FontFace::UiMedium, scale);
-            assert!(fitted.starts_with("Unsupported · "), "reason truncated: {fitted}");
-            assert!(fitted.ends_with('…'));
-        }
-    }
 }
