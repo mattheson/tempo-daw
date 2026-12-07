@@ -1,4 +1,5 @@
 use std::fmt;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -157,6 +158,9 @@ pub struct GcHandle {
 /// Dropping an `RtBox<T>` links it onto its `Collector`'s lock-free stack instead of calling `free()`.
 pub struct RtBox<T> {
     node: NonNull<BoxNode<T>>,
+    // Invariant in `T`: prevents shortening `'static` lifetimes before writing via `DerefMut`,
+    // since `T::drop` is deferred until `Collector::collect()` runs later.
+    _invariant: PhantomData<fn(T) -> T>,
 }
 
 // SAFETY: `RtBox<T>` uniquely owns `T` and transfers `T` to `Collector` on drop (enforced by `T: Send + 'static` on `new`).
@@ -176,7 +180,10 @@ impl<T: Send + 'static> RtBox<T> {
         });
         // SAFETY: `Box::into_raw` always returns a non-null aligned pointer.
         let node = unsafe { NonNull::new_unchecked(Box::into_raw(node)) };
-        Self { node }
+        Self {
+            node,
+            _invariant: PhantomData,
+        }
     }
 }
 
@@ -217,6 +224,7 @@ impl<T> Drop for RtBox<T> {
 /// When the last `RtArc<T>` drops, it links onto its `Collector`'s lock-free stack instead of calling `free()`.
 pub struct RtArc<T> {
     node: NonNull<ArcNode<T>>,
+    _invariant: PhantomData<fn(T) -> T>,
 }
 
 // SAFETY: Matches `std::sync::Arc<T>`: shared immutable access across threads requires `T: Send + Sync`.
@@ -237,7 +245,10 @@ impl<T: Send + Sync + 'static> RtArc<T> {
         });
         // SAFETY: `Box::into_raw` always returns a non-null aligned pointer.
         let node = unsafe { NonNull::new_unchecked(Box::into_raw(node)) };
-        Self { node }
+        Self {
+            node,
+            _invariant: PhantomData,
+        }
     }
 }
 
@@ -260,7 +271,10 @@ impl<T> Clone for RtArc<T> {
         if prev > isize::MAX as usize {
             std::process::abort();
         }
-        Self { node: self.node }
+        Self {
+            node: self.node,
+            _invariant: PhantomData,
+        }
     }
 }
 
