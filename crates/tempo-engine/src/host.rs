@@ -4,32 +4,27 @@ use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use rtrb::{Producer, RingBuffer};
 use tempo_dsp::{MAX_BLOCK_SIZE, StereoBuffer};
 use tempo_model::{AssetStore, LoopRegion, Project, TempoMap, Tick};
 
-use crate::engine::{AudioEngine, EngineCommand};
-use crate::gc::{Collector, GcHandle, RtBox};
+use crate::control::{EngineControlTx, TransportCommand, engine_control};
+use crate::engine::AudioEngine;
 use crate::snapshot::ArrangementSnapshot;
 use crate::telemetry::Telemetry;
 
-const CMD_QUEUE_CAP: usize = 64;
 /// Cap playhead extrapolation between audio callbacks to prevent runaway on audio stalls.
 const MAX_EXTRAPOLATION_SEC: f64 = 0.03;
 
-/// Control-thread handle owning the live `cpal::Stream`, lock-free command queue, and RT garbage collector.
+/// Control-thread handle owning the live `cpal::Stream` and wait-free SPSC control channel.
 pub struct AudioHost {
-    // Field order matters: `_stream` must drop before `collector` so the audio callback stops before GC closes.
+    // Field order matters: `_stream` drops first (stopping the audio callback and dropping
+    // `EngineControlRx`), then `control` drops the final `Arc<SharedControl>` on the control thread.
     _stream: Stream,
-    collector: Collector,
-    gc_handle: GcHandle,
+    control: EngineControlTx,
     sample_rate: u32,
     start_instant: Instant,
-    cmd_tx: Producer<EngineCommand>,
     telemetry: Arc<Telemetry>,
-    playing: bool,
-    seek_gen: u64,
-    last_seek_sample: u64,
+    transport_cmd: TransportCommand,
     last_interpolated_samples: f64,
     last_telemetry_bpm: f64,
 }
@@ -49,22 +44,12 @@ impl AudioHost {
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
 
-        let (cmd_tx, cmd_rx) = RingBuffer::new(CMD_QUEUE_CAP);
-        let collector = Collector::new();
-        let gc_handle = collector.handle();
+        let initial_snap = ArrangementSnapshot::from_project(project, assets, sample_rate);
+        let (control_tx, control_rx) = engine_control(initial_snap);
         let telemetry = Arc::new(Telemetry::new());
         let start_instant = Instant::now();
 
-        let initial_snap = RtBox::new(
-            &gc_handle,
-            ArrangementSnapshot::from_project(project, assets, sample_rate),
-        );
-        let mut engine = AudioEngine::new(
-            sample_rate,
-            initial_snap,
-            cmd_rx,
-            Arc::clone(&telemetry),
-        );
+        let mut engine = AudioEngine::new(sample_rate, control_rx, Arc::clone(&telemetry));
         let mut scratch = StereoBuffer::new();
         let cb_telemetry = Arc::clone(&telemetry);
 
@@ -119,22 +104,19 @@ impl AudioHost {
 
         Ok(Self {
             _stream: stream,
-            collector,
-            gc_handle,
+            control: control_tx,
             sample_rate,
             start_instant,
-            cmd_tx,
             telemetry,
-            playing: false,
-            seek_gen: 0,
-            last_seek_sample: 0,
+            transport_cmd: TransportCommand {
+                playing: false,
+                seek_sample: 0,
+                seek_gen: 0,
+                seek_bpm: project.tempo.bpm,
+            },
             last_interpolated_samples: 0.0,
             last_telemetry_bpm: project.tempo.bpm,
         })
-    }
-
-    pub fn gc_handle(&self) -> GcHandle {
-        self.gc_handle.clone()
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -142,58 +124,45 @@ impl AudioHost {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.playing
+        self.transport_cmd.playing
     }
 
     pub fn telemetry(&self) -> &Telemetry {
         &self.telemetry
     }
 
-    pub fn play(&mut self) -> bool {
-        if self.cmd_tx.push(EngineCommand::Play).is_ok() {
-            self.playing = true;
-            true
-        } else {
-            false
-        }
+    pub fn play(&mut self) {
+        self.transport_cmd.playing = true;
+        self.control.publish_transport(self.transport_cmd);
     }
 
-    pub fn pause(&mut self) -> bool {
-        if self.cmd_tx.push(EngineCommand::Pause).is_ok() {
-            self.playing = false;
-            let snap = self.telemetry.read_transport();
-            self.last_interpolated_samples = snap.playhead_samples as f64;
-            true
-        } else {
-            false
-        }
+    pub fn pause(&mut self) {
+        self.transport_cmd.playing = false;
+        self.control.publish_transport(self.transport_cmd);
+        let snap = self.telemetry.read_transport();
+        self.last_interpolated_samples = snap.playhead_samples as f64;
     }
 
-    pub fn seek_tick(&mut self, tick: Tick, tempo: &TempoMap) -> bool {
+    pub fn seek_tick(&mut self, tick: Tick, tempo: &TempoMap) {
         let sample = tempo.tick_to_samples(tick, self.sample_rate);
-        let next_gen = self.seek_gen.wrapping_add(1);
-        if self
-            .cmd_tx
-            .push(EngineCommand::Seek {
-                sample,
-                generation: next_gen,
-            })
-            .is_ok()
-        {
-            self.seek_gen = next_gen;
-            self.last_seek_sample = sample;
-            self.last_interpolated_samples = sample as f64;
-            true
-        } else {
-            false
-        }
+        self.transport_cmd.seek_sample = sample;
+        self.transport_cmd.seek_gen = self.transport_cmd.seek_gen.wrapping_add(1);
+        self.transport_cmd.seek_bpm = tempo.bpm;
+        self.control.publish_transport(self.transport_cmd);
+        self.last_interpolated_samples = sample as f64;
+        self.last_telemetry_bpm = tempo.bpm;
     }
 
     /// Interpolated playhead tick using triple-buffered audio position + monotonic host timestamp.
     pub fn playhead_tick(&mut self, tempo: &TempoMap, loop_region: &LoopRegion) -> Tick {
         let snap = self.telemetry.read_transport();
-        if snap.applied_seek_gen != self.seek_gen {
-            return tempo.samples_to_tick(self.last_seek_sample, self.sample_rate);
+        if snap.applied_seek_gen != self.transport_cmd.seek_gen {
+            return if self.transport_cmd.seek_bpm > 0.0 {
+                TempoMap::constant(self.transport_cmd.seek_bpm)
+                    .samples_to_tick(self.transport_cmd.seek_sample, self.sample_rate)
+            } else {
+                tempo.samples_to_tick(self.transport_cmd.seek_sample, self.sample_rate)
+            };
         }
 
         let effective_bpm = if snap.bpm > 0.0 && snap.bpm.is_finite() {
@@ -215,7 +184,7 @@ impl AudioHost {
         let loop_end = snap_tempo.tick_to_samples(loop_region.end, self.sample_rate);
         let looping = loop_region.enabled && loop_end > loop_start;
 
-        let samples_f = if snap.is_playing && self.playing {
+        let samples_f = if snap.is_playing && self.transport_cmd.playing {
             let now_ns = self.start_instant.elapsed().as_nanos() as u64;
             let dt_sec = (now_ns.saturating_sub(snap.host_time_ns) as f64 * 1e-9)
                 .clamp(0.0, MAX_EXTRAPOLATION_SEC);
@@ -248,27 +217,16 @@ impl AudioHost {
         snap_tempo.seconds_to_tick(samples_f / self.sample_rate.max(1) as f64)
     }
 
-    /// Free all retired RT allocations (`RtBox`/`RtArc`) on the control thread.
-    // TODO: Move `Collector` onto a background reaper thread (or trigger collection on the
-    // worker pool from the UI thread after swaps) once hosted plugins or heavyweight DSP
-    // nodes make `Drop` expensive enough to hitch UI frames. Never signal workers from the
-    // RT audio thread.
-    pub fn collect_garbage(&mut self) {
-        self.collector.collect();
+    /// Reclaim and drop any retired `ArrangementSnapshot` once the audio thread has swapped past it.
+    pub fn reclaim_retired(&mut self) {
+        self.control.reclaim_snapshot();
     }
 
-    /// Compile a fresh `ArrangementSnapshot` from `project` and swap it onto the audio thread.
-    /// Returns `false` if the command queue is momentarily full so the caller can retry next frame.
-    pub fn sync_project(&mut self, project: &Project, assets: &AssetStore) -> bool {
-        self.collect_garbage();
-        if self.cmd_tx.is_full() {
-            return false;
-        }
-        let snap = RtBox::new(
-            &self.gc_handle,
-            ArrangementSnapshot::from_project(project, assets, self.sample_rate),
-        );
-        self.cmd_tx.push(EngineCommand::SwapSnapshot(snap)).is_ok()
+    /// Compile a fresh `ArrangementSnapshot` from `project` and publish it to the audio thread.
+    /// Always succeeds immediately (latest-state-wins) and drops any displaced/retired snapshot here.
+    pub fn sync_project(&mut self, project: &Project, assets: &AssetStore) {
+        let snap = ArrangementSnapshot::from_project(project, assets, self.sample_rate);
+        self.control.publish_snapshot(snap);
     }
 }
 

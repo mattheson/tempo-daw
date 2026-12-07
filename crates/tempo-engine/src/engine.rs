@@ -1,45 +1,32 @@
 use std::sync::Arc;
 
-use rtrb::Consumer;
 use tempo_dsp::StereoBuffer;
 
-use crate::gc::RtBox;
+use crate::control::EngineControlRx;
 use crate::renderer::AudioRenderer;
-use crate::snapshot::ArrangementSnapshot;
 use crate::telemetry::{Telemetry, TransportTelemetry};
 
-/// Control messages sent lock-free from the UI/control thread to the realtime audio thread.
-pub enum EngineCommand {
-    Play,
-    Pause,
-    Seek { sample: u64, generation: u64 },
-    SwapSnapshot(RtBox<ArrangementSnapshot>),
-}
-
-/// Realtime wrapper binding `AudioRenderer` to lock-free command and telemetry channels.
-/// Never allocates, locks, or frees heap memory during `process()` (retired `RtBox`es defer to `Collector`).
+/// Realtime wrapper binding `AudioRenderer` to lock-free control and telemetry channels.
+/// Never allocates, locks, or frees heap memory during `process()`.
 pub struct AudioEngine {
     renderer: AudioRenderer,
-    snapshot: RtBox<ArrangementSnapshot>,
     applied_seek_gen: u64,
 
-    cmd_rx: Consumer<EngineCommand>,
+    control: EngineControlRx,
     telemetry: Arc<Telemetry>,
 }
 
 impl AudioEngine {
     pub fn new(
         sample_rate: u32,
-        initial_snapshot: RtBox<ArrangementSnapshot>,
-        cmd_rx: Consumer<EngineCommand>,
+        control: EngineControlRx,
         telemetry: Arc<Telemetry>,
     ) -> Self {
-        let renderer = AudioRenderer::new(sample_rate, &initial_snapshot);
+        let renderer = AudioRenderer::new(sample_rate, control.snapshot());
         Self {
             renderer,
-            snapshot: initial_snapshot,
             applied_seek_gen: 0,
-            cmd_rx,
+            control,
             telemetry,
         }
     }
@@ -54,45 +41,52 @@ impl AudioEngine {
             playhead_samples: self.renderer.playhead_samples(),
             host_time_ns,
             applied_seek_gen: self.applied_seek_gen,
-            bpm: self.snapshot.bpm,
+            bpm: self.control.snapshot().bpm,
             is_playing: self.renderer.is_playing(),
         });
     }
 
-    fn drain_commands(&mut self) {
+    fn drain_control(&mut self) {
         let prev_pos = self.renderer.render_pos();
         let was_audible = self.renderer.is_audible();
         let mut did_seek = false;
 
-        while let Ok(cmd) = self.cmd_rx.pop() {
-            match cmd {
-                EngineCommand::Play => {
-                    self.renderer.play();
-                }
-                EngineCommand::Pause => {
-                    self.renderer.pause();
-                }
-                EngineCommand::Seek { sample, generation } => {
-                    self.renderer.seek(sample);
-                    self.applied_seek_gen = generation;
-                    did_seek = true;
-                }
-                EngineCommand::SwapSnapshot(new_snap) => {
-                    let old_bpm = self.snapshot.bpm;
-                    let new_bpm = new_snap.bpm;
-                    if old_bpm > 0.0 && new_bpm > 0.0 && (old_bpm - new_bpm).abs() > 1e-6 {
-                        // Preserve musical position atomically on the audio thread when BPM changes.
-                        let rescaled =
-                            (self.renderer.playhead_samples() as f64 * (old_bpm / new_bpm)).round()
-                                as u64;
-                        self.renderer.seek(rescaled);
-                        did_seek = true;
-                    }
-                    self.renderer.sync_snapshot(&new_snap);
-                    // Replacing `self.snapshot` drops the old `RtBox` onto the lock-free GC stack.
-                    self.snapshot = new_snap;
-                }
+        let old_bpm = self.control.snapshot().bpm;
+        if self.control.pull_snapshot() {
+            let new_snap = self.control.snapshot();
+            let new_bpm = new_snap.bpm;
+            if old_bpm > 0.0 && new_bpm > 0.0 && (old_bpm - new_bpm).abs() > 1e-6 {
+                // Preserve musical position atomically on the audio thread when BPM changes.
+                let rescaled =
+                    (self.renderer.playhead_samples() as f64 * (old_bpm / new_bpm)).round() as u64;
+                self.renderer.seek(rescaled);
+                did_seek = true;
             }
+            self.renderer.sync_snapshot(new_snap);
+        }
+
+        let cur_bpm = self.control.snapshot().bpm;
+        let cmd = self.control.read_transport();
+        if cmd.seek_gen != self.applied_seek_gen {
+            let sample = if cmd.seek_bpm > 0.0
+                && cur_bpm > 0.0
+                && (cmd.seek_bpm - cur_bpm).abs() > 1e-6
+            {
+                (cmd.seek_sample as f64 * (cmd.seek_bpm / cur_bpm)).round() as u64
+            } else {
+                cmd.seek_sample
+            };
+            self.renderer.seek(sample);
+            self.applied_seek_gen = cmd.seek_gen;
+            did_seek = true;
+        }
+
+        if cmd.playing {
+            if !self.renderer.is_playing() {
+                self.renderer.play();
+            }
+        } else if self.renderer.is_playing() {
+            self.renderer.pause();
         }
 
         if did_seek && was_audible {
@@ -109,16 +103,17 @@ impl AudioEngine {
 
     /// Render up to `MAX_BLOCK_SIZE` planar stereo frames into `out`.
     pub fn process(&mut self, out: &mut StereoBuffer, frames: usize) {
-        self.drain_commands();
+        self.drain_control();
         self.renderer
-            .render_block(&self.snapshot, out, frames, Some(&self.telemetry));
+            .render_block(self.control.snapshot(), out, frames, Some(&self.telemetry));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtrb::RingBuffer;
+    use crate::control::{TransportCommand, engine_control};
+    use crate::snapshot::ArrangementSnapshot;
     use tempo_dsp::MAX_BLOCK_SIZE;
     use tempo_model::{AudioData, ColorRgb, Project, Tick};
 
@@ -139,14 +134,15 @@ mod tests {
         let len = project.tempo.samples_to_tick(1000, sr);
         project.add_audio_clip(track_id, "test", asset_id, start, len);
 
-        let mut collector = crate::gc::Collector::new();
-        let gc = collector.handle();
-        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
-        let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
+        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
         let telemetry = Arc::new(Telemetry::new());
 
-        let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
-        cmd_tx.push(EngineCommand::Play).unwrap();
+        let mut engine = AudioEngine::new(sr, rx, telemetry);
+        tx.publish_transport(TransportCommand {
+            playing: true,
+            seek_bpm: 120.0,
+            ..Default::default()
+        });
 
         let mut buf = StereoBuffer::new();
         engine.process(&mut buf, 128);
@@ -155,16 +151,14 @@ mod tests {
         assert!(buf.left()[100..128].iter().any(|&s| s > 0.01));
         assert_eq!(engine.playhead_samples(), 128);
 
-        cmd_tx
-            .push(EngineCommand::Seek {
-                sample: 0,
-                generation: 1,
-            })
-            .unwrap();
-        cmd_tx.push(EngineCommand::Pause).unwrap();
+        tx.publish_transport(TransportCommand {
+            playing: false,
+            seek_sample: 0,
+            seek_gen: 1,
+            seek_bpm: 120.0,
+        });
         engine.process(&mut buf, 128);
         assert_eq!(engine.playhead_samples(), 0);
-        let _ = collector.collect();
     }
 
     #[test]
@@ -186,14 +180,15 @@ mod tests {
         let len = project.tempo.samples_to_tick(sr as u64, sr);
         project.add_audio_clip(track_id, "sine", asset_id, Tick::ZERO, len);
 
-        let _collector = crate::gc::Collector::new();
-        let gc = _collector.handle();
-        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
-        let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
+        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
         let telemetry = Arc::new(Telemetry::new());
 
-        let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
-        cmd_tx.push(EngineCommand::Play).unwrap();
+        let mut engine = AudioEngine::new(sr, rx, telemetry);
+        tx.publish_transport(TransportCommand {
+            playing: true,
+            seek_bpm: 120.0,
+            ..Default::default()
+        });
 
         let mut buf = StereoBuffer::new();
         for _ in 0..8 {
@@ -201,12 +196,12 @@ mod tests {
         }
         let last_before_seek = buf.left()[127];
 
-        cmd_tx
-            .push(EngineCommand::Seek {
-                sample: 10_000,
-                generation: 1,
-            })
-            .unwrap();
+        tx.publish_transport(TransportCommand {
+            playing: true,
+            seek_sample: 10_000,
+            seek_gen: 1,
+            seek_bpm: 120.0,
+        });
         engine.process(&mut buf, 128);
 
         let mut prev = last_before_seek;
@@ -430,20 +425,16 @@ mod tests {
         project.loop_region.enabled = true;
 
         let loop_end_sample = project.tempo.tick_to_samples(Tick::from_beats(1.0), sr);
-        let _collector = crate::gc::Collector::new();
-        let gc = _collector.handle();
-        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
-        let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
+        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
         let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
+        let mut engine = AudioEngine::new(sr, rx, telemetry);
 
-        cmd_tx
-            .push(EngineCommand::Seek {
-                sample: loop_end_sample - 64,
-                generation: 1,
-            })
-            .unwrap();
-        cmd_tx.push(EngineCommand::Play).unwrap();
+        tx.publish_transport(TransportCommand {
+            playing: true,
+            seek_sample: loop_end_sample - 64,
+            seek_gen: 1,
+            seek_bpm: 120.0,
+        });
 
         let mut buf = StereoBuffer::new();
         let mut max_abs = 0.0f32;
@@ -482,15 +473,16 @@ mod tests {
             Tick::from_beats(2.0),
         );
 
-        let _collector = crate::gc::Collector::new();
-        let gc = _collector.handle();
-        let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
-        let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
+        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
         let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, snap, cmd_rx, telemetry);
+        let mut engine = AudioEngine::new(sr, rx, telemetry);
 
         // Play inside silence at beat 0 so play_fade ramps up to 1.0.
-        cmd_tx.push(EngineCommand::Play).unwrap();
+        tx.publish_transport(TransportCommand {
+            playing: true,
+            seek_bpm: 120.0,
+            ..Default::default()
+        });
         let mut buf = StereoBuffer::new();
         for _ in 0..4 {
             engine.process(&mut buf, MAX_BLOCK_SIZE);
@@ -498,13 +490,12 @@ mod tests {
 
         // Now Seek onto the loud clip AND Pause in the same block.
         let loud_sample = project.tempo.tick_to_samples(Tick::from_beats(2.5), sr);
-        cmd_tx
-            .push(EngineCommand::Seek {
-                sample: loud_sample,
-                generation: 1,
-            })
-            .unwrap();
-        cmd_tx.push(EngineCommand::Pause).unwrap();
+        tx.publish_transport(TransportCommand {
+            playing: false,
+            seek_sample: loud_sample,
+            seek_gen: 1,
+            seek_bpm: 120.0,
+        });
 
         let mut max_abs = 0.0f32;
         for _ in 0..8 {
@@ -521,30 +512,30 @@ mod tests {
     }
 
     #[test]
-    fn swap_snapshot_defers_old_snapshots_to_gc_without_backpressure() {
+    fn swap_snapshot_coalesces_burst_and_reclaims_off_audio_thread() {
         let sr = 48_000;
         let project = Project::empty(120.0);
         let assets = tempo_model::AssetStore::new();
-        let mut collector = crate::gc::Collector::new();
-        let gc = collector.handle();
-        let snap0 = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
-        let (mut cmd_tx, cmd_rx) = RingBuffer::new(128);
+        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
         let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, snap0, cmd_rx, telemetry);
+        let mut engine = AudioEngine::new(sr, rx, telemetry);
         let mut buf = StereoBuffer::new();
 
-        // Push 100 snapshot swaps + Play in one burst; unbounded intrusive GC accepts all without stalling.
+        // Publish 100 snapshot swaps + Play in one burst; latest-state-wins triple buffer never fills.
         for _ in 0..100 {
-            let s = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
-            cmd_tx.push(EngineCommand::SwapSnapshot(s)).unwrap();
+            tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, sr));
         }
-        cmd_tx.push(EngineCommand::Play).unwrap();
+        tx.publish_transport(TransportCommand {
+            playing: true,
+            seek_bpm: 120.0,
+            ..Default::default()
+        });
 
         engine.process(&mut buf, MAX_BLOCK_SIZE);
         assert!(engine.renderer.is_playing());
-        assert_eq!(engine.cmd_rx.slots(), 0);
-        assert_eq!(collector.collect(), 100);
-        assert_eq!(collector.collect(), 0);
+        // Initial snapshot retired by the audio thread is reclaimed on the control thread.
+        assert!(tx.reclaim_snapshot());
+        assert!(!tx.reclaim_snapshot());
     }
 
     #[test]
@@ -552,14 +543,15 @@ mod tests {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
         let assets = tempo_model::AssetStore::new();
-        let mut collector = crate::gc::Collector::new();
-        let gc = collector.handle();
-        let snap0 = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
-        let (mut cmd_tx, cmd_rx) = RingBuffer::new(32);
+        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
         let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, snap0, cmd_rx, Arc::clone(&telemetry));
+        let mut engine = AudioEngine::new(sr, rx, Arc::clone(&telemetry));
 
-        cmd_tx.push(EngineCommand::Play).unwrap();
+        tx.publish_transport(TransportCommand {
+            playing: true,
+            seek_bpm: 120.0,
+            ..Default::default()
+        });
         let mut buf = StereoBuffer::new();
         // Advance 24,000 samples = 1.0 beat at 120 BPM.
         for _ in 0..(24_000 / MAX_BLOCK_SIZE) {
@@ -574,8 +566,7 @@ mod tests {
         // Continuously drag BPM upward from 120 -> 180 across 30 consecutive blocks.
         for step in 1..=30 {
             project.tempo.bpm = 120.0 + step as f64 * 2.0;
-            let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
-            cmd_tx.push(EngineCommand::SwapSnapshot(snap)).unwrap();
+            tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, sr));
             engine.process(&mut buf, MAX_BLOCK_SIZE);
             engine.publish_transport(step as u64 * 2_000_000);
 
@@ -590,6 +581,34 @@ mod tests {
             prev_beats = beats;
             assert!((telemetry.read_transport().bpm - project.tempo.bpm).abs() < 1e-6);
         }
-        let _ = collector.collect();
+    }
+
+    #[test]
+    fn same_block_seek_and_bpm_change_rescales_seek_to_new_tempo() {
+        let sr = 48_000;
+        let mut project = Project::empty(120.0);
+        let assets = tempo_model::AssetStore::new();
+        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
+        let telemetry = Arc::new(Telemetry::new());
+        let mut engine = AudioEngine::new(sr, rx, telemetry);
+
+        // Seek to beat 2.0 computed at 120 BPM (48,000 samples), then change BPM to 240 BPM
+        // in the same block before the audio thread processes either update.
+        let seek_at_120 = project.tempo.tick_to_samples(Tick::from_beats(2.0), sr);
+        assert_eq!(seek_at_120, 48_000);
+        tx.publish_transport(TransportCommand {
+            playing: false,
+            seek_sample: seek_at_120,
+            seek_gen: 1,
+            seek_bpm: 120.0,
+        });
+        project.tempo.bpm = 240.0;
+        tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, sr));
+
+        let mut buf = StereoBuffer::new();
+        engine.process(&mut buf, MAX_BLOCK_SIZE);
+
+        // Beat 2.0 at 240 BPM is 24,000 samples.
+        assert_eq!(engine.playhead_samples(), 24_000);
     }
 }

@@ -84,7 +84,6 @@ pub struct AppState {
     cursor: SessionCursor,
     audio: Option<AudioHost>,
     audio_dirty: bool,
-    audio_seek_dirty: bool,
     undo: UndoHistory,
     last_scroll_tempo_at: Option<Instant>,
     bounce: BounceJob,
@@ -124,7 +123,6 @@ impl AppState {
             cursor: SessionCursor::default(),
             audio,
             audio_dirty: false,
-            audio_seek_dirty: false,
             undo: UndoHistory::default(),
             last_scroll_tempo_at: None,
             bounce: BounceJob::new(),
@@ -279,9 +277,8 @@ impl AppState {
         let clamped = tick.max(Tick::ZERO);
         if clamped != self.cursor.playhead {
             self.cursor.playhead = clamped;
-            self.audio_seek_dirty = true;
-            if !self.audio_dirty {
-                self.flush_audio_sync();
+            if let Some(audio) = self.audio.as_mut() {
+                audio.seek_tick(clamped, &self.project.tempo);
             }
         }
     }
@@ -499,9 +496,7 @@ impl AppState {
         } else {
             self.cursor.playhead = start;
             if let Some(audio) = self.audio.as_mut() {
-                if !audio.seek_tick(start, &self.project.tempo) {
-                    self.audio_seek_dirty = true;
-                }
+                audio.seek_tick(start, &self.project.tempo);
                 audio.play();
                 audio.is_playing()
             } else {
@@ -524,25 +519,17 @@ impl AppState {
         self.seek_ruler(Tick::ZERO);
     }
 
-    /// Push pending project edits (and dependent seeks) to the audio thread in order, reclaiming drops.
+    /// Push pending project edits to the audio thread and reclaim any retired snapshot.
     pub fn flush_audio_sync(&mut self) {
         let Some(audio) = self.audio.as_mut() else {
             self.audio_dirty = false;
-            self.audio_seek_dirty = false;
             return;
         };
         if self.audio_dirty {
-            if audio.sync_project(&self.project, &self.assets) {
-                self.audio_dirty = false;
-            } else {
-                // Retry next frame before sending any dependent seek.
-                return;
-            }
+            audio.sync_project(&self.project, &self.assets);
+            self.audio_dirty = false;
         } else {
-            audio.collect_garbage();
-        }
-        if self.audio_seek_dirty && audio.seek_tick(self.cursor.playhead, &self.project.tempo) {
-            self.audio_seek_dirty = false;
+            audio.reclaim_retired();
         }
     }
 
