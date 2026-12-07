@@ -22,6 +22,9 @@ pub(super) struct UndoHistory {
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     coalesced: Option<CoalescedBurst>,
+    /// Set whenever any stored history snapshot (or clip reference inside one) is discarded,
+    /// ensuring `AppState` prunes now-unreachable entries from `AssetStore`.
+    needs_asset_prune: bool,
 }
 
 impl UndoHistory {
@@ -69,6 +72,7 @@ impl UndoHistory {
     pub fn record_pre_edit(&mut self, entry: UndoEntry) {
         if let Some(burst) = &mut self.coalesced {
             burst.pre_edit.get_or_insert(entry);
+            self.clear_redo();
         } else {
             self.push(entry);
         }
@@ -77,9 +81,23 @@ impl UndoHistory {
     pub fn push(&mut self, entry: UndoEntry) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
+            self.needs_asset_prune = true;
         }
         self.undo_stack.push(entry);
-        self.redo_stack.clear();
+        self.clear_redo();
+    }
+
+    fn clear_redo(&mut self) {
+        if !self.redo_stack.is_empty() {
+            self.redo_stack.clear();
+            self.needs_asset_prune = true;
+        }
+    }
+
+    /// Returns `true` if any stored history snapshot or clip reference was dropped since the
+    /// previous call, signaling that `AssetStore` should be pruned.
+    pub fn take_needs_asset_prune(&mut self) -> bool {
+        std::mem::take(&mut self.needs_asset_prune)
     }
 
     pub fn undo(&mut self, capture: impl FnOnce() -> UndoEntry) -> Option<UndoEntry> {
@@ -133,12 +151,14 @@ impl UndoHistory {
                     .filter_map(|b| b.pre_edit.as_mut()),
             )
         {
-            if entry.project.remove_clips_for_asset(asset_id)
-                && entry
+            if entry.project.remove_clips_for_asset(asset_id) {
+                self.needs_asset_prune = true;
+                if entry
                     .selected_clip
                     .is_some_and(|cid| entry.project.clip(cid).is_none())
-            {
-                entry.selected_clip = None;
+                {
+                    entry.selected_clip = None;
+                }
             }
         }
     }
@@ -220,5 +240,47 @@ mod tests {
         }
         assert_eq!(history.undo_stack.len(), MAX_UNDO_HISTORY);
         assert_eq!(history.undo_stack[0].project.tempo.bpm, 85.0);
+        assert!(history.take_needs_asset_prune());
+        assert!(!history.take_needs_asset_prune());
+    }
+
+    #[test]
+    fn coalesced_record_pre_edit_clears_redo_and_flags_asset_prune() {
+        let mut history = UndoHistory::default();
+        let t0 = Instant::now();
+        let window = Duration::from_millis(600);
+
+        history.push(entry(120.0, None));
+        assert!(!history.take_needs_asset_prune());
+        assert!(history.undo(|| entry(130.0, None)).is_some());
+        assert_eq!(history.redo_stack.len(), 1);
+
+        // Opening and recording a coalesced burst invalidates redo immediately and flags prune.
+        history.continue_coalesced(t0, window);
+        history.record_pre_edit(entry(120.0, None));
+        assert!(history.redo_stack.is_empty());
+        assert!(history.take_needs_asset_prune());
+        assert!(!history.take_needs_asset_prune());
+    }
+
+    #[test]
+    fn expired_coalesced_eviction_flags_asset_prune() {
+        let mut history = UndoHistory::default();
+        let t0 = Instant::now();
+        let window = Duration::from_millis(600);
+
+        for i in 0..MAX_UNDO_HISTORY {
+            history.push(entry(80.0 + i as f64, None));
+        }
+        assert!(!history.take_needs_asset_prune());
+
+        history.continue_coalesced(t0, window);
+        history.record_pre_edit(entry(180.0, None));
+        assert!(!history.take_needs_asset_prune());
+
+        // Committing on expiry evicts the oldest undo snapshot and flags prune.
+        history.expire_coalesced(t0 + Duration::from_secs(1), window);
+        assert!(history.take_needs_asset_prune());
+        assert!(!history.take_needs_asset_prune());
     }
 }

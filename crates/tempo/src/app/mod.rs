@@ -172,6 +172,7 @@ impl AppState {
 
     /// Drop any media assets no longer referenced by the live project, active session, or history.
     fn prune_unreferenced_assets(&mut self) {
+        let _ = self.undo.take_needs_asset_prune();
         let project = &self.project;
         let undo = &self.undo;
         let session_entry = self.session.as_ref().and_then(|s| s.pre_edit.as_ref());
@@ -180,6 +181,17 @@ impl AppState {
                 || undo.references_asset(id)
                 || session_entry.is_some_and(|e| e.project.references_asset(id))
         });
+    }
+
+    fn prune_assets_if_history_evicted(&mut self) {
+        if self.undo.take_needs_asset_prune() {
+            self.prune_unreferenced_assets();
+        }
+    }
+
+    fn commit_coalesced_undo(&mut self) {
+        self.undo.commit_coalesced();
+        self.prune_assets_if_history_evicted();
     }
 
     pub fn playhead(&self) -> Tick {
@@ -267,7 +279,7 @@ impl AppState {
     /// Open a modal interactive drag session (auto-committing any prior session or coalesced burst).
     pub(crate) fn begin_session(&mut self, kind: SessionKind) {
         self.commit_session();
-        self.undo.commit_coalesced();
+        self.commit_coalesced_undo();
         self.session = Some(InteractiveSession {
             kind,
             pre_edit: None,
@@ -324,7 +336,7 @@ impl AppState {
 
     /// Apply a standalone (non-session) `Command` and schedule audio engine synchronization.
     fn apply_command(&mut self, cmd: Command) -> CommandOutcome {
-        self.undo.commit_coalesced();
+        self.commit_coalesced_undo();
         self.apply_non_session(cmd)
     }
 
@@ -332,6 +344,7 @@ impl AppState {
     fn apply_tempo_scroll(&mut self, next_bpm: f64) -> CommandOutcome {
         self.undo
             .continue_coalesced(Instant::now(), SCROLL_UNDO_COALESCE_WINDOW);
+        self.prune_assets_if_history_evicted();
         self.apply_non_session(Command::SetTempo(next_bpm))
     }
 
@@ -357,26 +370,32 @@ impl AppState {
     fn undo(&mut self) -> bool {
         let project = &self.project;
         let selected_clip = self.selected_clip;
-        let Some(prev) = self.undo.undo(|| UndoEntry {
+        let prev = self.undo.undo(|| UndoEntry {
             project: project.clone(),
             selected_clip,
-        }) else {
+        });
+        let Some(prev) = prev else {
+            self.prune_assets_if_history_evicted();
             return false;
         };
         self.restore_undo_entry(prev);
+        self.prune_assets_if_history_evicted();
         true
     }
 
     fn redo(&mut self) -> bool {
         let project = &self.project;
         let selected_clip = self.selected_clip;
-        let Some(next) = self.undo.redo(|| UndoEntry {
+        let next = self.undo.redo(|| UndoEntry {
             project: project.clone(),
             selected_clip,
-        }) else {
+        });
+        let Some(next) = next else {
+            self.prune_assets_if_history_evicted();
             return false;
         };
         self.restore_undo_entry(next);
+        self.prune_assets_if_history_evicted();
         true
     }
 
@@ -552,7 +571,7 @@ impl AppState {
     /// Finalize an active interactive session (resolving clip overlaps and pushing one undo step).
     pub fn commit_session(&mut self) {
         let Some(mut session) = self.session.take() else {
-            self.undo.commit_coalesced();
+            self.commit_coalesced_undo();
             return;
         };
         if let SessionKind::Clip(drag) = session.kind {
@@ -676,6 +695,7 @@ impl AppState {
     pub fn sync_from_audio(&mut self) {
         let now = Instant::now();
         self.undo.expire_coalesced(now, SCROLL_UNDO_COALESCE_WINDOW);
+        self.prune_assets_if_history_evicted();
 
         let dt_sec = self.meters.dt_since(now);
         let _ = self.bounce.expire_feedback(now);
@@ -721,7 +741,7 @@ impl AppState {
         };
         let track_id = clip.track_id;
         let next_start = clip.end();
-        self.undo.commit_coalesced();
+        self.commit_coalesced_undo();
         let pre_edit = self.capture_undo_entry();
         if let CommandOutcome::CreatedClip(new_id) = self.project.apply(
             Command::DuplicateClip {
@@ -992,6 +1012,52 @@ mod tests {
         // Making a new edit clears Redo and prunes the now-unreachable asset from AssetStore.
         assert!(app.perform(AppAction::ApplyCommand(Command::SetTempo(130.0))));
         assert!(!app.assets().contains(asset_id));
+    }
+
+    #[test]
+    fn bpm_scroll_after_undo_immediately_prunes_unreachable_asset_and_expiry_eviction_prunes() {
+        let mut app = AppState::demo_offline();
+        let audio = Arc::new(AudioData {
+            sample_rate: 48_000,
+            channels: vec![vec![0.25; 4800]],
+            mono_mix: vec![0.25; 4800],
+        });
+
+        assert!(app.insert_decoded_audio("scroll.wav".to_string(), audio.clone(), None, None));
+        let added_clip = app.selected_clip.expect("new clip selected");
+        let asset_id = app.project().clip(added_clip).unwrap().asset_id.unwrap();
+
+        // Undo keeps asset alive for Redo.
+        assert!(app.perform(AppAction::Undo));
+        assert!(app.assets().contains(asset_id));
+
+        // Coalesced BPM scroll invalidates Redo immediately and prunes the unreachable asset.
+        assert!(app.perform(AppAction::ScrollTempo(125.0)));
+        assert!(!app.assets().contains(asset_id));
+        assert!(!app.perform(AppAction::Redo));
+
+        // Second scenario: an imported clip is deleted and pushed to the oldest slot of undo history,
+        // then evicted when a coalesced BPM scroll commits via `commit_session` (idle path).
+        app.commit_session();
+        assert!(app.insert_decoded_audio("evict.wav".to_string(), audio, None, None));
+        let clip2 = app.selected_clip.unwrap();
+        let asset2 = app.project().clip(clip2).unwrap().asset_id.unwrap();
+        assert!(app.perform(AppAction::DeleteSelectedClip));
+        assert!(app.assets().contains(asset2));
+
+        // Push 99 more standalone edits so the snapshot holding `asset2` sits at `undo_stack[0]`.
+        for i in 0..99 {
+            let bpm = 90.0 + (i % 50) as f64;
+            assert!(app.perform(AppAction::ApplyCommand(Command::SetTempo(bpm))));
+        }
+        assert!(app.assets().contains(asset2));
+
+        // Open a coalesced BPM scroll burst, then commit it on the idle `commit_session` path:
+        // pushing the burst evicts `undo_stack[0]` and must immediately prune `asset2`.
+        assert!(app.perform(AppAction::ScrollTempo(141.0)));
+        assert!(app.assets().contains(asset2));
+        app.commit_session();
+        assert!(!app.assets().contains(asset2));
     }
 
     #[test]
