@@ -757,6 +757,39 @@ impl<'a> PaintCx<'a> {
         );
         self.scene.record_glyph_range(range);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_ellipsis(
+        &mut self,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        text: &str,
+        size: f32,
+        face: FontFace,
+        color: Color,
+    ) {
+        let fitted = self
+            .fonts
+            .fit_text_with_ellipsis(text, max_w, size, face, self.scale_factor)
+            .into_owned();
+        if fitted.is_empty() {
+            return;
+        }
+        let clip = self.current_clip();
+        let range = self.fonts.push_text(
+            x,
+            y,
+            &fitted,
+            size,
+            face,
+            self.scale_factor,
+            color,
+            clip,
+            &mut self.scene.glyphs,
+        );
+        self.scene.record_glyph_range(range);
+    }
 }
 
 /// Three-phase UI element lifecycle: layout (`measure`/`arrange`), `prepaint`, and `paint`.

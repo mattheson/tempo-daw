@@ -127,6 +127,8 @@ pub struct LayoutStyle {
     pub width: Size,
     pub height: Size,
     pub min_width: f32,
+    /// Relative flex-shrink weight along the parent's main axis when children overflow.
+    pub shrink: f32,
     pub padding: Edges,
     pub gap: f32,
     pub scroll_y: f32,
@@ -176,6 +178,75 @@ pub fn arrange_children(
     }
 
     let remaining = (inner_main - fixed_sum - total_gaps).max(0.0);
+    let overflow = (fixed_sum + total_gaps - inner_main).max(0.0);
+
+    // Resolve `shrink` reductions when fixed/auto children overflow `inner_main`.
+    let shrink_deltas = if overflow > 0.0 && child_styles.iter().any(|cs| cs.shrink > 0.0) {
+        let mut deltas = vec![0.0f32; count];
+        let mut frozen = vec![false; count];
+        let mut max_shrink = vec![0.0f32; count];
+        let mut active_weight = 0.0f32;
+        for (i, cs) in child_styles.iter().enumerate() {
+            if cs.shrink <= 0.0 {
+                frozen[i] = true;
+                continue;
+            }
+            let main_spec = match style.axis {
+                Axis::Row => cs.width,
+                Axis::Col => cs.height,
+            };
+            let base = match main_spec {
+                Size::Px(px) => px,
+                Size::Auto => match style.axis {
+                    Axis::Row => child_measured[i].0,
+                    Axis::Col => child_measured[i].1,
+                },
+                Size::Grow(_) => 0.0,
+            };
+            let min_main = match style.axis {
+                Axis::Row => cs.min_width,
+                Axis::Col => 0.0,
+            };
+            let avail = (base - min_main).max(0.0);
+            if avail > 0.0 {
+                max_shrink[i] = avail;
+                active_weight += cs.shrink;
+            } else {
+                frozen[i] = true;
+            }
+        }
+        let mut rem_overflow = overflow;
+        loop {
+            if rem_overflow <= 0.0 || active_weight <= 0.0 {
+                break;
+            }
+            let mut froze_any = false;
+            for (i, cs) in child_styles.iter().enumerate() {
+                if frozen[i] {
+                    continue;
+                }
+                let share = rem_overflow * (cs.shrink / active_weight);
+                if share >= max_shrink[i] {
+                    deltas[i] = max_shrink[i];
+                    frozen[i] = true;
+                    rem_overflow = (rem_overflow - max_shrink[i]).max(0.0);
+                    active_weight -= cs.shrink;
+                    froze_any = true;
+                }
+            }
+            if !froze_any {
+                for (i, cs) in child_styles.iter().enumerate() {
+                    if !frozen[i] {
+                        deltas[i] = (rem_overflow * (cs.shrink / active_weight)).min(max_shrink[i]);
+                    }
+                }
+                break;
+            }
+        }
+        Some(deltas)
+    } else {
+        None
+    };
 
     // Resolve `Size::Grow` shares, freezing any child whose share falls below its `min_width`.
     let grow_sizes = if grow_sum > 0.0
@@ -252,9 +323,10 @@ pub fn arrange_children(
             Axis::Col => (child_measured[i].1, child_measured[i].0),
         };
 
+        let shrink_by = shrink_deltas.as_ref().map_or(0.0, |d| d[i]);
         let child_main = match main_spec {
-            Size::Px(px) => px,
-            Size::Auto => measured_main,
+            Size::Px(px) => (px - shrink_by).max(0.0),
+            Size::Auto => (measured_main - shrink_by).max(0.0),
             Size::Grow(w) => {
                 if let Some(sizes) = &grow_sizes {
                     sizes[i]
@@ -300,4 +372,48 @@ pub fn arrange_children(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrange_children_shrinks_only_shrinkable_items_on_overflow() {
+        let style = LayoutStyle {
+            axis: Axis::Row,
+            gap: 10.0,
+            ..Default::default()
+        };
+        let child_styles = [
+            LayoutStyle {
+                width: Size::Auto,
+                height: Size::Auto,
+                ..Default::default()
+            },
+            LayoutStyle {
+                width: Size::Auto,
+                height: Size::Auto,
+                shrink: 1.0,
+                ..Default::default()
+            },
+            LayoutStyle {
+                width: Size::Auto,
+                height: Size::Auto,
+                ..Default::default()
+            },
+        ];
+        // Total intrinsic = 100 + 500 + 80 + 20 (gaps) = 700 > 400 -> shrink middle by 300 -> 200.
+        let measured = [(100.0, 20.0), (500.0, 20.0), (80.0, 20.0)];
+        let rects = arrange_children(
+            Rect::new(0.0, 0.0, 400.0, 24.0),
+            style,
+            &child_styles,
+            &measured,
+        );
+        assert!((rects[0].w - 100.0).abs() < 1e-3);
+        assert!((rects[1].w - 200.0).abs() < 1e-3);
+        assert!((rects[2].w - 80.0).abs() < 1e-3);
+        assert!((rects[2].right() - 400.0).abs() < 1e-3);
+    }
 }

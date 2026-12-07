@@ -11,6 +11,7 @@ pub struct Text<'a> {
     font_size: f32,
     face: FontFace,
     color: Color,
+    ellipsis: bool,
     bounds: Rect,
 }
 
@@ -20,6 +21,7 @@ pub fn text<'a>(content: impl Into<Cow<'a, str>>) -> Text<'a> {
         font_size: 12.0,
         face: FontFace::UiRegular,
         color: Color::srgb(236, 237, 239, 1.0),
+        ellipsis: false,
         bounds: Rect::default(),
     }
 }
@@ -49,6 +51,12 @@ impl<'a> Text<'a> {
         self.color = color;
         self
     }
+
+    /// Allow this text element to shrink below its intrinsic width and ellipsize with `'…'`.
+    pub fn ellipsis(mut self) -> Self {
+        self.ellipsis = true;
+        self
+    }
 }
 
 impl<S> Element<S> for Text<'_> {
@@ -56,6 +64,7 @@ impl<S> Element<S> for Text<'_> {
         LayoutStyle {
             width: Size::Auto,
             height: Size::Auto,
+            shrink: if self.ellipsis { 1.0 } else { 0.0 },
             ..Default::default()
         }
     }
@@ -72,13 +81,25 @@ impl<S> Element<S> for Text<'_> {
     fn prepaint(&mut self, _cx: &mut PrepaintCx<S>) {}
 
     fn paint(&mut self, cx: &mut PaintCx) {
-        cx.draw_text(
-            self.bounds.x,
-            self.bounds.y,
-            &self.content,
-            self.font_size,
-            self.face,
-            self.color,
-        );
+        if self.ellipsis {
+            cx.draw_text_ellipsis(
+                self.bounds.x,
+                self.bounds.y,
+                self.bounds.w,
+                &self.content,
+                self.font_size,
+                self.face,
+                self.color,
+            );
+        } else {
+            cx.draw_text(
+                self.bounds.x,
+                self.bounds.y,
+                &self.content,
+                self.font_size,
+                self.face,
+                self.color,
+            );
+        }
     }
 }

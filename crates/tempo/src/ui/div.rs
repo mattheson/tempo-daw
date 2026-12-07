@@ -85,6 +85,11 @@ impl<'a, S> Div<'a, S> {
         self
     }
 
+    pub fn shrink(mut self) -> Self {
+        self.style.shrink = 1.0;
+        self
+    }
+
     pub fn h(mut self, px: f32) -> Self {
         self.style.height = Size::Px(px);
         self

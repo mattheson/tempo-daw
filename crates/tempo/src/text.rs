@@ -124,6 +124,71 @@ impl FontSystem {
         (width_phys / scale, line_h)
     }
 
+    /// Return `text` unchanged if it fits within `max_width_logical`, otherwise return the longest
+    /// UTF-8 prefix followed by `'…'` that fits within `max_width_logical`.
+    pub fn fit_text_with_ellipsis<'a>(
+        &self,
+        text: &'a str,
+        max_width_logical: f32,
+        size_logical: f32,
+        face: FontFace,
+        scale: f32,
+    ) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
+
+        if text.is_empty() || max_width_logical <= 0.0 {
+            return Cow::Borrowed("");
+        }
+        let max_w_phys = max_width_logical * scale;
+        let size_phys = (size_logical * scale).round().max(1.0);
+        let font = self.font(face);
+
+        let mut total_w = 0.0f32;
+        let mut prev: Option<char> = None;
+        for ch in text.chars() {
+            if let Some(p) = prev {
+                if let Some(kern) = font.horizontal_kern(p, ch, size_phys) {
+                    total_w += kern;
+                }
+            }
+            total_w += font.metrics(ch, size_phys).advance_width;
+            prev = Some(ch);
+        }
+        if total_w <= max_w_phys + 0.5 {
+            return Cow::Borrowed(text);
+        }
+
+        const ELLIPSIS: char = '\u{2026}';
+        let ellipsis_w = font.metrics(ELLIPSIS, size_phys).advance_width;
+        if max_w_phys < ellipsis_w {
+            return Cow::Borrowed("");
+        }
+
+        let mut acc_w = 0.0f32;
+        let mut prev: Option<char> = None;
+        let mut fit_end = 0usize;
+        for (idx, ch) in text.char_indices() {
+            let kern_prev = prev
+                .and_then(|p| font.horizontal_kern(p, ch, size_phys))
+                .unwrap_or(0.0);
+            let adv = font.metrics(ch, size_phys).advance_width;
+            let next_w = acc_w + kern_prev + adv;
+            let kern_ell = font.horizontal_kern(ch, ELLIPSIS, size_phys).unwrap_or(0.0);
+            if next_w + kern_ell + ellipsis_w <= max_w_phys + 0.5 {
+                acc_w = next_w;
+                fit_end = idx + ch.len_utf8();
+                prev = Some(ch);
+            } else {
+                break;
+            }
+        }
+
+        let mut out = String::with_capacity(fit_end + ELLIPSIS.len_utf8());
+        out.push_str(&text[..fit_end]);
+        out.push(ELLIPSIS);
+        Cow::Owned(out)
+    }
+
     /// Rasterize missing glyphs into the shelf atlas and emit `GlyphInstance`s into `batch`.
     /// Returns the index range of newly pushed glyphs.
     #[allow(clippy::too_many_arguments)]
