@@ -71,66 +71,18 @@ impl Theme {
         Color::srgb(242, 169, 59, 1.0) // #F2A93B
     }
 
-    // Semantic role accessors mapped onto the core tokens.
-    pub fn header_bg() -> Color {
-        Self::panel()
+    // Derived interactive and overlay tokens.
+    pub fn hover_tint(base: Color) -> Color {
+        base.mix_oklab(Color::WHITE, 0.14)
     }
-    pub fn panel_divider() -> Color {
-        Self::line2()
-    }
-    pub fn label_muted() -> Color {
-        Self::text_tertiary()
-    }
-    pub fn label_subtle() -> Color {
-        Self::text_disabled()
-    }
-    pub fn pill_idle() -> Color {
-        Self::control()
-    }
-    pub fn pill_hover() -> Color {
-        Self::control_hover()
-    }
-    pub fn pill_active() -> Color {
-        Self::raised()
-    }
-    pub fn ruler_bg() -> Color {
-        Self::panel()
-    }
-    pub fn ruler_label() -> Color {
-        Self::text_secondary()
-    }
-    pub fn playhead() -> Color {
-        Self::accent()
+    pub fn active_tint(base: Color) -> Color {
+        base.mix_oklab(Color::BLACK, 0.14)
     }
     pub fn insert_marker() -> Color {
         Self::text_primary().with_alpha(0.60)
     }
-    pub fn lane_divider() -> Color {
-        Self::line()
-    }
-    pub fn grid_major() -> Color {
-        Self::line2()
-    }
-    pub fn grid_beat() -> Color {
-        Self::line()
-    }
     pub fn grid_sub() -> Color {
         Color::srgb(255, 255, 255, 0.03)
-    }
-    pub fn clip_selected_border() -> Color {
-        Self::text_primary()
-    }
-    pub fn loop_active() -> Color {
-        Self::accent()
-    }
-    pub fn loop_active_hover() -> Color {
-        Self::accent().mix_oklab(Color::WHITE, 0.14)
-    }
-    pub fn loop_inactive() -> Color {
-        Self::text_disabled()
-    }
-    pub fn loop_inactive_hover() -> Color {
-        Self::text_tertiary()
     }
     pub fn loop_region_tint() -> Color {
         Self::accent().with_alpha(0.06)

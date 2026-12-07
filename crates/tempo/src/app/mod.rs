@@ -35,37 +35,31 @@ struct SessionCursor {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DragKind {
-    Move {
-        orig_start: Tick,
-        alt_duplicate_pending: bool,
-    },
-    TrimLeft {
-        orig_start: Tick,
-        orig_source_offset: u64,
-    },
-    TrimRight {
-        orig_start: Tick,
-        orig_length: Tick,
-    },
+    Move { alt_duplicate_pending: bool },
+    TrimLeft { orig_source_offset: u64 },
+    TrimRight { orig_length: Tick },
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClipDrag {
     pub(crate) clip_id: ClipId,
     pub(crate) grab_beat: f64,
+    pub(crate) orig_start: Tick,
     pub(crate) kind: DragKind,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LoopDragKind {
-    Move { orig_start: Tick, orig_end: Tick },
-    ResizeLeft { orig_start: Tick, orig_end: Tick },
-    ResizeRight { orig_start: Tick, orig_end: Tick },
+    Move,
+    ResizeLeft,
+    ResizeRight,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoopDrag {
     pub(crate) grab_beat: f64,
+    pub(crate) orig_start: Tick,
+    pub(crate) orig_end: Tick,
     pub(crate) kind: LoopDragKind,
 }
 
@@ -540,28 +534,12 @@ impl AppState {
 
     /// Finalize an active interactive session (resolving clip overlaps and pushing one undo step).
     pub fn commit_session(&mut self) {
-        let Some(mut session) = self.session.take() else {
+        if let Some(drag) = self.clip_drag() {
+            self.apply_session_command(Command::ResolveClipOverlaps(drag.clip_id));
+        }
+        let Some(session) = self.session.take() else {
             return;
         };
-        if let SessionKind::Clip(drag) = session.kind {
-            let pre = session.pre_edit.is_none().then(|| self.capture_undo_entry());
-            if self
-                .project
-                .apply(Command::ResolveClipOverlaps(drag.clip_id), &self.assets)
-                != CommandOutcome::NoOp
-            {
-                if let Some(entry) = pre {
-                    session.pre_edit = Some(entry);
-                }
-                if self
-                    .selected_clip
-                    .is_some_and(|id| self.project.clip(id).is_none())
-                {
-                    self.selected_clip = None;
-                }
-                self.audio_dirty = true;
-            }
-        }
         if let Some(pre_edit) = session.pre_edit {
             self.undo.push(pre_edit);
         }
@@ -690,12 +668,9 @@ impl AppState {
         let Some(clip_id) = self.selected_clip else {
             return false;
         };
-        // Apply before clearing selection so the captured undo entry preserves `selected_clip`.
-        let deleted = self.apply_command(Command::DeleteClip(clip_id)) != CommandOutcome::NoOp;
-        if deleted {
-            self.selected_clip = None;
-        }
-        deleted
+        // `after_project_mutation` clears `selected_clip` once removed, while the pre-edit
+        // undo entry captured beforehand preserves the prior selection.
+        self.apply_command(Command::DeleteClip(clip_id)) != CommandOutcome::NoOp
     }
 
     fn duplicate_selected_clip(&mut self) -> bool {
@@ -708,24 +683,22 @@ impl AppState {
         let track_id = clip.track_id;
         let next_start = clip.end();
         let pre_edit = self.capture_undo_entry();
-        if let CommandOutcome::CreatedClip(new_id) = self.project.apply(
+        let CommandOutcome::CreatedClip(new_id) = self.project.apply(
             Command::DuplicateClip {
                 clip_id,
                 track_id,
                 start: next_start,
             },
             &self.assets,
-        ) {
-            self.project
-                .apply(Command::ResolveClipOverlaps(new_id), &self.assets);
-            self.undo.push(pre_edit);
-            self.selected_clip = Some(new_id);
-            self.audio_dirty = true;
-            self.prune_unreferenced_assets();
-            true
-        } else {
-            false
-        }
+        ) else {
+            return false;
+        };
+        self.project
+            .apply(Command::ResolveClipOverlaps(new_id), &self.assets);
+        self.undo.push(pre_edit);
+        self.selected_clip = Some(new_id);
+        self.after_project_mutation();
+        true
     }
 
     /// Split the selected clip at `insert_marker`, selecting the newly created right half.
@@ -1143,8 +1116,8 @@ mod tests {
         app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_b,
             grab_beat: 8.0,
+            orig_start: Tick::from_beats(8.0),
             kind: DragKind::Move {
-                orig_start: Tick::from_beats(8.0),
                 alt_duplicate_pending: false,
             },
         }));
@@ -1234,8 +1207,8 @@ mod tests {
         app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
             grab_beat: 0.0,
+            orig_start: Tick::ZERO,
             kind: DragKind::Move {
-                orig_start: Tick::ZERO,
                 alt_duplicate_pending: false,
             },
         }));
@@ -1305,8 +1278,8 @@ mod tests {
         app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: placeholder_id,
             grab_beat: 32.0,
+            orig_start: Tick::from_beats(32.0),
             kind: DragKind::Move {
-                orig_start: Tick::from_beats(32.0),
                 alt_duplicate_pending: false,
             },
         }));
@@ -1369,8 +1342,8 @@ mod tests {
         app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
             grab_beat: 0.0,
+            orig_start: Tick::ZERO,
             kind: DragKind::Move {
-                orig_start: Tick::ZERO,
                 alt_duplicate_pending: false,
             },
         }));
@@ -1397,8 +1370,8 @@ mod tests {
         app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
             grab_beat: 0.0,
+            orig_start: Tick::ZERO,
             kind: DragKind::Move {
-                orig_start: Tick::ZERO,
                 alt_duplicate_pending: false,
             },
         }));
@@ -1441,8 +1414,8 @@ mod tests {
         app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
             grab_beat: 0.0,
+            orig_start: Tick::ZERO,
             kind: DragKind::Move {
-                orig_start: Tick::ZERO,
                 alt_duplicate_pending: true,
             },
         }));
@@ -1459,8 +1432,8 @@ mod tests {
         app.update_clip_drag(ClipDrag {
             clip_id: dup_id,
             grab_beat: 0.0,
+            orig_start: Tick::ZERO,
             kind: DragKind::Move {
-                orig_start: Tick::ZERO,
                 alt_duplicate_pending: false,
             },
         });
@@ -1509,8 +1482,8 @@ mod tests {
         app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
             grab_beat: 8.0,
+            orig_start: Tick::ZERO,
             kind: DragKind::TrimRight {
-                orig_start: Tick::ZERO,
                 orig_length: Tick::from_beats(8.0),
             },
         }));

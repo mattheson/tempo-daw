@@ -9,7 +9,7 @@ use crate::app::{AppState, ClipDrag, DragKind, SessionKind};
 use crate::arrangement::{COMPACT_TRACK_HEIGHT, snap_px};
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::quad::{ClipRect, Color};
-use crate::ui::{CursorHint, ElementId, FontFace, PaintCx, PrepaintCx, Rect};
+use crate::ui::{CursorHint, ElementId, FontFace, Modifiers, PaintCx, PrepaintCx, Rect};
 use crate::viewport::Viewport;
 
 const CLIP_PAD_Y: f32 = 3.0;
@@ -89,14 +89,42 @@ pub(crate) fn prepaint_clip(
             cx,
         );
     }
-    prepaint_clip_header(
-        cid,
+    register_clip_drag_handle(
+        clip_header_id(cid),
         Rect::new(rect.x, rect.y, rect.w, header_h),
+        None,
+        cid,
         timeline_bounds,
+        |_, mods| DragKind::Move {
+            alt_duplicate_pending: mods.alt,
+        },
         cx,
     );
     if rect.w >= 6.0 {
-        prepaint_clip_trim_handles(cid, rect, timeline_bounds.x, cx);
+        // Adaptive handle width keeps narrow clips trimmable without forcing zoom-in.
+        let handle_w = (rect.w * 0.25).min(MAX_TRIM_HANDLE_W).max(2.0);
+        register_clip_drag_handle(
+            clip_trim_left_id(cid),
+            Rect::new(rect.x, rect.y, handle_w, rect.h),
+            Some(CursorHint::EwResize),
+            cid,
+            timeline_bounds,
+            |clip, _| DragKind::TrimLeft {
+                orig_source_offset: clip.source_offset_samples,
+            },
+            cx,
+        );
+        register_clip_drag_handle(
+            clip_trim_right_id(cid),
+            Rect::new(rect.right() - handle_w, rect.y, handle_w, rect.h),
+            Some(CursorHint::EwResize),
+            cid,
+            timeline_bounds,
+            |clip, _| DragKind::TrimRight {
+                orig_length: clip.length,
+            },
+            cx,
+        );
     }
 }
 
@@ -113,222 +141,148 @@ fn prepaint_clip_body(
         app.selected_clip = Some(cid);
         app.commit_session();
         let beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
-        let bypass_snap = ev.modifiers.command();
-        let tick = app.viewport.snap_tick(beat, bypass_snap);
+        let tick = app.viewport.snap_tick(beat, ev.modifiers.command());
         app.place_insert_marker(tick);
     });
 }
 
-fn prepaint_clip_header(
+fn register_clip_drag_handle(
+    id: ElementId,
+    rect: Rect,
+    cursor: Option<CursorHint>,
     cid: ClipId,
-    header_rect: Rect,
     timeline_bounds: Rect,
+    make_kind: fn(&AudioClip, Modifiers) -> DragKind,
     cx: &mut PrepaintCx<AppState>,
 ) {
     let timeline_origin_x = timeline_bounds.x;
     let timeline_origin_y = timeline_bounds.y;
-    let header_id = clip_header_id(cid);
-    cx.insert_hitbox(header_id, header_rect);
-    cx.on_mouse_down(header_id, move |ev, app: &mut AppState| {
+    cx.insert_hitbox(id, rect);
+    if let Some(cursor) = cursor {
+        cx.set_cursor(id, cursor);
+    }
+    cx.on_mouse_down(id, move |ev, app: &mut AppState| {
         let Some(clip) = app.project().clip(cid) else {
             return;
         };
         let orig_start = clip.start;
+        let kind = make_kind(clip, ev.modifiers);
         let grab_beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
         app.selected_clip = Some(cid);
         app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: cid,
             grab_beat,
-            kind: DragKind::Move {
-                orig_start,
-                alt_duplicate_pending: ev.modifiers.alt,
-            },
+            orig_start,
+            kind,
         }));
     });
-    cx.on_drag(header_id, move |ev, app: &mut AppState| {
+    cx.on_drag(id, move |ev, app: &mut AppState| {
         let Some(mut drag) = app.clip_drag() else {
             return;
         };
-        let DragKind::Move {
-            orig_start,
-            alt_duplicate_pending,
-        } = drag.kind
-        else {
-            return;
-        };
-
         let delta_beats = app.viewport.x_to_beat(ev.x, timeline_origin_x) - drag.grab_beat;
         let bypass_snap = ev.modifiers.command();
-        let target_start = app
-            .viewport
-            .snap_tick(orig_start.to_beats() + delta_beats, bypass_snap);
 
-        let track_count = app.project().tracks.len();
-        let Some(row) = app
-            .viewport
-            .track_row_at_y(ev.y, timeline_origin_y, track_count)
-        else {
-            return;
-        };
-        let target_track = app.project().tracks[row].id;
+        match drag.kind {
+            DragKind::Move {
+                alt_duplicate_pending,
+            } => {
+                let target_start = app
+                    .viewport
+                    .snap_tick(drag.orig_start.to_beats() + delta_beats, bypass_snap);
+                let track_count = app.project().tracks.len();
+                let Some(row) = app
+                    .viewport
+                    .track_row_at_y(ev.y, timeline_origin_y, track_count)
+                else {
+                    return;
+                };
+                let target_track = app.project().tracks[row].id;
 
-        // Defer Alt-duplication until the pointer reaches a valid, distinct slot so accidental
-        // Alt-clicks, tiny snapped drags, or off-track drags never create a no-op duplicate.
-        if alt_duplicate_pending {
-            let Some(orig_track) = app.project().clip(drag.clip_id).map(|c| c.track_id) else {
-                return;
-            };
-            if target_track == orig_track && target_start == orig_start {
-                return;
-            }
-            if let CommandOutcome::CreatedClip(new_id) =
-                app.apply_session_command(Command::DuplicateClip {
+                // Defer Alt-duplication until the pointer reaches a valid, distinct slot so accidental
+                // Alt-clicks, tiny snapped drags, or off-track drags never create a no-op duplicate.
+                if alt_duplicate_pending {
+                    let Some(orig_track) = app.project().clip(drag.clip_id).map(|c| c.track_id)
+                    else {
+                        return;
+                    };
+                    if target_track == orig_track && target_start == drag.orig_start {
+                        return;
+                    }
+                    if let CommandOutcome::CreatedClip(new_id) =
+                        app.apply_session_command(Command::DuplicateClip {
+                            clip_id: drag.clip_id,
+                            track_id: target_track,
+                            start: target_start,
+                        })
+                    {
+                        drag.clip_id = new_id;
+                        app.selected_clip = Some(new_id);
+                        drag.kind = DragKind::Move {
+                            alt_duplicate_pending: false,
+                        };
+                        app.update_clip_drag(drag);
+                    }
+                    return;
+                }
+
+                app.apply_session_command(Command::MoveClip {
                     clip_id: drag.clip_id,
                     track_id: target_track,
                     start: target_start,
-                })
-            {
-                drag.clip_id = new_id;
-                app.selected_clip = Some(new_id);
-                drag.kind = DragKind::Move {
-                    orig_start,
-                    alt_duplicate_pending: false,
-                };
-                app.update_clip_drag(drag);
+                });
             }
-            return;
+            DragKind::TrimLeft { orig_source_offset } => {
+                let new_start = app
+                    .viewport
+                    .snap_tick(drag.orig_start.to_beats() + delta_beats, bypass_snap);
+                app.apply_session_command(Command::TrimClipLeft {
+                    clip_id: drag.clip_id,
+                    new_start,
+                    anchor: Some(TrimAnchor {
+                        start: drag.orig_start,
+                        source_offset_samples: orig_source_offset,
+                    }),
+                });
+            }
+            DragKind::TrimRight { orig_length } => {
+                let target_end = app.viewport.snap_tick(
+                    (drag.orig_start + orig_length).to_beats() + delta_beats,
+                    bypass_snap,
+                );
+                let new_length = (target_end - drag.orig_start).max(MIN_CLIP_LENGTH);
+                app.apply_session_command(Command::TrimClipRight {
+                    clip_id: drag.clip_id,
+                    new_length,
+                });
+            }
         }
-
-        app.apply_session_command(Command::MoveClip {
-            clip_id: drag.clip_id,
-            track_id: target_track,
-            start: target_start,
-        });
     });
 }
 
-fn prepaint_clip_trim_handles(
-    cid: ClipId,
-    rect: Rect,
-    timeline_origin_x: f32,
-    cx: &mut PrepaintCx<AppState>,
-) {
-    // Adaptive handle width keeps narrow clips trimmable without forcing zoom-in.
-    let handle_w = (rect.w * 0.25).min(MAX_TRIM_HANDLE_W).max(2.0);
-
-    let left_id = clip_trim_left_id(cid);
-    cx.insert_hitbox(left_id, Rect::new(rect.x, rect.y, handle_w, rect.h));
-    cx.set_cursor(left_id, CursorHint::EwResize);
-    cx.on_mouse_down(left_id, move |ev, app: &mut AppState| {
-        let Some(clip) = app.project().clip(cid) else {
-            return;
-        };
-        let orig_start = clip.start;
-        let orig_source_offset = clip.source_offset_samples;
-        let grab_beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
-        app.selected_clip = Some(cid);
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: cid,
-            grab_beat,
-            kind: DragKind::TrimLeft {
-                orig_start,
-                orig_source_offset,
-            },
-        }));
-    });
-    cx.on_drag(left_id, move |ev, app: &mut AppState| {
-        let Some(drag) = app.clip_drag() else {
-            return;
-        };
-        let DragKind::TrimLeft {
-            orig_start,
-            orig_source_offset,
-        } = drag.kind
-        else {
-            return;
-        };
-        let delta_beats = app.viewport.x_to_beat(ev.x, timeline_origin_x) - drag.grab_beat;
-        let bypass_snap = ev.modifiers.command();
-        let new_start = app
-            .viewport
-            .snap_tick(orig_start.to_beats() + delta_beats, bypass_snap);
-
-        app.apply_session_command(Command::TrimClipLeft {
-            clip_id: drag.clip_id,
-            new_start,
-            anchor: Some(TrimAnchor {
-                start: orig_start,
-                source_offset_samples: orig_source_offset,
-            }),
-        });
-    });
-
-    let right_id = clip_trim_right_id(cid);
-    cx.insert_hitbox(
-        right_id,
-        Rect::new(rect.right() - handle_w, rect.y, handle_w, rect.h),
-    );
-    cx.set_cursor(right_id, CursorHint::EwResize);
-    cx.on_mouse_down(right_id, move |ev, app: &mut AppState| {
-        let Some(clip) = app.project().clip(cid) else {
-            return;
-        };
-        let orig_start = clip.start;
-        let orig_length = clip.length;
-        let grab_beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
-        app.selected_clip = Some(cid);
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: cid,
-            grab_beat,
-            kind: DragKind::TrimRight {
-                orig_start,
-                orig_length,
-            },
-        }));
-    });
-    cx.on_drag(right_id, move |ev, app: &mut AppState| {
-        let Some(drag) = app.clip_drag() else {
-            return;
-        };
-        let DragKind::TrimRight {
-            orig_start,
-            orig_length,
-        } = drag.kind
-        else {
-            return;
-        };
-        let delta_beats = app.viewport.x_to_beat(ev.x, timeline_origin_x) - drag.grab_beat;
-        let bypass_snap = ev.modifiers.command();
-        let target_end = app.viewport.snap_tick(
-            (orig_start + orig_length).to_beats() + delta_beats,
-            bypass_snap,
-        );
-        let new_length = (target_end - orig_start).max(MIN_CLIP_LENGTH);
-        app.apply_session_command(Command::TrimClipRight {
-            clip_id: drag.clip_id,
-            new_length,
-        });
-    });
+/// Shared read-only context passed when painting clips in a timeline frame.
+pub(crate) struct ClipPaintCx<'a> {
+    pub project: &'a Project,
+    pub assets: &'a AssetStore,
+    pub vp: &'a Viewport,
+    pub active_drag_clip: Option<ClipId>,
+    pub any_solo: bool,
+    pub outer_clip: ClipRect,
 }
 
 /// Paint one clip using the OKLab tint recipe, subtle 16px header strip, waveform, and hover trim edges.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_clip(
     item: &AudioClip,
     track: &Track,
     rect: Rect,
-    project: &Project,
-    assets: &AssetStore,
-    vp: &Viewport,
     selected: bool,
-    active_drag_clip: Option<ClipId>,
-    audible: bool,
-    outer_clip: ClipRect,
+    ctx: &ClipPaintCx<'_>,
     cx: &mut PaintCx,
 ) {
     let cid = item.id;
-    let is_drag_target = active_drag_clip == Some(cid);
-    let suppress_orig_active = active_drag_clip.is_some() && !is_drag_target;
+    let audible = track.is_audible(ctx.any_solo);
+    let is_drag_target = ctx.active_drag_clip == Some(cid);
+    let suppress_orig_active = ctx.active_drag_clip.is_some() && !is_drag_target;
     let header_hot = cx.is_hovered(clip_header_id(cid))
         || (!suppress_orig_active && cx.is_active(clip_header_id(cid)))
         || is_drag_target;
@@ -362,7 +316,7 @@ pub(crate) fn paint_clip(
     let body_fill = lane_bg.mix_oklab(hue, fill_ratio);
 
     let border_color = if selected {
-        Theme::clip_selected_border()
+        Theme::text_primary()
     } else if !audible {
         lane_bg.mix_oklab(hue, 0.26)
     } else if hovered {
@@ -388,7 +342,7 @@ pub(crate) fn paint_clip(
         border_color,
     );
 
-    let show_header = vp.track_height >= COMPACT_TRACK_HEIGHT;
+    let show_header = ctx.vp.track_height >= COMPACT_TRACK_HEIGHT;
     let header_h = if show_header { CLIP_HEADER_H } else { 0.0 };
     if show_header {
         let header_ratio = if !audible {
@@ -408,23 +362,12 @@ pub(crate) fn paint_clip(
             lane_bg.mix_oklab(hue, header_ratio),
             border_color.with_alpha(if selected { 0.35 } else { 0.55 }),
             ink,
-            outer_clip,
+            ctx.outer_clip,
             cx,
         );
     }
 
-    paint_clip_waveform(
-        item,
-        rect,
-        header_h,
-        project,
-        assets,
-        vp,
-        audible,
-        ink,
-        outer_clip,
-        cx,
-    );
+    paint_clip_waveform(item, rect, header_h, audible, ink, ctx, cx);
 
     if hovered && rect.w > 12.0 {
         let left_col = if trim_left_hot {
@@ -513,17 +456,13 @@ fn paint_clip_header(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_clip_waveform(
     item: &AudioClip,
     rect: Rect,
     header_h: f32,
-    project: &Project,
-    assets: &AssetStore,
-    vp: &Viewport,
     audible: bool,
     ink: Color,
-    outer_clip: ClipRect,
+    ctx: &ClipPaintCx<'_>,
     cx: &mut PaintCx,
 ) {
     let scale = cx.scale_factor;
@@ -542,13 +481,13 @@ fn paint_clip_waveform(
     let Some(asset_id) = item.asset_id else {
         return;
     };
-    let wf_clip =
-        ClipRect::new(rect.x + 2.0, body_y, (rect.w - 4.0).max(0.0), body_h).intersect(outer_clip);
+    let wf_clip = ClipRect::new(rect.x + 2.0, body_y, (rect.w - 4.0).max(0.0), body_h)
+        .intersect(ctx.outer_clip);
     if wf_clip.is_empty() {
         return;
     }
-    let Some(asset) = assets.get(asset_id) else {
-        if assets.is_loading(asset_id) && body_h >= 12.0 && rect.w >= 44.0 {
+    let Some(asset) = ctx.assets.get(asset_id) else {
+        if ctx.assets.is_loading(asset_id) && body_h >= 12.0 && rect.w >= 44.0 {
             let label_y = (body_y + (body_h - 11.0) * 0.5).max(body_y);
             cx.draw_text_clipped(
                 rect.x + 6.0,
@@ -563,8 +502,8 @@ fn paint_clip_waveform(
         return;
     };
 
-    let samples_per_beat = project.tempo.samples_per_beat(asset.sample_rate);
-    let spp_logical = (samples_per_beat / vp.px_per_beat as f64) as f32;
+    let samples_per_beat = ctx.project.tempo.samples_per_beat(asset.sample_rate);
+    let spp_logical = (samples_per_beat / ctx.vp.px_per_beat as f64) as f32;
     cx.draw_waveform(
         asset_id,
         Arc::clone(asset),

@@ -39,6 +39,25 @@ pub(crate) fn snap_px(val_logical: f32, scale: f32) -> f32 {
     (val_logical * scale).floor() / scale
 }
 
+/// Iterate visible beat-grid positions at `step`, optionally skipping multiples of `skip_step`.
+pub(crate) fn for_each_grid_line(
+    vis_start: f64,
+    vis_end: f64,
+    step: f64,
+    skip_step: Option<f64>,
+    mut f: impl FnMut(i64, f64),
+) {
+    let skip_ratio = skip_step.map_or(0, |parent| (parent / step).round() as i64);
+    let start_i = (vis_start / step).floor() as i64;
+    let end_i = (vis_end / step).ceil() as i64;
+    for i in start_i..=end_i {
+        if skip_ratio > 0 && i.rem_euclid(skip_ratio) == 0 {
+            continue;
+        }
+        f(i, i as f64 * step);
+    }
+}
+
 pub(crate) fn zoom_from_scroll(vp: &mut Viewport, x: f32, origin_x: f32, dy: f32) {
     let factor = (1.0 + dy * 0.004).clamp(0.75, 1.35);
     vp.zoom_at(x, origin_x, factor);
@@ -147,7 +166,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
     let px1 = 1.0 / scale;
     let project = app.project();
     let vp = &app.viewport;
-    let divider = Theme::panel_divider();
+    let divider = Theme::line2();
 
     div()
         .col()
@@ -173,14 +192,14 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                             left: 13.0,
                         })
                         .align_items(Align::Center)
-                        .bg(Theme::header_bg())
-                        .child(text("Tracks").size(11.0).color(Theme::label_muted()))
+                        .bg(Theme::panel())
+                        .child(text("Tracks").size(11.0).color(Theme::text_tertiary()))
                         .child(div().fill())
                         .child(
                             text(format!("{}", project.tracks.len()))
                                 .size(10.5)
                                 .mono()
-                                .color(Theme::label_subtle()),
+                                .color(Theme::text_disabled()),
                         ),
                 )
                 .child(div().w(px1).fill_h().bg(divider))

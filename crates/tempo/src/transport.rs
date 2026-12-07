@@ -40,43 +40,8 @@ fn meter_zones(alpha: f32) -> [(f32, f32, Color); 3] {
     ]
 }
 
-/// Paint one vertical meter fill split across monochrome (<0.84), amber (0.84..0.98), and red (>=0.98) zones.
-fn paint_meter_bar_vertical(
-    cx: &mut PaintCx,
-    x: f32,
-    bottom: f32,
-    w: f32,
-    inner_h: f32,
-    level: f32,
-    alpha: f32,
-) {
-    if level <= 0.0 {
-        return;
-    }
-    for (z0, z1, col) in meter_zones(alpha) {
-        if level <= z0 {
-            break;
-        }
-        let top_n = level.min(z1);
-        let y0 = bottom - inner_h * top_n;
-        let y1 = bottom - inner_h * z0;
-        let seg_h = y1 - y0;
-        if seg_h > 0.0 {
-            cx.rect(x, y0, w, seg_h, col);
-        }
-    }
-}
-
-/// Paint one horizontal meter fill split across monochrome (<0.84), amber (0.84..0.98), and red (>=0.98) zones.
-fn paint_meter_bar_horizontal(
-    cx: &mut PaintCx,
-    x0: f32,
-    y: f32,
-    inner_w: f32,
-    h: f32,
-    level: f32,
-    alpha: f32,
-) {
+/// Paint one meter fill split across monochrome (<0.84), amber (0.84..0.98), and red (>=0.98) zones.
+fn paint_meter_bar(cx: &mut PaintCx, bar: Rect, vertical: bool, level: f32, alpha: f32) {
     if level <= 0.0 {
         return;
     }
@@ -85,87 +50,76 @@ fn paint_meter_bar_horizontal(
             break;
         }
         let end_n = level.min(z1);
-        let sx = x0 + inner_w * z0;
-        let sw = inner_w * (end_n - z0);
-        if sw > 0.0 {
-            cx.rect(sx, y, sw, h, col);
+        if vertical {
+            let y0 = bar.bottom() - bar.h * end_n;
+            let seg_h = bar.bottom() - bar.h * z0 - y0;
+            if seg_h > 0.0 {
+                cx.rect(bar.x, y0, bar.w, seg_h, col);
+            }
+        } else {
+            let seg_w = bar.w * (end_n - z0);
+            if seg_w > 0.0 {
+                cx.rect(bar.x + bar.w * z0, bar.y, seg_w, bar.h, col);
+            }
         }
     }
 }
 
-/// Paint a compact monochrome vertical stereo meter (peak ghost + solid RMS + 1px hold line).
-pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterBallistics) {
-    let gap = 2.0;
-    let bar_w = ((bounds.w - gap) * 0.5).max(2.0);
-    let inner_h = bounds.h.max(1.0);
-    let bottom = bounds.y + inner_h;
-    let hold_h = 1.0;
-
-    let channels = [
-        (bounds.x, meter.peak_l, meter.rms_l, meter.hold_l),
-        (
-            bounds.x + bar_w + gap,
-            meter.peak_r,
-            meter.rms_r,
-            meter.hold_r,
-        ),
-    ];
-
-    for (x, peak, rms, hold) in channels {
-        cx.fill_rounded_rect(x, bounds.y, bar_w, inner_h, 1.5, Theme::well());
-
-        let peak_n = linear_to_meter_norm(peak);
-        let rms_n = linear_to_meter_norm(rms);
-        let hold_n = linear_to_meter_norm(hold);
-
-        paint_meter_bar_vertical(cx, x, bottom, bar_w, inner_h, peak_n, 0.36);
-        paint_meter_bar_vertical(cx, x, bottom, bar_w, inner_h, rms_n, 1.0);
-        if hold_n > 0.01 {
-            let y = (bottom - inner_h * hold_n).clamp(bounds.y, bottom - hold_h);
-            cx.rect(x, y, bar_w, hold_h, meter_zone_color(hold_n, 1.0));
-        }
-    }
-}
-
-/// Paint a slim monochrome horizontal stereo meter (used for the master output in the transport bar).
-/// When `clipped` is true, the right-edge clip cap (3.5%, min 2.5px) latches red until clicked.
-pub fn paint_stereo_meter_horizontal(
+/// Paint a monochrome stereo meter (peak ghost + solid RMS + 1px hold line + optional clip cap).
+fn paint_stereo_meter(
     cx: &mut PaintCx,
     bounds: Rect,
     meter: MeterBallistics,
+    vertical: bool,
     clipped: bool,
 ) {
     let gap = 2.0;
-    let bar_h = 4.0_f32.min(((bounds.h - gap) * 0.5).max(2.0));
-    let total_h = bar_h * 2.0 + gap;
-    let y0 = bounds.y + (bounds.h - total_h) * 0.5;
-    let inner_w = bounds.w.max(1.0);
-    let x0 = bounds.x;
-    let hold_w = 1.0;
+    let [rect_l, rect_r] = if vertical {
+        let bar_w = ((bounds.w - gap) * 0.5).max(2.0);
+        let inner_h = bounds.h.max(1.0);
+        [
+            Rect::new(bounds.x, bounds.y, bar_w, inner_h),
+            Rect::new(bounds.x + bar_w + gap, bounds.y, bar_w, inner_h),
+        ]
+    } else {
+        let bar_h = 4.0_f32.min(((bounds.h - gap) * 0.5).max(2.0));
+        let y0 = bounds.y + (bounds.h - (bar_h * 2.0 + gap)) * 0.5;
+        let inner_w = bounds.w.max(1.0);
+        [
+            Rect::new(bounds.x, y0, inner_w, bar_h),
+            Rect::new(bounds.x, y0 + bar_h + gap, inner_w, bar_h),
+        ]
+    };
 
-    let channels = [
-        (y0, meter.peak_l, meter.rms_l, meter.hold_l),
-        (y0 + bar_h + gap, meter.peak_r, meter.rms_r, meter.hold_r),
-    ];
+    for (bar, peak, rms, hold) in [
+        (rect_l, meter.peak_l, meter.rms_l, meter.hold_l),
+        (rect_r, meter.peak_r, meter.rms_r, meter.hold_r),
+    ] {
+        cx.fill_rounded_rect(bar.x, bar.y, bar.w, bar.h, 1.5, Theme::well());
+        paint_meter_bar(cx, bar, vertical, linear_to_meter_norm(peak), 0.36);
+        paint_meter_bar(cx, bar, vertical, linear_to_meter_norm(rms), 1.0);
 
-    for (y, peak, rms, hold) in channels {
-        cx.fill_rounded_rect(x0, y, inner_w, bar_h, 1.5, Theme::well());
-
-        let peak_n = linear_to_meter_norm(peak);
-        let rms_n = linear_to_meter_norm(rms);
         let hold_n = linear_to_meter_norm(hold);
-
-        paint_meter_bar_horizontal(cx, x0, y, inner_w, bar_h, peak_n, 0.36);
-        paint_meter_bar_horizontal(cx, x0, y, inner_w, bar_h, rms_n, 1.0);
         if hold_n > 0.01 {
-            let hx = (x0 + inner_w * hold_n - hold_w).clamp(x0, x0 + inner_w - hold_w);
-            cx.rect(hx, y, hold_w, bar_h, meter_zone_color(hold_n, 1.0));
+            let col = meter_zone_color(hold_n, 1.0);
+            if vertical {
+                let y = (bar.bottom() - bar.h * hold_n).clamp(bar.y, bar.bottom() - 1.0);
+                cx.rect(bar.x, y, bar.w, 1.0, col);
+            } else {
+                let x = (bar.x + bar.w * hold_n - 1.0).clamp(bar.x, bar.right() - 1.0);
+                cx.rect(x, bar.y, 1.0, bar.h, col);
+            }
         }
-        if clipped {
-            let latch_w = (inner_w * 0.035).max(2.5);
-            cx.fill_rounded_rect(x0 + inner_w - latch_w, y, latch_w, bar_h, 1.0, Theme::rec());
+        if !vertical && clipped {
+            let latch_w = (bar.w * 0.035).max(2.5);
+            cx.fill_rounded_rect(bar.right() - latch_w, bar.y, latch_w, bar.h, 1.0, Theme::rec());
         }
     }
+}
+
+/// Paint a compact monochrome vertical stereo meter (used on track headers).
+pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterBallistics) {
+    paint_stereo_meter(cx, bounds, meter, true, false);
 }
 
 fn bpm_control_id() -> ElementId {
@@ -231,15 +185,10 @@ fn transport_icon_button<'a>(
     paint_icon: impl Fn(&mut PaintCx, Rect, Color) + 'static,
 ) -> Div<'a, AppState> {
     let accent = Theme::accent();
-    let hover_bg = if engaged {
-        accent.mix_oklab(Color::WHITE, 0.14)
+    let (hover_bg, active_bg) = if engaged {
+        (Theme::hover_tint(accent), Theme::active_tint(accent))
     } else {
-        Theme::control()
-    };
-    let active_bg = if engaged {
-        accent.mix_oklab(Color::BLACK, 0.14)
-    } else {
-        Theme::raised()
+        (Theme::control(), Theme::raised())
     };
 
     let mut btn = div()
@@ -387,7 +336,7 @@ fn build_right_zone<'a>(
     clipped: bool,
     bounce_status: &BounceStatus,
 ) -> Div<'a, AppState> {
-    let accent = Theme::accent();
+    let solid = |label, bg, fg| (label, bg, Theme::hover_tint(bg), Theme::active_tint(bg), fg);
     let (export_label, export_bg, export_hover, export_active, export_fg) = match bounce_status {
         BounceStatus::Idle => (
             "Export",
@@ -396,27 +345,9 @@ fn build_right_zone<'a>(
             Theme::raised(),
             Theme::text_secondary(),
         ),
-        BounceStatus::Running => (
-            "Exporting",
-            Theme::hot(),
-            Theme::hot().mix_oklab(Color::WHITE, 0.14),
-            Theme::hot().mix_oklab(Color::BLACK, 0.14),
-            Theme::solo_ink(),
-        ),
-        BounceStatus::Finished { .. } => (
-            "Saved",
-            accent,
-            accent.mix_oklab(Color::WHITE, 0.14),
-            accent.mix_oklab(Color::BLACK, 0.14),
-            Theme::accent_ink(),
-        ),
-        BounceStatus::Failed { .. } => (
-            "Error",
-            Theme::rec(),
-            Theme::rec().mix_oklab(Color::WHITE, 0.14),
-            Theme::rec().mix_oklab(Color::BLACK, 0.14),
-            Color::WHITE,
-        ),
+        BounceStatus::Running => solid("Exporting", Theme::hot(), Theme::solo_ink()),
+        BounceStatus::Finished { .. } => solid("Saved", Theme::accent(), Theme::accent_ink()),
+        BounceStatus::Failed { .. } => solid("Error", Theme::rec(), Color::WHITE),
     };
 
     div()
@@ -437,7 +368,7 @@ fn build_right_zone<'a>(
                     app.perform(AppAction::ClearMasterClip);
                 })
                 .child(div().size(92.0, 14.0).child(paint_canvas(move |bounds, cx| {
-                    paint_stereo_meter_horizontal(cx, bounds, master_meter, clipped);
+                    paint_stereo_meter(cx, bounds, master_meter, false, clipped);
                 }))),
         )
         // Offline WAV bounce button (Cmd+Shift+R).

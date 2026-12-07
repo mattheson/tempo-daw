@@ -1,7 +1,7 @@
 use tempo_model::{Command, MIN_CLIP_LENGTH, Project, Tick};
 
 use crate::app::{AppState, LoopDrag, LoopDragKind, SessionKind};
-use crate::arrangement::{snap_px, zoom_from_pinch, zoom_from_scroll};
+use crate::arrangement::{for_each_grid_line, snap_px, zoom_from_pinch, zoom_from_scroll};
 use crate::arrangement::theme::Theme;
 use crate::quad::Direction;
 use crate::ui::{CursorHint, Element, ElementId, FontFace, PaintCx, PrepaintCx, Rect, canvas};
@@ -86,7 +86,7 @@ fn register_loop_handle(
     rect: Rect,
     cursor: CursorHint,
     ruler_origin_x: f32,
-    make_kind: fn(Tick, Tick) -> LoopDragKind,
+    kind: LoopDragKind,
     cx: &mut PrepaintCx<AppState>,
 ) {
     cx.insert_hitbox(id, rect);
@@ -94,11 +94,11 @@ fn register_loop_handle(
     cx.on_mouse_down(id, move |ev, app: &mut AppState| {
         let lr = &app.project().loop_region;
         let grab_beat = app.viewport.x_to_beat(ev.x, ruler_origin_x);
-        let orig_start = lr.start;
-        let orig_end = lr.end;
         app.begin_session(SessionKind::Loop(LoopDrag {
             grab_beat,
-            kind: make_kind(orig_start, orig_end),
+            orig_start: lr.start,
+            orig_end: lr.end,
+            kind,
         }));
     });
     cx.on_drag(id, move |ev, app: &mut AppState| {
@@ -108,34 +108,25 @@ fn register_loop_handle(
         let delta_beats = app.viewport.x_to_beat(ev.x, ruler_origin_x) - drag.grab_beat;
         let bypass_snap = ev.modifiers.command();
         let (start, end) = match drag.kind {
-            LoopDragKind::Move {
-                orig_start,
-                orig_end,
-            } => {
-                let len = orig_end - orig_start;
+            LoopDragKind::Move => {
+                let len = drag.orig_end - drag.orig_start;
                 let new_start = app
                     .viewport
-                    .snap_tick(orig_start.to_beats() + delta_beats, bypass_snap);
+                    .snap_tick(drag.orig_start.to_beats() + delta_beats, bypass_snap);
                 (new_start, new_start + len)
             }
-            LoopDragKind::ResizeLeft {
-                orig_start,
-                orig_end,
-            } => {
+            LoopDragKind::ResizeLeft => {
                 let raw_start = app
                     .viewport
-                    .snap_tick(orig_start.to_beats() + delta_beats, bypass_snap);
-                let max_start = (orig_end - MIN_CLIP_LENGTH).max(Tick::ZERO);
-                (raw_start.min(max_start), orig_end)
+                    .snap_tick(drag.orig_start.to_beats() + delta_beats, bypass_snap);
+                let max_start = (drag.orig_end - MIN_CLIP_LENGTH).max(Tick::ZERO);
+                (raw_start.min(max_start), drag.orig_end)
             }
-            LoopDragKind::ResizeRight {
-                orig_start,
-                orig_end,
-            } => {
+            LoopDragKind::ResizeRight => {
                 let raw_end = app
                     .viewport
-                    .snap_tick(orig_end.to_beats() + delta_beats, bypass_snap);
-                (orig_start, raw_end.max(orig_start + MIN_CLIP_LENGTH))
+                    .snap_tick(drag.orig_end.to_beats() + delta_beats, bypass_snap);
+                (drag.orig_start, raw_end.max(drag.orig_start + MIN_CLIP_LENGTH))
             }
         };
         app.apply_session_command(Command::SetLoopRegion {
@@ -166,10 +157,7 @@ fn prepaint_loop_brace(
         Rect::new(lx0, bounds.y, lw, LOOP_BODY_HIT_H),
         CursorHint::Pointer,
         ruler_origin_x,
-        |orig_start, orig_end| LoopDragKind::Move {
-            orig_start,
-            orig_end,
-        },
+        LoopDragKind::Move,
         cx,
     );
 
@@ -179,10 +167,7 @@ fn prepaint_loop_brace(
         Rect::new(lx0 - handle_w * 0.5, bounds.y, handle_w, LOOP_HANDLE_HIT_H),
         CursorHint::EwResize,
         ruler_origin_x,
-        |orig_start, orig_end| LoopDragKind::ResizeLeft {
-            orig_start,
-            orig_end,
-        },
+        LoopDragKind::ResizeLeft,
         cx,
     );
     register_loop_handle(
@@ -195,10 +180,7 @@ fn prepaint_loop_brace(
         ),
         CursorHint::EwResize,
         ruler_origin_x,
-        |orig_start, orig_end| LoopDragKind::ResizeRight {
-            orig_start,
-            orig_end,
-        },
+        LoopDragKind::ResizeRight,
         cx,
     );
 }
@@ -207,7 +189,7 @@ fn paint_ruler_grid(bounds: Rect, vp: &Viewport, cx: &mut PaintCx) {
     let scale = cx.scale_factor;
     let px1 = 1.0 / scale;
 
-    cx.rect(bounds.x, bounds.y, bounds.w, bounds.h, Theme::ruler_bg());
+    cx.rect(bounds.x, bounds.y, bounds.w, bounds.h, Theme::panel());
 
     let (vis_start, vis_end) = vp.visible_beats(bounds.w);
     let grid = GridLevels::for_zoom(vp.px_per_beat);
@@ -215,23 +197,14 @@ fn paint_ruler_grid(bounds: Rect, vp: &Viewport, cx: &mut PaintCx) {
     // 5px beat ticks along the bottom edge (skip bar lines drawn below).
     if let Some((beat_step, alpha)) = grid.beat_step {
         let col = Theme::line2().with_alpha(Theme::line2().a * alpha);
-        let major_ratio = (grid.major_step / beat_step).round() as i64;
-        let start_i = (vis_start / beat_step).floor() as i64;
-        let end_i = (vis_end / beat_step).ceil() as i64;
-        for i in start_i..=end_i {
-            if major_ratio > 0 && i.rem_euclid(major_ratio) == 0 {
-                continue;
-            }
-            let x = snap_px(vp.beat_to_x(i as f64 * beat_step, bounds.x), scale);
+        for_each_grid_line(vis_start, vis_end, beat_step, Some(grid.major_step), |_, beat| {
+            let x = snap_px(vp.beat_to_x(beat, bounds.x), scale);
             cx.rect(x, bounds.bottom() - 5.0, px1, 5.0, col);
-        }
+        });
     }
 
     // Full-height bar dividers + 1-indexed mono bar numbers.
-    let start_bar = (vis_start / grid.major_step).floor() as i64;
-    let end_bar = (vis_end / grid.major_step).ceil() as i64;
-    for i in start_bar..=end_bar {
-        let beat = i as f64 * grid.major_step;
+    for_each_grid_line(vis_start, vis_end, grid.major_step, None, |i, beat| {
         let x = snap_px(vp.beat_to_x(beat, bounds.x), scale);
         cx.rect(x, bounds.y, px1, bounds.h, Theme::line3());
         if i >= 0 {
@@ -242,10 +215,10 @@ fn paint_ruler_grid(bounds: Rect, vp: &Viewport, cx: &mut PaintCx) {
                 &bar_num.to_string(),
                 10.5,
                 FontFace::MonoRegular,
-                Theme::ruler_label(),
+                Theme::text_secondary(),
             );
         }
-    }
+    });
 }
 
 fn paint_loop_brace(bounds: Rect, project: &Project, vp: &Viewport, cx: &mut PaintCx) {
@@ -263,10 +236,10 @@ fn paint_loop_brace(bounds: Rect, project: &Project, vp: &Viewport, cx: &mut Pai
     let any_hot = body_hot || left_hot || right_hot;
 
     let bar_color = match (lr.enabled, any_hot) {
-        (true, true) => Theme::loop_active_hover(),
-        (true, false) => Theme::loop_active(),
-        (false, true) => Theme::loop_inactive_hover(),
-        (false, false) => Theme::loop_inactive(),
+        (true, true) => Theme::hover_tint(Theme::accent()),
+        (true, false) => Theme::accent(),
+        (false, true) => Theme::text_tertiary(),
+        (false, false) => Theme::text_disabled(),
     };
     let left_color = if left_hot {
         Theme::text_primary()
@@ -320,13 +293,13 @@ fn paint_ruler_cursors(
     let flag_top = bounds.bottom() - 13.0;
     let rect_h = 7.5;
     let tri_h = 5.5;
-    cx.rect(flag_x, flag_top, 11.0, rect_h + 0.5, Theme::playhead());
+    cx.rect(flag_x, flag_top, 11.0, rect_h + 0.5, Theme::accent());
     cx.triangle(
         flag_x,
         flag_top + rect_h,
         11.0,
         tri_h,
         Direction::Down,
-        Theme::playhead(),
+        Theme::accent(),
     );
 }

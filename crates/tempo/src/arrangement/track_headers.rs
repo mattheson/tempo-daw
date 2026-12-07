@@ -41,7 +41,7 @@ pub(crate) fn track_header_column<'a>(app: &'a AppState, scale: f32) -> Div<'a, 
         .fill_h()
         .clip()
         .scroll_y(vp.scroll_y_px)
-        .bg(Theme::header_bg())
+        .bg(Theme::panel())
         .id("track_header_column")
         .on_scroll(|ev, app: &mut AppState| {
             let count = app.project().tracks.len();
@@ -78,14 +78,14 @@ fn track_toggle_pill<'a>(
         (
             engaged_bg,
             engaged_hover,
-            engaged_bg.mix_oklab(Color::BLACK, 0.14),
+            Theme::active_tint(engaged_bg),
             engaged_fg,
         )
     } else {
         (
-            Theme::pill_idle(),
-            Theme::pill_hover(),
-            Theme::pill_active(),
+            Theme::control(),
+            Theme::control_hover(),
+            Theme::raised(),
             Theme::text_secondary(),
         )
     };
@@ -276,7 +276,7 @@ fn track_header_row<'a>(
                     track_id,
                     track.soloed,
                     Theme::solo(),
-                    Theme::solo().mix_oklab(Color::WHITE, 0.14),
+                    Theme::hover_tint(Theme::solo()),
                     Theme::solo_ink(),
                     Command::ToggleTrackSolo(track_id),
                 )),
