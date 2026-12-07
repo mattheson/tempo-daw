@@ -167,7 +167,6 @@ impl AppState {
 
     /// Drop any media assets no longer referenced by the live project, active session, or history.
     fn prune_unreferenced_assets(&mut self) {
-        let _ = self.undo.take_needs_asset_prune();
         let project = &self.project;
         let undo = &self.undo;
         let session_entry = self.session.as_ref().and_then(|s| s.pre_edit.as_ref());
@@ -176,17 +175,6 @@ impl AppState {
                 || undo.references_asset(id)
                 || session_entry.is_some_and(|e| e.project.references_asset(id))
         });
-    }
-
-    fn prune_assets_if_history_evicted(&mut self) {
-        if self.undo.take_needs_asset_prune() {
-            self.prune_unreferenced_assets();
-        }
-    }
-
-    fn commit_coalesced_undo(&mut self) {
-        self.undo.commit_coalesced();
-        self.prune_assets_if_history_evicted();
     }
 
     pub fn playhead(&self) -> Tick {
@@ -271,10 +259,10 @@ impl AppState {
         }
     }
 
-    /// Open a modal interactive drag session (auto-committing any prior session or coalesced burst).
+    /// Open a modal interactive drag session (committing any prior session and closing scroll coalescing).
     pub(crate) fn begin_session(&mut self, kind: SessionKind) {
         self.commit_session();
-        self.commit_coalesced_undo();
+        self.undo.break_scroll_coalesce();
         self.session = Some(InteractiveSession {
             kind,
             pre_edit: None,
@@ -331,22 +319,27 @@ impl AppState {
 
     /// Apply a standalone (non-session) `Command` and schedule audio engine synchronization.
     fn apply_command(&mut self, cmd: Command) -> CommandOutcome {
-        self.commit_coalesced_undo();
-        self.apply_non_session(cmd)
+        self.undo.break_scroll_coalesce();
+        self.apply_non_session(cmd, true)
     }
 
     /// Apply a tempo scroll increment while coalescing rapid trackpad scroll events into one undo entry.
     fn apply_tempo_scroll(&mut self, next_bpm: f64) -> CommandOutcome {
-        self.undo
-            .continue_coalesced(Instant::now(), SCROLL_UNDO_COALESCE_WINDOW);
-        self.prune_assets_if_history_evicted();
-        self.apply_non_session(Command::SetTempo(next_bpm))
+        let now = Instant::now();
+        let capture = !self
+            .undo
+            .is_coalescing_scroll(now, SCROLL_UNDO_COALESCE_WINDOW);
+        let outcome = self.apply_non_session(Command::SetTempo(next_bpm), capture);
+        if outcome != CommandOutcome::NoOp {
+            self.undo.mark_scroll(now);
+        }
+        outcome
     }
 
-    fn apply_non_session(&mut self, cmd: Command) -> CommandOutcome {
+    fn apply_non_session(&mut self, cmd: Command, capture_undo: bool) -> CommandOutcome {
         debug_assert!(!self.is_in_session());
         let effects = cmd.effects();
-        let pre_edit = if self.undo.should_capture(effects.undoable) {
+        let pre_edit = if capture_undo && effects.undoable {
             Some(self.capture_undo_entry())
         } else {
             None
@@ -355,7 +348,7 @@ impl AppState {
         let outcome = self.project.apply(cmd, &self.assets);
         if outcome != CommandOutcome::NoOp {
             if let Some(entry) = pre_edit {
-                self.undo.record_pre_edit(entry);
+                self.undo.push(entry);
             }
             self.after_project_mutation(effects.audio_sync);
         }
@@ -365,32 +358,26 @@ impl AppState {
     fn undo(&mut self) -> bool {
         let project = &self.project;
         let selected_clip = self.selected_clip;
-        let prev = self.undo.undo(|| UndoEntry {
+        let Some(prev) = self.undo.undo(|| UndoEntry {
             project: project.clone(),
             selected_clip,
-        });
-        let Some(prev) = prev else {
-            self.prune_assets_if_history_evicted();
+        }) else {
             return false;
         };
         self.restore_undo_entry(prev);
-        self.prune_assets_if_history_evicted();
         true
     }
 
     fn redo(&mut self) -> bool {
         let project = &self.project;
         let selected_clip = self.selected_clip;
-        let next = self.undo.redo(|| UndoEntry {
+        let Some(next) = self.undo.redo(|| UndoEntry {
             project: project.clone(),
             selected_clip,
-        });
-        let Some(next) = next else {
-            self.prune_assets_if_history_evicted();
+        }) else {
             return false;
         };
         self.restore_undo_entry(next);
-        self.prune_assets_if_history_evicted();
         true
     }
 
@@ -569,7 +556,6 @@ impl AppState {
     /// Finalize an active interactive session (resolving clip overlaps and pushing one undo step).
     pub fn commit_session(&mut self) {
         let Some(mut session) = self.session.take() else {
-            self.commit_coalesced_undo();
             return;
         };
         if let SessionKind::Clip(drag) = session.kind {
@@ -692,9 +678,6 @@ impl AppState {
     /// Pull 120 Hz interpolated playhead, atomic meters, and background bounce status.
     pub fn sync_from_audio(&mut self) {
         let now = Instant::now();
-        self.undo.expire_coalesced(now, SCROLL_UNDO_COALESCE_WINDOW);
-        self.prune_assets_if_history_evicted();
-
         let dt_sec = self.meters.dt_since(now);
         let _ = self.bounce.expire_feedback(now);
 
@@ -739,7 +722,6 @@ impl AppState {
         };
         let track_id = clip.track_id;
         let next_start = clip.end();
-        self.commit_coalesced_undo();
         let pre_edit = self.capture_undo_entry();
         if let CommandOutcome::CreatedClip(new_id) = self.project.apply(
             Command::DuplicateClip {
@@ -1050,11 +1032,9 @@ mod tests {
         }
         assert!(app.assets().contains(asset2));
 
-        // Open a coalesced BPM scroll burst, then commit it on the idle `commit_session` path:
-        // pushing the burst evicts `undo_stack[0]` and must immediately prune `asset2`.
+        // First BPM scroll tick pushes directly onto `undo_stack`, evicting `undo_stack[0]`
+        // and immediately pruning `asset2` without waiting for a timeout.
         assert!(app.perform(AppAction::ScrollTempo(141.0)));
-        assert!(app.assets().contains(asset2));
-        app.commit_session();
         assert!(!app.assets().contains(asset2));
     }
 
