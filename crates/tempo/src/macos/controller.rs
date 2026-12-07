@@ -10,7 +10,7 @@ use objc2_app_kit::{NSCursor, NSEventModifierFlags};
 use objc2_foundation::{NSUserDefaults, ns_string};
 use objc2_quartz_core::CADisplayLink;
 
-use crate::app::AppState;
+use crate::app::{AppAction, AppState};
 use crate::arrangement::{STATUS_BAR_HEIGHT, build_arrangement_ui, timeline_id};
 use crate::gpu::{GpuState, RenderOutcome};
 use crate::transport::TRANSPORT_BAR_HEIGHT;
@@ -186,7 +186,7 @@ impl Controller {
 
     pub(super) fn on_left_release(&mut self) {
         self.interaction.on_left_release(&mut self.state);
-        self.state.end_drag();
+        self.state.commit_session();
         self.sync_cursor(false);
         self.request_redraw();
     }
@@ -194,7 +194,7 @@ impl Controller {
     pub(super) fn on_resign_key(&mut self) {
         self.interaction.on_left_release(&mut self.state);
         self.interaction.on_middle_release();
-        self.state.end_drag();
+        self.state.commit_session();
         self.request_redraw();
     }
 
@@ -249,28 +249,26 @@ impl Controller {
 
         let changed = match key_code {
             KEY_SPACE if !mods.command() && !mods.alt => {
-                if mods.shift {
-                    self.state.continue_from_pause();
+                self.state.perform(if mods.shift {
+                    AppAction::ContinueFromPause
                 } else {
-                    self.state.toggle_playback();
-                }
-                true
+                    AppAction::TogglePlayback
+                })
             }
             KEY_RETURN | KEY_KEYPAD_ENTER if !mods.command() && !mods.alt => {
-                self.state.return_to_zero();
-                true
+                self.state.perform(AppAction::ReturnToZero)
             }
             KEY_BACKSPACE | KEY_FORWARD_DELETE if !mods.command() && !mods.alt => {
-                self.state.delete_selected_clip()
+                self.state.perform(AppAction::DeleteSelectedClip)
             }
             KEY_ESCAPE => {
-                if self.state.is_interactive_editing() || self.interaction.has_active_capture() {
+                if self.state.is_in_session() || self.interaction.has_active_capture() {
                     let cancelled_ptr = self.interaction.cancel_active();
-                    let cancelled_tx = self.state.cancel_drag();
+                    let cancelled_session = self.state.cancel_session();
                     self.sync_cursor(false);
-                    cancelled_ptr || cancelled_tx
+                    cancelled_ptr || cancelled_session
                 } else {
-                    self.state.clear_selection()
+                    self.state.perform(AppAction::ClearSelection)
                 }
             }
             _ => chars.is_some_and(|ch| {
@@ -297,9 +295,11 @@ impl Controller {
 
     pub(super) fn on_drop_file(&mut self, path: PathBuf, pos: (f32, f32)) -> bool {
         let timeline_bounds = self.interaction.bounds_of(timeline_id());
-        let queued = self
-            .state
-            .queue_audio_import(path, Some(pos), timeline_bounds);
+        let queued = self.state.perform(AppAction::ImportAudio {
+            path,
+            cursor: Some(pos),
+            timeline_bounds,
+        });
         if queued {
             self.request_redraw();
         }

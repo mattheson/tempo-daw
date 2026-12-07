@@ -99,7 +99,7 @@ fn prepaint_background(bounds: Rect, cx: &mut PrepaintCx<AppState>) {
     cx.set_cursor(bg_id, CursorHint::IBeam);
     cx.on_mouse_down(bg_id, move |ev, app: &mut AppState| {
         app.selected_clip = None;
-        app.clear_clip_drag();
+        app.commit_session();
         let beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
         let bypass_snap = ev.modifiers.command();
         let tick = app.viewport.snap_tick(beat, bypass_snap);

@@ -1,7 +1,7 @@
 use tempo_engine::linear_to_db;
 use tempo_model::{Command, Track, TrackId};
 
-use crate::app::{AppState, MeterBallistics};
+use crate::app::{AppAction, AppState, MeterBallistics, SessionKind};
 use crate::arrangement::{COMPACT_TRACK_HEIGHT, snap_px};
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::quad::Color;
@@ -100,7 +100,7 @@ fn track_toggle_pill<'a>(
         .active_bg(active)
         .id((id_tag, track_id))
         .on_click(move |app: &mut AppState| {
-            app.apply(command.clone());
+            app.perform(AppAction::ApplyCommand(command.clone()));
         })
         .child(text(label).size(10.0).medium().color(fg))
 }
@@ -124,9 +124,9 @@ fn track_gain_slider<'a>(track_id: TrackId, gain: f32, gain_alpha: f32) -> Div<'
                 cx.insert_hitbox(id, bounds);
                 cx.set_cursor(id, CursorHint::EwResize);
                 cx.on_mouse_down(id, move |ev, app: &mut AppState| {
-                    app.begin_undo_gesture();
+                    app.begin_session(SessionKind::TrackGain);
                     let next_gain = ((ev.x - ev.bounds.x) / ev.bounds.w.max(1.0)).clamp(0.0, 1.0);
-                    app.apply(Command::SetTrackGain {
+                    app.apply_session_command(Command::SetTrackGain {
                         track_id,
                         gain: next_gain,
                     });
@@ -136,7 +136,7 @@ fn track_gain_slider<'a>(track_id: TrackId, gain: f32, gain_alpha: f32) -> Div<'
                         return;
                     }
                     let next_gain = ((ev.x - ev.bounds.x) / ev.bounds.w).clamp(0.0, 1.0);
-                    app.apply(Command::SetTrackGain {
+                    app.apply_session_command(Command::SetTrackGain {
                         track_id,
                         gain: next_gain,
                     });

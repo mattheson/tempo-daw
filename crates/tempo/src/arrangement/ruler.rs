@@ -1,6 +1,6 @@
 use tempo_model::{Command, MIN_CLIP_LENGTH, Project, Tick};
 
-use crate::app::{AppState, LoopDrag, LoopDragKind};
+use crate::app::{AppState, LoopDrag, LoopDragKind, SessionKind};
 use crate::arrangement::{snap_px, zoom_from_pinch, zoom_from_scroll};
 use crate::arrangement::theme::Theme;
 use crate::quad::{Color, Direction};
@@ -96,11 +96,10 @@ fn register_loop_handle(
         let grab_beat = app.viewport.x_to_beat(ev.x, ruler_origin_x);
         let orig_start = lr.start;
         let orig_end = lr.end;
-        app.begin_undo_gesture();
-        app.set_loop_drag(LoopDrag {
+        app.begin_session(SessionKind::Loop(LoopDrag {
             grab_beat,
             kind: make_kind(orig_start, orig_end),
-        });
+        }));
     });
     cx.on_drag(id, move |ev, app: &mut AppState| {
         let Some(drag) = app.loop_drag() else {
@@ -139,14 +138,14 @@ fn register_loop_handle(
                 (orig_start, raw_end.max(orig_start + MIN_CLIP_LENGTH))
             }
         };
-        app.apply(Command::SetLoopRegion {
+        app.apply_session_command(Command::SetLoopRegion {
             start,
             end,
             enabled: None,
         });
     });
     cx.on_mouse_up(id, |app: &mut AppState| {
-        app.end_drag();
+        app.commit_session();
     });
 }
 

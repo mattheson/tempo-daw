@@ -10,114 +10,49 @@ pub(super) struct UndoEntry {
     pub selected_clip: Option<ClipId>,
 }
 
-enum Transaction {
-    /// Held interactive pointer drag (clip, loop brace, gain fader, BPM drag).
-    /// Blocks undo/redo and unrelated document edits until committed or cancelled (`Esc`).
-    Interactive { pre_edit: Option<UndoEntry> },
-    /// Short-lived non-modal input burst (e.g. trackpad BPM momentum scroll).
-    /// Auto-commits on timeout or before any unrelated edit, undo/redo, or interactive drag.
-    Coalesced {
-        pre_edit: Option<UndoEntry>,
-        last_event_at: Instant,
-    },
-}
-
-impl Transaction {
-    fn pre_edit(&self) -> &Option<UndoEntry> {
-        match self {
-            Transaction::Interactive { pre_edit } | Transaction::Coalesced { pre_edit, .. } => {
-                pre_edit
-            }
-        }
-    }
-
-    fn pre_edit_mut(&mut self) -> &mut Option<UndoEntry> {
-        match self {
-            Transaction::Interactive { pre_edit } | Transaction::Coalesced { pre_edit, .. } => {
-                pre_edit
-            }
-        }
-    }
-
-    fn into_pre_edit(self) -> Option<UndoEntry> {
-        match self {
-            Transaction::Interactive { pre_edit } | Transaction::Coalesced { pre_edit, .. } => {
-                pre_edit
-            }
-        }
-    }
+/// Short-lived non-modal input burst (e.g. trackpad BPM momentum scroll) that coalesces
+/// consecutive ticks into a single undo entry and auto-commits on timeout or unrelated edits.
+struct CoalescedBurst {
+    pre_edit: Option<UndoEntry>,
+    last_event_at: Instant,
 }
 
 #[derive(Default)]
 pub(super) struct UndoHistory {
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
-    transaction: Option<Transaction>,
+    coalesced: Option<CoalescedBurst>,
 }
 
 impl UndoHistory {
-    /// True while a modal interactive pointer drag transaction is open.
-    pub fn is_interactive(&self) -> bool {
-        matches!(self.transaction, Some(Transaction::Interactive { .. }))
-    }
-
-    /// Open a modal interactive transaction (auto-committing any prior non-modal coalesced burst).
-    pub fn begin_interactive(&mut self) {
-        self.commit_transaction();
-        self.transaction = Some(Transaction::Interactive { pre_edit: None });
-    }
-
-    /// Continue or open a non-modal coalesced burst (returns `false` if a modal drag is active).
-    pub fn continue_coalesced(&mut self, now: Instant, window: Duration) -> bool {
-        match &mut self.transaction {
-            Some(Transaction::Interactive { .. }) => false,
-            Some(Transaction::Coalesced { last_event_at, .. })
-                if now.saturating_duration_since(*last_event_at) <= window =>
-            {
-                *last_event_at = now;
-                true
-            }
-            _ => {
-                self.commit_transaction();
-                self.transaction = Some(Transaction::Coalesced {
-                    pre_edit: None,
-                    last_event_at: now,
-                });
-                true
+    /// Continue or open a non-modal coalesced burst, auto-committing any expired previous burst.
+    pub fn continue_coalesced(&mut self, now: Instant, window: Duration) {
+        if let Some(burst) = &mut self.coalesced {
+            if now.saturating_duration_since(burst.last_event_at) <= window {
+                burst.last_event_at = now;
+                return;
             }
         }
+        self.commit_coalesced();
+        self.coalesced = Some(CoalescedBurst {
+            pre_edit: None,
+            last_event_at: now,
+        });
     }
 
-    /// Commit any open transaction (interactive or coalesced), pushing its pre-edit snapshot if dirty.
-    pub fn commit_transaction(&mut self) {
-        if let Some(entry) = self.transaction.take().and_then(Transaction::into_pre_edit) {
+    /// Commit any open coalesced burst, pushing its pre-edit snapshot onto the undo stack if dirty.
+    pub fn commit_coalesced(&mut self) {
+        if let Some(entry) = self.coalesced.take().and_then(|b| b.pre_edit) {
             self.push(entry);
         }
     }
 
-    /// Commit an open `Coalesced` transaction without disturbing an open `Interactive` drag.
-    pub fn commit_coalesced(&mut self) {
-        if matches!(self.transaction, Some(Transaction::Coalesced { .. })) {
-            self.commit_transaction();
-        }
-    }
-
-    /// Auto-commit a `Coalesced` transaction once its quiet window expires (never touches `Interactive`).
+    /// Auto-commit an open coalesced burst once its quiet window has elapsed.
     pub fn expire_coalesced(&mut self, now: Instant, window: Duration) {
-        if let Some(Transaction::Coalesced { last_event_at, .. }) = self.transaction {
-            if now.saturating_duration_since(last_event_at) > window {
-                self.commit_transaction();
+        if let Some(burst) = &self.coalesced {
+            if now.saturating_duration_since(burst.last_event_at) > window {
+                self.commit_coalesced();
             }
-        }
-    }
-
-    /// Abort an open `Interactive` transaction and return its pre-edit snapshot for rollback
-    /// without pushing anything onto the undo or redo stacks.
-    pub fn cancel_interactive(&mut self) -> Option<UndoEntry> {
-        if self.is_interactive() {
-            self.transaction.take().and_then(Transaction::into_pre_edit)
-        } else {
-            None
         }
     }
 
@@ -125,15 +60,15 @@ impl UndoHistory {
         if !undoable {
             return false;
         }
-        match &self.transaction {
+        match &self.coalesced {
             None => true,
-            Some(tx) => tx.pre_edit().is_none(),
+            Some(burst) => burst.pre_edit.is_none(),
         }
     }
 
     pub fn record_pre_edit(&mut self, entry: UndoEntry) {
-        if let Some(tx) = &mut self.transaction {
-            tx.pre_edit_mut().get_or_insert(entry);
+        if let Some(burst) = &mut self.coalesced {
+            burst.pre_edit.get_or_insert(entry);
         } else {
             self.push(entry);
         }
@@ -148,7 +83,6 @@ impl UndoHistory {
     }
 
     pub fn undo(&mut self, capture: impl FnOnce() -> UndoEntry) -> Option<UndoEntry> {
-        debug_assert!(!self.is_interactive());
         self.commit_coalesced();
         let prev = self.undo_stack.pop()?;
         self.redo_stack.push(capture());
@@ -156,7 +90,6 @@ impl UndoHistory {
     }
 
     pub fn redo(&mut self, capture: impl FnOnce() -> UndoEntry) -> Option<UndoEntry> {
-        debug_assert!(!self.is_interactive());
         self.commit_coalesced();
         let next = self.redo_stack.pop()?;
         self.undo_stack.push(capture());
@@ -167,7 +100,7 @@ impl UndoHistory {
         self.undo_stack
             .iter()
             .chain(self.redo_stack.iter())
-            .chain(self.transaction.iter().filter_map(|tx| tx.pre_edit().as_ref()))
+            .chain(self.coalesced.iter().filter_map(|b| b.pre_edit.as_ref()))
             .any(|entry| entry.project.references_asset(asset_id))
     }
 
@@ -179,9 +112,9 @@ impl UndoHistory {
             .iter_mut()
             .chain(self.redo_stack.iter_mut())
             .chain(
-                self.transaction
+                self.coalesced
                     .iter_mut()
-                    .filter_map(|tx| tx.pre_edit_mut().as_mut()),
+                    .filter_map(|b| b.pre_edit.as_mut()),
             )
         {
             entry.project.expand_clips_to_free_space(asset_id, full_len);
@@ -195,9 +128,9 @@ impl UndoHistory {
             .iter_mut()
             .chain(self.redo_stack.iter_mut())
             .chain(
-                self.transaction
+                self.coalesced
                     .iter_mut()
-                    .filter_map(|tx| tx.pre_edit_mut().as_mut()),
+                    .filter_map(|b| b.pre_edit.as_mut()),
             )
         {
             if entry.project.remove_clips_for_asset(asset_id)
@@ -245,38 +178,15 @@ mod tests {
     }
 
     #[test]
-    fn interactive_transaction_coalesces_and_supports_cancel_rollback() {
-        let mut history = UndoHistory::default();
-        history.begin_interactive();
-        assert!(history.is_interactive());
-        assert!(history.should_capture(true));
-        history.record_pre_edit(entry(120.0, None));
-        assert!(!history.should_capture(true));
-
-        // Cancelling rolls back pre-edit without pushing to undo or redo stacks.
-        let rolled_back = history.cancel_interactive().expect("pre_edit returned");
-        assert_eq!(rolled_back.project.tempo.bpm, 120.0);
-        assert!(!history.is_interactive());
-        assert!(history.undo_stack.is_empty());
-        assert!(history.redo_stack.is_empty());
-
-        // Committing pushes one coalesced entry.
-        history.begin_interactive();
-        history.record_pre_edit(entry(125.0, None));
-        history.commit_transaction();
-        assert_eq!(history.undo_stack.len(), 1);
-        assert_eq!(history.undo_stack[0].project.tempo.bpm, 125.0);
-    }
-
-    #[test]
-    fn coalesced_transaction_auto_commits_before_unrelated_edits_and_cannot_interrupt_interactive() {
+    fn coalesced_burst_auto_commits_before_unrelated_edits_and_on_expiry() {
         let mut history = UndoHistory::default();
         let t0 = Instant::now();
         let window = Duration::from_millis(600);
 
-        assert!(history.continue_coalesced(t0, window));
+        history.continue_coalesced(t0, window);
+        assert!(history.should_capture(true));
         history.record_pre_edit(entry(120.0, None));
-        assert!(history.continue_coalesced(t0 + Duration::from_millis(100), window));
+        history.continue_coalesced(t0 + Duration::from_millis(100), window);
         assert!(!history.should_capture(true));
 
         // Unrelated edit commits the coalesced burst cleanly first.
@@ -284,13 +194,11 @@ mod tests {
         assert_eq!(history.undo_stack.len(), 1);
         assert!(history.should_capture(true));
 
-        // During an interactive transaction, coalesced bursts and expiry cannot disturb it.
-        history.begin_interactive();
-        history.record_pre_edit(entry(122.0, None));
-        assert!(!history.continue_coalesced(t0 + Duration::from_secs(2), window));
-        history.expire_coalesced(t0 + Duration::from_secs(10), window);
-        assert!(history.is_interactive());
-        assert_eq!(history.undo_stack.len(), 1);
+        // Timeout commits a second coalesced burst cleanly.
+        history.continue_coalesced(t0 + Duration::from_secs(1), window);
+        history.record_pre_edit(entry(125.0, None));
+        history.expire_coalesced(t0 + Duration::from_secs(2), window);
+        assert_eq!(history.undo_stack.len(), 2);
     }
 
     #[test]

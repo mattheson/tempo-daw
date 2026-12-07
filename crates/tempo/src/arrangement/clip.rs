@@ -5,7 +5,7 @@ use tempo_model::{
     TrimAnchor,
 };
 
-use crate::app::{AppState, ClipDrag, DragKind};
+use crate::app::{AppState, ClipDrag, DragKind, SessionKind};
 use crate::arrangement::{COMPACT_TRACK_HEIGHT, snap_px};
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::quad::{ClipRect, Color};
@@ -111,7 +111,7 @@ fn prepaint_clip_body(
     cx.set_cursor(body_id, CursorHint::IBeam);
     cx.on_mouse_down(body_id, move |ev, app: &mut AppState| {
         app.selected_clip = Some(cid);
-        app.clear_clip_drag();
+        app.commit_session();
         let beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
         let bypass_snap = ev.modifiers.command();
         let tick = app.viewport.snap_tick(beat, bypass_snap);
@@ -136,15 +136,14 @@ fn prepaint_clip_header(
         let orig_start = clip.start;
         let grab_beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
         app.selected_clip = Some(cid);
-        app.begin_undo_gesture();
-        app.set_clip_drag(ClipDrag {
+        app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: cid,
             grab_beat,
             kind: DragKind::Move {
                 orig_start,
                 alt_duplicate_pending: ev.modifiers.alt,
             },
-        });
+        }));
     });
     cx.on_drag(header_id, move |ev, app: &mut AppState| {
         let Some(mut drag) = app.clip_drag() else {
@@ -162,11 +161,13 @@ fn prepaint_clip_header(
         if alt_duplicate_pending {
             let orig_track = app.project().clip(drag.clip_id).map(|c| c.track_id);
             if let Some(track_id) = orig_track {
-                if let CommandOutcome::CreatedClip(new_id) = app.apply(Command::DuplicateClip {
-                    clip_id: drag.clip_id,
-                    track_id,
-                    start: orig_start,
-                }) {
+                if let CommandOutcome::CreatedClip(new_id) =
+                    app.apply_session_command(Command::DuplicateClip {
+                        clip_id: drag.clip_id,
+                        track_id,
+                        start: orig_start,
+                    })
+                {
                     drag.clip_id = new_id;
                     app.selected_clip = Some(new_id);
                 }
@@ -175,7 +176,7 @@ fn prepaint_clip_header(
                 orig_start,
                 alt_duplicate_pending: false,
             };
-            app.set_clip_drag(drag);
+            app.update_clip_drag(drag);
         }
 
         let delta_beats = app.viewport.x_to_beat(ev.x, timeline_origin_x) - drag.grab_beat;
@@ -193,14 +194,14 @@ fn prepaint_clip_header(
         };
         let target_track = app.project().tracks[row].id;
 
-        app.apply(Command::MoveClip {
+        app.apply_session_command(Command::MoveClip {
             clip_id: drag.clip_id,
             track_id: target_track,
             start: target_start,
         });
     });
     cx.on_mouse_up(header_id, |app: &mut AppState| {
-        app.end_drag();
+        app.commit_session();
     });
 }
 
@@ -224,15 +225,14 @@ fn prepaint_clip_trim_handles(
         let orig_source_offset = clip.source_offset_samples;
         let grab_beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
         app.selected_clip = Some(cid);
-        app.begin_undo_gesture();
-        app.set_clip_drag(ClipDrag {
+        app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: cid,
             grab_beat,
             kind: DragKind::TrimLeft {
                 orig_start,
                 orig_source_offset,
             },
-        });
+        }));
     });
     cx.on_drag(left_id, move |ev, app: &mut AppState| {
         let Some(drag) = app.clip_drag() else {
@@ -251,7 +251,7 @@ fn prepaint_clip_trim_handles(
             .viewport
             .snap_tick(orig_start.to_beats() + delta_beats, bypass_snap);
 
-        app.apply(Command::TrimClipLeft {
+        app.apply_session_command(Command::TrimClipLeft {
             clip_id: drag.clip_id,
             new_start,
             anchor: Some(TrimAnchor {
@@ -261,7 +261,7 @@ fn prepaint_clip_trim_handles(
         });
     });
     cx.on_mouse_up(left_id, |app: &mut AppState| {
-        app.end_drag();
+        app.commit_session();
     });
 
     let right_id = clip_trim_right_id(cid);
@@ -278,15 +278,14 @@ fn prepaint_clip_trim_handles(
         let orig_length = clip.length;
         let grab_beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
         app.selected_clip = Some(cid);
-        app.begin_undo_gesture();
-        app.set_clip_drag(ClipDrag {
+        app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: cid,
             grab_beat,
             kind: DragKind::TrimRight {
                 orig_start,
                 orig_length,
             },
-        });
+        }));
     });
     cx.on_drag(right_id, move |ev, app: &mut AppState| {
         let Some(drag) = app.clip_drag() else {
@@ -306,13 +305,13 @@ fn prepaint_clip_trim_handles(
             bypass_snap,
         );
         let new_length = (target_end - orig_start).max(MIN_CLIP_LENGTH);
-        app.apply(Command::TrimClipRight {
+        app.apply_session_command(Command::TrimClipRight {
             clip_id: drag.clip_id,
             new_length,
         });
     });
     cx.on_mouse_up(right_id, |app: &mut AppState| {
-        app.end_drag();
+        app.commit_session();
     });
 }
 

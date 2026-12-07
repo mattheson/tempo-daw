@@ -1,6 +1,6 @@
 use tempo_model::Command;
 
-use crate::app::{AppState, BounceStatus, MeterBallistics};
+use crate::app::{AppAction, AppState, BounceStatus, MeterBallistics, SessionKind};
 use crate::arrangement::Theme;
 use crate::quad::{Color, Direction};
 use crate::ui::{
@@ -394,12 +394,12 @@ fn build_bpm_control<'a>(bpm_num: String) -> Div<'a, AppState> {
             cx.insert_hitbox(id, bounds);
             cx.set_cursor(id, CursorHint::NsResize);
             cx.on_mouse_down(id, |_ev, app: &mut AppState| {
-                app.begin_undo_gesture();
+                app.begin_session(SessionKind::Tempo);
             });
             cx.on_drag(id, move |ev, app: &mut AppState| {
                 let step = if ev.modifiers.shift { 0.05 } else { 0.25 };
                 let next = (app.project().tempo.bpm - ev.dy as f64 * step).clamp(20.0, 400.0);
-                app.apply(Command::SetTempo(next));
+                app.apply_session_command(Command::SetTempo(next));
             });
             cx.on_scroll(id, move |ev, app: &mut AppState| {
                 // Scale by scroll magnitude so trackpad momentum doesn't jump BPM uncontrollably.
@@ -407,7 +407,7 @@ fn build_bpm_control<'a>(bpm_num: String) -> Div<'a, AppState> {
                 let delta = (ev.dy as f64 * sensitivity).clamp(-2.0, 2.0);
                 if delta.abs() > 1e-4 {
                     let next = (app.project().tempo.bpm + delta).clamp(20.0, 400.0);
-                    app.apply_tempo_scroll(next);
+                    app.perform(AppAction::ScrollTempo(next));
                 }
             });
         },
@@ -553,7 +553,7 @@ fn build_right_zone<'a>(
                 .center()
                 .id("transport_master_meter")
                 .on_click(|app: &mut AppState| {
-                    app.clear_master_clip();
+                    app.perform(AppAction::ClearMasterClip);
                 })
                 .child(div().size(92.0, 14.0).child(canvas(
                     |_bounds, _cx| {},
@@ -576,7 +576,7 @@ fn build_right_zone<'a>(
                 .active_bg(export_active)
                 .id("transport_export")
                 .on_click(|app: &mut AppState| {
-                    app.start_bounce();
+                    app.perform(AppAction::StartBounce);
                 })
                 .child(div().size(13.0, 13.0).child(canvas(
                     |_bounds, _cx| {},
@@ -602,14 +602,16 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     let rtz_btn = transport_icon_button(
         "transport_rtz",
         false,
-        |app: &mut AppState| app.return_to_zero(),
+        |app: &mut AppState| {
+            app.perform(AppAction::ReturnToZero);
+        },
         paint_home_icon,
     );
     let play_btn = transport_icon_button(
         "transport_play",
         playing,
         |app: &mut AppState| {
-            app.toggle_playback();
+            app.perform(AppAction::TogglePlayback);
         },
         move |cx, bounds, col| {
             if playing {
@@ -623,7 +625,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         "transport_loop",
         looping,
         |app: &mut AppState| {
-            app.toggle_loop();
+            app.perform(AppAction::ToggleLoop);
         },
         paint_loop_icon,
     );

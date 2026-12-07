@@ -1,3 +1,4 @@
+mod action;
 mod bounce;
 mod meters;
 mod undo;
@@ -16,6 +17,7 @@ use crate::ui::{Modifiers, Rect};
 use crate::viewport::Viewport;
 use crate::waveform::{GpuWaveformAsset, WaveformBuilder};
 
+pub use action::{ActionAvailability, AppAction};
 pub use bounce::BounceStatus;
 pub use meters::MeterBallistics;
 use bounce::BounceJob;
@@ -69,9 +71,18 @@ pub(crate) struct LoopDrag {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum ActiveDrag {
+pub(crate) enum SessionKind {
     Clip(ClipDrag),
     Loop(LoopDrag),
+    TrackGain,
+    Tempo,
+}
+
+/// Single source of truth for an active modal pointer-drag session (drag parameters + pre-edit
+/// rollback snapshot), preventing drag state and undo transactions from ever drifting apart.
+struct InteractiveSession {
+    kind: SessionKind,
+    pre_edit: Option<UndoEntry>,
 }
 
 /// Application state passed mutably into element event handlers.
@@ -87,7 +98,7 @@ pub struct AppState {
     undo: UndoHistory,
     bounce: BounceJob,
     jobs: JobRunner,
-    active_drag: Option<ActiveDrag>,
+    session: Option<InteractiveSession>,
 }
 
 impl AppState {
@@ -125,7 +136,7 @@ impl AppState {
             undo: UndoHistory::default(),
             bounce: BounceJob::new(),
             jobs: JobRunner::new(),
-            active_drag: None,
+            session: None,
         }
     }
 
@@ -152,12 +163,16 @@ impl AppState {
         &self.assets
     }
 
-    /// Drop any media assets no longer referenced by either the live project or undo/redo history.
+    /// Drop any media assets no longer referenced by the live project, active session, or history.
     fn prune_unreferenced_assets(&mut self) {
         let project = &self.project;
         let undo = &self.undo;
-        self.assets
-            .retain(|id| project.references_asset(id) || undo.references_asset(id));
+        let session_entry = self.session.as_ref().and_then(|s| s.pre_edit.as_ref());
+        self.assets.retain(|id| {
+            project.references_asset(id)
+                || undo.references_asset(id)
+                || session_entry.is_some_and(|e| e.project.references_asset(id))
+        });
     }
 
     pub fn playhead(&self) -> Tick {
@@ -172,15 +187,109 @@ impl AppState {
         self.bounce.status()
     }
 
-    /// True while a modal interactive drag transaction (clip, loop brace, gain, BPM) is open.
-    pub fn is_interactive_editing(&self) -> bool {
-        self.undo.is_interactive() || self.active_drag.is_some()
+    /// True while a modal interactive pointer-drag session (clip, loop, gain, BPM) is active.
+    pub fn is_in_session(&self) -> bool {
+        self.session.is_some()
     }
 
-    /// Begin a modal interactive drag transaction so all intermediate edits coalesce into one undo step
-    /// and conflicting keyboard edits / undo are gated until release or `Esc` cancel.
-    pub fn begin_undo_gesture(&mut self) {
-        self.undo.begin_interactive();
+    /// Single gate for checking whether an action with `availability` is permitted in the current mode.
+    pub fn can_perform(&self, availability: ActionAvailability) -> bool {
+        match availability {
+            ActionAvailability::Always => true,
+            ActionAvailability::RequiresIdle => !self.is_in_session(),
+        }
+    }
+
+    /// Central dispatch for all user-facing actions, enforcing `AppAction::availability()` in one place.
+    pub fn perform(&mut self, action: AppAction) -> bool {
+        if !self.can_perform(action.availability()) {
+            return false;
+        }
+        match action {
+            AppAction::TogglePlayback => {
+                self.toggle_playback_from(self.cursor.insert_marker);
+                true
+            }
+            AppAction::ContinueFromPause => {
+                self.toggle_playback_from(self.cursor.paused_playhead);
+                true
+            }
+            AppAction::ReturnToZero => {
+                self.seek_ruler(Tick::ZERO);
+                true
+            }
+            AppAction::ClearMasterClip => {
+                self.clear_master_clip();
+                true
+            }
+            AppAction::ZoomAt {
+                cursor_x,
+                timeline_x,
+                factor,
+            } => {
+                self.viewport.zoom_at(cursor_x, timeline_x, factor);
+                true
+            }
+            AppAction::ResetViewport => {
+                self.viewport.reset();
+                true
+            }
+            AppAction::ClearSelection => self.clear_selection(),
+            AppAction::Undo => self.undo(),
+            AppAction::Redo => self.redo(),
+            AppAction::DeleteSelectedClip => self.delete_selected_clip(),
+            AppAction::DuplicateSelectedClip => self.duplicate_selected_clip(),
+            AppAction::SplitSelectedClipAtMarker => self.split_selected_clip_at_marker(),
+            AppAction::ToggleLoop => {
+                self.apply_command(Command::ToggleLoop) != CommandOutcome::NoOp
+            }
+            AppAction::ToggleOrLoopSelection => self.toggle_or_loop_selection(),
+            AppAction::StartBounce => self.start_bounce(),
+            AppAction::ScrollTempo(next_bpm) => {
+                self.apply_tempo_scroll(next_bpm) != CommandOutcome::NoOp
+            }
+            AppAction::ApplyCommand(cmd) => self.apply_command(cmd) != CommandOutcome::NoOp,
+            AppAction::ImportAudio {
+                path,
+                cursor,
+                timeline_bounds,
+            } => self.queue_audio_import(path, cursor, timeline_bounds),
+        }
+    }
+
+    /// Open a modal interactive drag session (auto-committing any prior session or coalesced burst).
+    pub(crate) fn begin_session(&mut self, kind: SessionKind) {
+        self.commit_session();
+        self.undo.commit_coalesced();
+        self.session = Some(InteractiveSession {
+            kind,
+            pre_edit: None,
+        });
+    }
+
+    /// Apply a command within an open interactive drag session, coalescing into its `pre_edit`.
+    /// Returns `NoOp` if no session is active (e.g. after `Esc` cancel or failed placeholder decode).
+    pub(crate) fn apply_session_command(&mut self, cmd: Command) -> CommandOutcome {
+        let Some(session) = &self.session else {
+            return CommandOutcome::NoOp;
+        };
+        let effects = cmd.effects();
+        let pre_edit = if effects.undoable && session.pre_edit.is_none() {
+            Some(self.capture_undo_entry())
+        } else {
+            None
+        };
+
+        let outcome = self.project.apply(cmd, &self.assets);
+        if outcome != CommandOutcome::NoOp {
+            if let Some(entry) = pre_edit {
+                if let Some(session) = &mut self.session {
+                    session.pre_edit.get_or_insert(entry);
+                }
+            }
+            self.after_project_mutation(effects.audio_sync);
+        }
+        outcome
     }
 
     fn capture_undo_entry(&self) -> UndoEntry {
@@ -190,24 +299,37 @@ impl AppState {
         }
     }
 
-    /// Apply a `Command` to the project and schedule lock-free audio engine synchronization.
-    pub fn apply(&mut self, cmd: Command) -> CommandOutcome {
+    fn after_project_mutation(&mut self, audio_sync: AudioSync) {
+        if self
+            .selected_clip
+            .is_some_and(|id| self.project.clip(id).is_none())
+        {
+            self.selected_clip = None;
+        }
+        self.prune_unreferenced_assets();
+        match audio_sync {
+            AudioSync::None => {}
+            AudioSync::Snapshot => {
+                self.audio_dirty = true;
+            }
+        }
+    }
+
+    /// Apply a standalone (non-session) `Command` and schedule audio engine synchronization.
+    fn apply_command(&mut self, cmd: Command) -> CommandOutcome {
         self.undo.commit_coalesced();
-        self.apply_inner(cmd)
+        self.apply_non_session(cmd)
     }
 
     /// Apply a tempo scroll increment while coalescing rapid trackpad scroll events into one undo entry.
-    pub fn apply_tempo_scroll(&mut self, next_bpm: f64) -> CommandOutcome {
-        if !self
-            .undo
-            .continue_coalesced(Instant::now(), SCROLL_UNDO_COALESCE_WINDOW)
-        {
-            return CommandOutcome::NoOp;
-        }
-        self.apply_inner(Command::SetTempo(next_bpm))
+    fn apply_tempo_scroll(&mut self, next_bpm: f64) -> CommandOutcome {
+        self.undo
+            .continue_coalesced(Instant::now(), SCROLL_UNDO_COALESCE_WINDOW);
+        self.apply_non_session(Command::SetTempo(next_bpm))
     }
 
-    fn apply_inner(&mut self, cmd: Command) -> CommandOutcome {
+    fn apply_non_session(&mut self, cmd: Command) -> CommandOutcome {
+        debug_assert!(!self.is_in_session());
         let effects = cmd.effects();
         let pre_edit = if self.undo.should_capture(effects.undoable) {
             Some(self.capture_undo_entry())
@@ -220,27 +342,12 @@ impl AppState {
             if let Some(entry) = pre_edit {
                 self.undo.record_pre_edit(entry);
             }
-            if self
-                .selected_clip
-                .is_some_and(|id| self.project.clip(id).is_none())
-            {
-                self.selected_clip = None;
-            }
-            self.prune_unreferenced_assets();
-            match effects.audio_sync {
-                AudioSync::None => {}
-                AudioSync::Snapshot => {
-                    self.audio_dirty = true;
-                }
-            }
+            self.after_project_mutation(effects.audio_sync);
         }
         outcome
     }
 
-    pub fn undo(&mut self) -> bool {
-        if self.is_interactive_editing() {
-            return false;
-        }
+    fn undo(&mut self) -> bool {
         let project = &self.project;
         let selected_clip = self.selected_clip;
         let Some(prev) = self.undo.undo(|| UndoEntry {
@@ -253,10 +360,7 @@ impl AppState {
         true
     }
 
-    pub fn redo(&mut self) -> bool {
-        if self.is_interactive_editing() {
-            return false;
-        }
+    fn redo(&mut self) -> bool {
         let project = &self.project;
         let selected_clip = self.selected_clip;
         let Some(next) = self.undo.redo(|| UndoEntry {
@@ -272,7 +376,7 @@ impl AppState {
     fn restore_undo_entry(&mut self, entry: UndoEntry) {
         self.project = entry.project;
         self.selected_clip = entry.selected_clip;
-        self.active_drag = None;
+        self.session = None;
         self.audio_dirty = true;
     }
 
@@ -286,7 +390,7 @@ impl AppState {
         }
     }
 
-    pub fn start_bounce(&mut self) -> bool {
+    fn start_bounce(&mut self) -> bool {
         let sample_rate = self.sample_rate();
         let Self {
             project,
@@ -329,6 +433,11 @@ impl AppState {
                                 let full_len = self.project.tempo.seconds_to_tick(duration_secs);
                                 self.project.expand_clips_to_free_space(asset_id, full_len);
                                 self.undo.expand_clips_to_free_space(asset_id, full_len);
+                                if let Some(entry) =
+                                    self.session.as_mut().and_then(|s| s.pre_edit.as_mut())
+                                {
+                                    entry.project.expand_clips_to_free_space(asset_id, full_len);
+                                }
                             }
                             if self.project.references_asset(asset_id) {
                                 self.audio_dirty = true;
@@ -352,11 +461,23 @@ impl AppState {
                                     .clip_drag()
                                     .is_some_and(|d| self.project.clip(d.clip_id).is_none())
                                 {
-                                    self.clear_clip_drag();
+                                    // Drop the entire drag session (and its pre-edit snapshot) together.
+                                    self.session = None;
                                 }
                                 self.audio_dirty = true;
                             }
                             self.undo.remove_clips_for_asset(asset_id);
+                            if let Some(entry) =
+                                self.session.as_mut().and_then(|s| s.pre_edit.as_mut())
+                            {
+                                if entry.project.remove_clips_for_asset(asset_id)
+                                    && entry
+                                        .selected_clip
+                                        .is_some_and(|cid| entry.project.clip(cid).is_none())
+                                {
+                                    entry.selected_clip = None;
+                                }
+                            }
                         }
                     }
                 },
@@ -392,7 +513,7 @@ impl AppState {
         self.meters.master_clipped()
     }
 
-    pub fn clear_master_clip(&mut self) {
+    fn clear_master_clip(&mut self) {
         if let Some(audio) = &self.audio {
             let _ = audio.telemetry().take_clipped();
         }
@@ -400,69 +521,73 @@ impl AppState {
     }
 
     pub(crate) fn clip_drag(&self) -> Option<ClipDrag> {
-        match self.active_drag {
-            Some(ActiveDrag::Clip(drag)) => Some(drag),
+        match self.session.as_ref().map(|s| s.kind) {
+            Some(SessionKind::Clip(drag)) => Some(drag),
             _ => None,
         }
     }
 
-    pub(crate) fn set_clip_drag(&mut self, drag: ClipDrag) {
-        self.active_drag = Some(ActiveDrag::Clip(drag));
-    }
-
-    pub(crate) fn clear_clip_drag(&mut self) {
-        if matches!(self.active_drag, Some(ActiveDrag::Clip(_))) {
-            self.active_drag = None;
+    pub(crate) fn update_clip_drag(&mut self, drag: ClipDrag) {
+        if let Some(session) = &mut self.session {
+            if matches!(session.kind, SessionKind::Clip(_)) {
+                session.kind = SessionKind::Clip(drag);
+            }
         }
     }
 
     pub(crate) fn loop_drag(&self) -> Option<LoopDrag> {
-        match self.active_drag {
-            Some(ActiveDrag::Loop(drag)) => Some(drag),
+        match self.session.as_ref().map(|s| s.kind) {
+            Some(SessionKind::Loop(drag)) => Some(drag),
             _ => None,
         }
     }
 
-    pub(crate) fn set_loop_drag(&mut self, drag: LoopDrag) {
-        self.active_drag = Some(ActiveDrag::Loop(drag));
-    }
-
-    pub fn end_drag(&mut self) {
-        let ended_clip = match self.active_drag.take() {
-            Some(ActiveDrag::Clip(drag)) => Some(drag.clip_id),
-            _ => None,
+    /// Finalize an active interactive session (resolving clip overlaps and pushing one undo step).
+    pub fn commit_session(&mut self) {
+        let Some(mut session) = self.session.take() else {
+            self.undo.commit_coalesced();
+            return;
         };
-        if let Some(clip_id) = ended_clip {
-            self.apply_inner(Command::ResolveClipOverlaps(clip_id));
+        if let SessionKind::Clip(drag) = session.kind {
+            let pre = session.pre_edit.is_none().then(|| self.capture_undo_entry());
+            if self
+                .project
+                .apply(Command::ResolveClipOverlaps(drag.clip_id), &self.assets)
+                != CommandOutcome::NoOp
+            {
+                if let Some(entry) = pre {
+                    session.pre_edit = Some(entry);
+                }
+                if self
+                    .selected_clip
+                    .is_some_and(|id| self.project.clip(id).is_none())
+                {
+                    self.selected_clip = None;
+                }
+                self.audio_dirty = true;
+            }
         }
-        self.undo.commit_transaction();
+        if let Some(pre_edit) = session.pre_edit {
+            self.undo.push(pre_edit);
+        }
+        self.prune_unreferenced_assets();
     }
 
-    /// Abort an in-flight interactive drag transaction (e.g. on `Esc`), rolling back to the
+    /// Abort an in-flight interactive drag session (e.g. on `Esc`), rolling back to its
     /// pre-drag snapshot without polluting undo or redo history.
-    pub fn cancel_drag(&mut self) -> bool {
-        let had = self.is_interactive_editing();
-        self.active_drag = None;
-        if let Some(pre_edit) = self.undo.cancel_interactive() {
+    pub fn cancel_session(&mut self) -> bool {
+        let Some(session) = self.session.take() else {
+            return false;
+        };
+        if let Some(pre_edit) = session.pre_edit {
             self.restore_undo_entry(pre_edit);
             self.prune_unreferenced_assets();
-            return true;
         }
-        had
-    }
-
-    pub fn toggle_loop(&mut self) -> bool {
-        if self.is_interactive_editing() {
-            return false;
-        }
-        self.apply(Command::ToggleLoop) != CommandOutcome::NoOp
+        true
     }
 
     /// Loop the selected clip if one is selected (and not already looped); otherwise toggle loop.
-    pub fn toggle_or_loop_selection(&mut self) -> bool {
-        if self.is_interactive_editing() {
-            return false;
-        }
+    fn toggle_or_loop_selection(&mut self) -> bool {
         if let Some(clip) = self.selected_clip.and_then(|id| self.project.clip(id)) {
             let start = clip.start;
             let end = clip.end();
@@ -470,14 +595,14 @@ impl AppState {
                 && self.project.loop_region.start == start
                 && self.project.loop_region.end == end;
             if !already_looping_clip {
-                return self.apply(Command::SetLoopRegion {
+                return self.apply_command(Command::SetLoopRegion {
                     start,
                     end,
                     enabled: Some(true),
                 }) != CommandOutcome::NoOp;
             }
         }
-        self.toggle_loop()
+        self.apply_command(Command::ToggleLoop) != CommandOutcome::NoOp
     }
 
     /// Place the insert marker without interrupting active playback.
@@ -497,16 +622,6 @@ impl AppState {
         self.cursor.paused_playhead = clamped;
         self.cursor.insert_marker = clamped;
         self.set_playhead(clamped);
-    }
-
-    /// Start playback from `insert_marker`, or stop back to `insert_marker` (saving the stop position).
-    pub fn toggle_playback(&mut self) -> bool {
-        self.toggle_playback_from(self.cursor.insert_marker)
-    }
-
-    /// Resume playback from where it last stopped, or stop if already playing.
-    pub fn continue_from_pause(&mut self) -> bool {
-        self.toggle_playback_from(self.cursor.paused_playhead)
     }
 
     fn toggle_playback_from(&mut self, start: Tick) -> bool {
@@ -534,10 +649,6 @@ impl AppState {
         }
         // Park visual playhead on the insert marker while letting the audio pause tail decay cleanly.
         self.cursor.playhead = self.cursor.insert_marker;
-    }
-
-    pub fn return_to_zero(&mut self) {
-        self.seek_ruler(Tick::ZERO);
     }
 
     /// Push pending project edits to the audio thread and reclaim any retired snapshot.
@@ -583,26 +694,19 @@ impl AppState {
             .clamp_scroll(self.project.tracks.len(), timeline_h.max(0.0));
     }
 
-    pub fn delete_selected_clip(&mut self) -> bool {
-        if self.is_interactive_editing() {
-            return false;
-        }
+    fn delete_selected_clip(&mut self) -> bool {
         let Some(clip_id) = self.selected_clip else {
             return false;
         };
         // Apply before clearing selection so the captured undo entry preserves `selected_clip`.
-        let deleted = self.apply(Command::DeleteClip(clip_id)) != CommandOutcome::NoOp;
+        let deleted = self.apply_command(Command::DeleteClip(clip_id)) != CommandOutcome::NoOp;
         if deleted {
             self.selected_clip = None;
-            self.clear_clip_drag();
         }
         deleted
     }
 
-    pub fn duplicate_selected_clip(&mut self) -> bool {
-        if self.is_interactive_editing() {
-            return false;
-        }
+    fn duplicate_selected_clip(&mut self) -> bool {
         let Some(clip_id) = self.selected_clip else {
             return false;
         };
@@ -634,16 +738,13 @@ impl AppState {
     }
 
     /// Split the selected clip at `insert_marker`, selecting the newly created right half.
-    pub fn split_selected_clip_at_marker(&mut self) -> bool {
-        if self.is_interactive_editing() {
-            return false;
-        }
+    fn split_selected_clip_at_marker(&mut self) -> bool {
         let Some(clip_id) = self.selected_clip else {
             return false;
         };
         let split_at = self.cursor.insert_marker;
         if let CommandOutcome::CreatedClip(right_id) =
-            self.apply(Command::SplitClip { clip_id, split_at })
+            self.apply_command(Command::SplitClip { clip_id, split_at })
         {
             self.selected_clip = Some(right_id);
             true
@@ -652,30 +753,28 @@ impl AppState {
         }
     }
 
-    pub fn clear_selection(&mut self) -> bool {
+    fn clear_selection(&mut self) -> bool {
         let had = self.selected_clip.is_some();
         self.selected_clip = None;
         had
     }
 
-    /// True when `pos` lies over a valid track row inside `timeline_bounds`.
+    /// True when the app can accept an audio drop right now and `pos` lies over a valid track row.
     pub fn can_accept_audio_drop(&self, pos: (f32, f32), timeline_bounds: Option<Rect>) -> bool {
-        timeline_bounds
-            .and_then(|tb| self.resolve_timeline_drop_target(pos, tb))
-            .is_some()
+        self.can_perform(ActionAvailability::RequiresIdle)
+            && timeline_bounds
+                .and_then(|tb| self.resolve_timeline_drop_target(pos, tb))
+                .is_some()
     }
 
     /// Probe an audio file header, insert its placeholder clip immediately (resolving overlaps
     /// and capturing one clean undo step), and queue background PCM decode + GPU mipmap build.
-    pub fn queue_audio_import(
+    fn queue_audio_import(
         &mut self,
         path: PathBuf,
         cursor: Option<(f32, f32)>,
         timeline_bounds: Option<Rect>,
     ) -> bool {
-        if self.is_interactive_editing() {
-            return false;
-        }
         let Some((track_id, start_tick)) = self.resolve_import_target(cursor, timeline_bounds)
         else {
             return false;
@@ -698,7 +797,7 @@ impl AppState {
             .to_string();
 
         let asset_id = self.assets.register_loading();
-        let outcome = self.apply(Command::AddAudioClip {
+        let outcome = self.apply_command(Command::AddAudioClip {
             track_id,
             name: name.clone(),
             asset_id,
@@ -772,7 +871,7 @@ impl AppState {
             .max(MIN_CLIP_LENGTH);
 
         let asset_id = self.assets.register(audio);
-        let outcome = self.apply(Command::AddAudioClip {
+        let outcome = self.apply_command(Command::AddAudioClip {
             track_id,
             name,
             asset_id,
@@ -797,49 +896,45 @@ impl AppState {
         logical_w: f32,
     ) -> bool {
         let cmd_mod = modifiers.command();
-        if cmd_mod && key.eq_ignore_ascii_case("z") {
-            return if modifiers.shift {
-                self.redo()
+        let action = if cmd_mod && key.eq_ignore_ascii_case("z") {
+            Some(if modifiers.shift {
+                AppAction::Redo
             } else {
-                self.undo()
-            };
-        }
-        if cmd_mod && modifiers.shift && key.eq_ignore_ascii_case("r") {
-            return self.start_bounce();
-        }
-        if cmd_mod && key.eq_ignore_ascii_case("d") {
-            return self.duplicate_selected_clip();
-        }
-        if cmd_mod && key.eq_ignore_ascii_case("e") {
-            return self.split_selected_clip_at_marker();
-        }
-        if cmd_mod && key.eq_ignore_ascii_case("l") {
-            return self.toggle_or_loop_selection();
-        }
+                AppAction::Undo
+            })
+        } else if cmd_mod && modifiers.shift && key.eq_ignore_ascii_case("r") {
+            Some(AppAction::StartBounce)
+        } else if cmd_mod && key.eq_ignore_ascii_case("d") {
+            Some(AppAction::DuplicateSelectedClip)
+        } else if cmd_mod && key.eq_ignore_ascii_case("e") {
+            Some(AppAction::SplitSelectedClipAtMarker)
+        } else if cmd_mod && key.eq_ignore_ascii_case("l") {
+            Some(AppAction::ToggleOrLoopSelection)
+        } else {
+            let (timeline_x, timeline_w) = timeline_bounds.map(|r| (r.x, r.w)).unwrap_or((
+                self.viewport.header_width,
+                (logical_w - self.viewport.header_width).max(1.0),
+            ));
+            let cursor_x = cursor
+                .map(|(x, _)| x)
+                .unwrap_or(timeline_x + timeline_w * 0.5);
 
-        let (timeline_x, timeline_w) = timeline_bounds.map(|r| (r.x, r.w)).unwrap_or((
-            self.viewport.header_width,
-            (logical_w - self.viewport.header_width).max(1.0),
-        ));
-        let cursor_x = cursor
-            .map(|(x, _)| x)
-            .unwrap_or(timeline_x + timeline_w * 0.5);
-
-        match key {
-            "=" | "+" => {
-                self.viewport.zoom_at(cursor_x, timeline_x, 1.2);
-                true
+            match key {
+                "=" | "+" => Some(AppAction::ZoomAt {
+                    cursor_x,
+                    timeline_x,
+                    factor: 1.2,
+                }),
+                "-" => Some(AppAction::ZoomAt {
+                    cursor_x,
+                    timeline_x,
+                    factor: 1.0 / 1.2,
+                }),
+                "0" => Some(AppAction::ResetViewport),
+                _ => None,
             }
-            "-" => {
-                self.viewport.zoom_at(cursor_x, timeline_x, 1.0 / 1.2);
-                true
-            }
-            "0" => {
-                self.viewport.reset();
-                true
-            }
-            _ => false,
-        }
+        };
+        action.is_some_and(|a| self.perform(a))
     }
 }
 
@@ -854,11 +949,11 @@ mod tests {
         let clip_id = app.project().clips[0].id;
         app.selected_clip = Some(clip_id);
 
-        assert!(app.delete_selected_clip());
+        assert!(app.perform(AppAction::DeleteSelectedClip));
         assert_eq!(app.selected_clip, None);
         assert!(app.project().clip(clip_id).is_none());
 
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert_eq!(app.selected_clip, Some(clip_id));
         assert!(app.project().clip(clip_id).is_some());
     }
@@ -879,13 +974,13 @@ mod tests {
         assert!(app.assets().get(asset_id).is_some());
 
         // Undoing removes the clip from the active project while keeping the asset ready for Redo.
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert!(app.project().clip(added_clip).is_none());
         assert!(!app.project().references_asset(asset_id));
         assert!(app.assets().get(asset_id).is_some());
 
         // Making a new edit clears Redo and prunes the now-unreachable asset from AssetStore.
-        app.apply(Command::SetTempo(130.0));
+        assert!(app.perform(AppAction::ApplyCommand(Command::SetTempo(130.0))));
         assert!(!app.assets().contains(asset_id));
     }
 
@@ -901,13 +996,13 @@ mod tests {
         let clip_id = app.selected_clip.unwrap();
         let asset_id = app.project().clip(clip_id).unwrap().asset_id.unwrap();
 
-        assert!(app.delete_selected_clip());
+        assert!(app.perform(AppAction::DeleteSelectedClip));
         assert!(!app.project().references_asset(asset_id));
         // Asset stays cached in AssetStore while reachable via Undo.
         assert!(app.assets().get(asset_id).is_some());
 
         // Undo restores the clip cleanly with its asset still ready.
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert!(app.project().references_asset(asset_id));
         assert!(app.assets().get(asset_id).is_some());
     }
@@ -936,7 +1031,11 @@ mod tests {
             None,
         );
 
-        assert!(app.queue_audio_import(tmp_wav.clone(), None, None));
+        assert!(app.perform(AppAction::ImportAudio {
+            path: tmp_wav.clone(),
+            cursor: None,
+            timeline_bounds: None,
+        }));
         assert_eq!(app.pending_imports(), 1);
         // Placeholder clip is inserted immediately on drop while PCM decodes in background.
         assert_eq!(app.project().clips.len(), initial_clips + 1);
@@ -964,12 +1063,12 @@ mod tests {
         assert!(app.assets().get(asset_id).is_some());
 
         // Undoing the background import removes the clip from the active project cleanly.
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert_eq!(app.project().clips.len(), initial_clips);
         assert!(!app.project().references_asset(asset_id));
 
         // Redo restores the already-hydrated clip seamlessly from AssetStore.
-        assert!(app.redo());
+        assert!(app.perform(AppAction::Redo));
         assert!(app.project().references_asset(asset_id));
         assert!(app.assets().get(asset_id).is_some());
     }
@@ -987,7 +1086,11 @@ mod tests {
             .expect("write test wav");
 
         // Drop at (track 0, Tick::ZERO), creating placeholder immediately.
-        assert!(app.queue_audio_import(tmp_wav.clone(), None, None));
+        assert!(app.perform(AppAction::ImportAudio {
+            path: tmp_wav.clone(),
+            cursor: None,
+            timeline_bounds: None,
+        }));
         let imported_clip = app.selected_clip.unwrap();
         let imported_asset = app.project().clip(imported_clip).unwrap().asset_id.unwrap();
 
@@ -1001,16 +1104,15 @@ mod tests {
             .unwrap()
             .id;
         app.selected_clip = Some(kick_b);
-        app.begin_undo_gesture();
-        app.set_clip_drag(ClipDrag {
+        app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_b,
             grab_beat: 8.0,
             kind: DragKind::Move {
                 orig_start: Tick::from_beats(8.0),
                 alt_duplicate_pending: false,
             },
-        });
-        app.apply(Command::MoveClip {
+        }));
+        app.apply_session_command(Command::MoveClip {
             clip_id: kick_b,
             track_id: track0,
             start: Tick::ZERO,
@@ -1035,17 +1137,17 @@ mod tests {
         assert!(app.assets().get(imported_asset).is_some());
 
         // Move dragged clip back to bar 3 (beats 8..16) and release: placeholder stays intact & hydrated!
-        app.apply(Command::MoveClip {
+        app.apply_session_command(Command::MoveClip {
             clip_id: kick_b,
             track_id: track0,
             start: Tick::from_beats(8.0),
         });
-        app.end_drag();
+        app.commit_session();
         assert!(app.project().clip(imported_clip).is_some());
         assert!(app.assets().get(imported_asset).is_some());
 
         // Undoing the drag leaves the hydrated imported clip intact (did NOT collapse into drag undo).
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert!(app.project().clip(imported_clip).is_some());
         assert!(app.assets().get(imported_asset).is_some());
     }
@@ -1060,7 +1162,11 @@ mod tests {
         ));
         std::fs::write(&bad_file, b"definitely not audio").unwrap();
 
-        assert!(!app.queue_audio_import(bad_file.clone(), None, None));
+        assert!(!app.perform(AppAction::ImportAudio {
+            path: bad_file.clone(),
+            cursor: None,
+            timeline_bounds: None,
+        }));
         let _ = std::fs::remove_file(&bad_file);
 
         assert_eq!(app.pending_imports(), 0);
@@ -1081,50 +1187,114 @@ mod tests {
     }
 
     #[test]
-    fn interactive_drag_gates_undo_and_shortcuts_and_esc_rolls_back_cleanly() {
+    fn interactive_session_gates_all_idle_actions_and_esc_rolls_back_cleanly() {
         let mut app = AppState::demo_offline();
         let track0 = app.project().tracks[0].id;
         let kick_a = app.project().clips[0].id; // [0, 8)
         let kick_b = app.project().clips[1].id; // [8, 16)
+        let timeline = Rect::new(200.0, 80.0, 900.0, 600.0);
 
         app.selected_clip = Some(kick_a);
-        app.begin_undo_gesture();
-        app.set_clip_drag(ClipDrag {
+        app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
             grab_beat: 0.0,
             kind: DragKind::Move {
                 orig_start: Tick::ZERO,
                 alt_duplicate_pending: false,
             },
-        });
-        app.apply(Command::MoveClip {
+        }));
+        app.apply_session_command(Command::MoveClip {
             clip_id: kick_a,
             track_id: track0,
             start: Tick::from_beats(4.0),
         });
 
-        // Mid-drag: Undo, Redo, Cmd+D, Delete, and BPM scroll are all gated.
-        assert!(!app.undo());
-        assert!(!app.redo());
-        assert!(!app.duplicate_selected_clip());
-        assert!(!app.delete_selected_clip());
-        assert_eq!(app.apply_tempo_scroll(140.0), CommandOutcome::NoOp);
-        assert!(app.is_interactive_editing());
+        // Mid-session: all RequiresIdle actions (Undo, Redo, Cmd+D, Delete, BPM scroll, Bounce,
+        // and audio drop hover) are uniformly gated through the single dispatch check.
+        assert!(!app.perform(AppAction::Undo));
+        assert!(!app.perform(AppAction::Redo));
+        assert!(!app.perform(AppAction::DuplicateSelectedClip));
+        assert!(!app.perform(AppAction::DeleteSelectedClip));
+        assert!(!app.perform(AppAction::ScrollTempo(140.0)));
+        assert!(!app.perform(AppAction::StartBounce));
+        assert!(!app.can_accept_audio_drop((320.0, 120.0), Some(timeline)));
+        assert!(app.is_in_session());
 
-        // Subsequent drag moves still coalesce into the same transaction (not flooding undo).
-        app.apply(Command::MoveClip {
+        // Subsequent drag moves still coalesce into the same session (not flooding undo).
+        app.apply_session_command(Command::MoveClip {
             clip_id: kick_a,
             track_id: track0,
             start: Tick::from_beats(6.0),
         });
 
         // Esc cancels and rolls back kick_a to Tick::ZERO with nothing added to undo/redo.
-        assert!(app.cancel_drag());
-        assert!(!app.is_interactive_editing());
+        assert!(app.cancel_session());
+        assert!(!app.is_in_session());
+        assert!(app.can_accept_audio_drop((320.0, 120.0), Some(timeline)));
         assert_eq!(app.project().clip(kick_a).unwrap().start, Tick::ZERO);
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
-        assert!(!app.undo());
-        assert!(!app.redo());
+        assert!(!app.perform(AppAction::Undo));
+        assert!(!app.perform(AppAction::Redo));
+    }
+
+    #[test]
+    fn failed_decode_of_dragged_placeholder_drops_entire_session_cleanly() {
+        let mut app = AppState::demo_offline();
+        let track0 = app.project().tracks[0].id;
+        let asset_id = app.assets.register_loading();
+        let CommandOutcome::CreatedClip(placeholder_id) =
+            app.apply_command(Command::AddAudioClip {
+                track_id: track0,
+                name: "corrupt.wav".to_string(),
+                asset_id,
+                start: Tick::from_beats(32.0),
+                length: Tick::from_beats(4.0),
+            })
+        else {
+            panic!("expected CreatedClip");
+        };
+        // Clear the AddAudioClip undo entry so we can assert no spurious drag entry is pushed.
+        app.undo = UndoHistory::default();
+
+        // Queue a failing decode for that asset, then begin dragging the placeholder.
+        app.jobs.submit_asset_decode(
+            PathBuf::from("/nonexistent/tempo-corrupt-drag.wav"),
+            "corrupt.wav".to_string(),
+            asset_id,
+            false,
+        );
+        app.selected_clip = Some(placeholder_id);
+        app.begin_session(SessionKind::Clip(ClipDrag {
+            clip_id: placeholder_id,
+            grab_beat: 32.0,
+            kind: DragKind::Move {
+                orig_start: Tick::from_beats(32.0),
+                alt_duplicate_pending: false,
+            },
+        }));
+        app.apply_session_command(Command::MoveClip {
+            clip_id: placeholder_id,
+            track_id: track0,
+            start: Tick::from_beats(36.0),
+        });
+
+        // Wait for the failed decode event to remove the placeholder mid-drag.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut handled = false;
+        while !handled && Instant::now() < deadline {
+            if app.poll_jobs(|_, _| {}) {
+                handled = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(handled);
+        assert!(!app.is_in_session());
+        assert!(app.project().clip(placeholder_id).is_none());
+
+        // Mouse release commits nothing and undo stack stays empty.
+        app.commit_session();
+        assert!(!app.perform(AppAction::Undo));
     }
 
     #[test]
@@ -1133,17 +1303,17 @@ mod tests {
         let kick_a = app.project().clips[0].id;
         app.selected_clip = Some(kick_a);
 
-        assert_ne!(app.apply_tempo_scroll(122.0), CommandOutcome::NoOp);
-        assert_ne!(app.apply_tempo_scroll(124.0), CommandOutcome::NoOp);
-        assert!(app.delete_selected_clip());
+        assert!(app.perform(AppAction::ScrollTempo(122.0)));
+        assert!(app.perform(AppAction::ScrollTempo(124.0)));
+        assert!(app.perform(AppAction::DeleteSelectedClip));
 
         // First Undo restores only the deleted clip (BPM stays 124).
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert!(app.project().clip(kick_a).is_some());
         assert!((app.project().tempo.bpm - 124.0).abs() < 1e-6);
 
         // Second Undo restores the coalesced BPM scroll back to 120.
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert!((app.project().tempo.bpm - 120.0).abs() < 1e-6);
     }
 
@@ -1158,16 +1328,15 @@ mod tests {
 
         // Start drag of kick_a over kick_b, verify kick_b is intact mid-drag, then return to start.
         app.selected_clip = Some(kick_a);
-        app.begin_undo_gesture();
-        app.set_clip_drag(ClipDrag {
+        app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
             grab_beat: 0.0,
             kind: DragKind::Move {
                 orig_start: Tick::ZERO,
                 alt_duplicate_pending: false,
             },
-        });
-        app.apply(Command::MoveClip {
+        }));
+        app.apply_session_command(Command::MoveClip {
             clip_id: kick_a,
             track_id: track0,
             start: Tick::from_beats(10.0),
@@ -1176,32 +1345,31 @@ mod tests {
         assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
 
         // Drag back to original spot and release: kick_b was never cut.
-        app.apply(Command::MoveClip {
+        app.apply_session_command(Command::MoveClip {
             clip_id: kick_a,
             track_id: track0,
             start: Tick::ZERO,
         });
-        app.end_drag();
+        app.commit_session();
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
         assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
         assert_eq!(app.project().clips.len(), initial_clips);
 
         // Now drag kick_a [0, 8) onto [4, 12) and release: kick_b [8, 16) trims to [12, 16).
-        app.begin_undo_gesture();
-        app.set_clip_drag(ClipDrag {
+        app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
             grab_beat: 0.0,
             kind: DragKind::Move {
                 orig_start: Tick::ZERO,
                 alt_duplicate_pending: false,
             },
-        });
-        app.apply(Command::MoveClip {
+        }));
+        app.apply_session_command(Command::MoveClip {
             clip_id: kick_a,
             track_id: track0,
             start: Tick::from_beats(4.0),
         });
-        app.end_drag();
+        app.commit_session();
 
         let b_cut = app.project().clip(kick_b).unwrap();
         assert_eq!(b_cut.start, Tick::from_beats(12.0));
@@ -1209,7 +1377,7 @@ mod tests {
         assert_eq!(b_cut.source_offset_samples, 96_000);
 
         // One Undo reverts both the move and the overlap cut.
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert_eq!(app.project().clip(kick_a).unwrap().start, Tick::ZERO);
         let b_restored = app.project().clip(kick_b).unwrap();
         assert_eq!(b_restored.start, Tick::from_beats(8.0));
@@ -1217,7 +1385,7 @@ mod tests {
         assert_eq!(b_restored.source_offset_samples, 0);
 
         // One Redo reapplies both.
-        assert!(app.redo());
+        assert!(app.perform(AppAction::Redo));
         assert_eq!(app.project().clip(kick_a).unwrap().start, Tick::from_beats(4.0));
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(12.0));
     }
@@ -1232,16 +1400,25 @@ mod tests {
 
         // Alt-drag duplicate starts at orig_start (0) without deleting kick_a mid-drag, then moves to [12, 20).
         app.selected_clip = Some(kick_a);
-        app.begin_undo_gesture();
-        let CommandOutcome::CreatedClip(dup_id) = app.apply(Command::DuplicateClip {
+        app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
-            track_id: track0,
-            start: Tick::ZERO,
-        }) else {
+            grab_beat: 0.0,
+            kind: DragKind::Move {
+                orig_start: Tick::ZERO,
+                alt_duplicate_pending: true,
+            },
+        }));
+        let CommandOutcome::CreatedClip(dup_id) =
+            app.apply_session_command(Command::DuplicateClip {
+                clip_id: kick_a,
+                track_id: track0,
+                start: Tick::ZERO,
+            })
+        else {
             panic!("expected CreatedClip");
         };
         assert!(app.project().clip(kick_a).is_some());
-        app.set_clip_drag(ClipDrag {
+        app.update_clip_drag(ClipDrag {
             clip_id: dup_id,
             grab_beat: 0.0,
             kind: DragKind::Move {
@@ -1250,12 +1427,12 @@ mod tests {
             },
         });
         app.selected_clip = Some(dup_id);
-        app.apply(Command::MoveClip {
+        app.apply_session_command(Command::MoveClip {
             clip_id: dup_id,
             track_id: track0,
             start: Tick::from_beats(12.0),
         });
-        app.end_drag();
+        app.commit_session();
 
         // kick_a intact at [0, 8), kick_b trimmed to [8, 12), kick_drop trimmed to [20, 24).
         assert_eq!(app.project().clip(kick_a).unwrap().length, Tick::from_beats(8.0));
@@ -1265,7 +1442,7 @@ mod tests {
         assert_eq!(app.project().clip(kick_drop).unwrap().length, Tick::from_beats(4.0));
 
         // Single Undo removes dup_id and restores both kick_b and kick_drop.
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert!(app.project().clip(dup_id).is_none());
         assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
         assert_eq!(app.project().clip(kick_drop).unwrap().start, Tick::from_beats(16.0));
@@ -1273,12 +1450,12 @@ mod tests {
 
         // Cmd+D on kick_a [0, 8) creates a duplicate at [8, 16), deleting kick_b in one undo step.
         app.selected_clip = Some(kick_a);
-        assert!(app.duplicate_selected_clip());
+        assert!(app.perform(AppAction::DuplicateSelectedClip));
         let cmd_d_id = app.selected_clip.unwrap();
         assert_ne!(cmd_d_id, kick_a);
         assert!(app.project().clip(kick_b).is_none());
 
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert!(app.project().clip(cmd_d_id).is_none());
         assert!(app.project().clip(kick_b).is_some());
         assert_eq!(app.selected_clip, Some(kick_a));
@@ -1291,16 +1468,15 @@ mod tests {
         let kick_b = app.project().clips[1].id; // [8, 16)
 
         app.selected_clip = Some(kick_a);
-        app.begin_undo_gesture();
-        app.set_clip_drag(ClipDrag {
+        app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: kick_a,
             grab_beat: 8.0,
             kind: DragKind::TrimRight {
                 orig_start: Tick::ZERO,
                 orig_length: Tick::from_beats(8.0),
             },
-        });
-        app.apply(Command::TrimClipRight {
+        }));
+        app.apply_session_command(Command::TrimClipRight {
             clip_id: kick_a,
             new_length: Tick::from_beats(12.0),
         });
@@ -1308,12 +1484,12 @@ mod tests {
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
 
         // Release: kick_b is trimmed to [12, 16).
-        app.end_drag();
+        app.commit_session();
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(12.0));
         assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(4.0));
 
         // Single Undo restores both clips.
-        assert!(app.undo());
+        assert!(app.perform(AppAction::Undo));
         assert_eq!(app.project().clip(kick_a).unwrap().length, Tick::from_beats(8.0));
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
         assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
