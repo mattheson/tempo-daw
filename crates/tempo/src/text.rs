@@ -136,7 +136,12 @@ impl FontSystem {
     ) -> std::borrow::Cow<'a, str> {
         use std::borrow::Cow;
 
-        if text.is_empty() || max_width_logical <= 0.0 {
+        if text.is_empty()
+            || !max_width_logical.is_finite()
+            || max_width_logical <= 0.0
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
             return Cow::Borrowed("");
         }
         let max_w_phys = max_width_logical * scale;
@@ -712,5 +717,26 @@ mod tests {
         }
         assert!(fonts.atlas_generation() > gen0);
         assert!(fonts.take_atlas_reset());
+    }
+
+    #[test]
+    fn fit_text_with_ellipsis_guards_non_finite_and_non_positive_inputs() {
+        let fonts = FontSystem::new();
+        assert_eq!(
+            fonts.fit_text_with_ellipsis("Clip", f32::NAN, 12.0, FontFace::UiRegular, 2.0),
+            ""
+        );
+        assert_eq!(
+            fonts.fit_text_with_ellipsis("Clip", f32::INFINITY, 12.0, FontFace::UiRegular, 2.0),
+            ""
+        );
+        assert_eq!(
+            fonts.fit_text_with_ellipsis("Clip", 100.0, 12.0, FontFace::UiRegular, f32::NAN),
+            ""
+        );
+        assert_eq!(
+            fonts.fit_text_with_ellipsis("Clip", 0.0, 12.0, FontFace::UiRegular, 2.0),
+            ""
+        );
     }
 }

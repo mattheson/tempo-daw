@@ -134,6 +134,11 @@ pub struct LayoutStyle {
     pub scroll_y: f32,
 }
 
+#[inline]
+fn positive_finite(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
 /// Distribute `container_bounds` across children using each child's style and measured intrinsic size.
 pub fn arrange_children(
     container_bounds: Rect,
@@ -147,7 +152,8 @@ pub fn arrange_children(
     }
 
     let inner = container_bounds.inset(style.padding);
-    let total_gaps = style.gap * (count.saturating_sub(1) as f32);
+    let gap = positive_finite(style.gap);
+    let total_gaps = gap * (count.saturating_sub(1) as f32);
 
     let inner_main = match style.axis {
         Axis::Row => inner.w,
@@ -158,126 +164,165 @@ pub fn arrange_children(
         Axis::Col => inner.w,
     };
 
-    // 1. Sum fixed/auto sizes and grow weights along the main axis.
-    let mut fixed_sum = 0.0f32;
-    let mut grow_sum = 0.0f32;
+    // 1. Collect per-child main-axis constraints in a unified model:
+    //    - `Px`/`Auto` contribute their base size (and may shrink down to `min_main` on overflow).
+    //    - `Grow` contributes `min_main` to overflow detection so shrinkable siblings yield space
+    //      before a `Grow` item is compressed below its `min_width`, while sharing slack from
+    //      flex-basis 0 when space is available (preserving equal centering).
+    let mut main_sizes = vec![0.0f32; count];
+    let mut non_grow_sum = 0.0f32;
+    let mut grow_min_sum = 0.0f32;
+    let mut grow_weight_sum = 0.0f32;
+    let mut has_grow = false;
+    let mut has_shrink = false;
+
     for (i, cs) in child_styles.iter().enumerate() {
-        let main_size = match style.axis {
+        let main_spec = match style.axis {
             Axis::Row => cs.width,
             Axis::Col => cs.height,
         };
         let measured_main = match style.axis {
-            Axis::Row => child_measured[i].0,
-            Axis::Col => child_measured[i].1,
+            Axis::Row => positive_finite(child_measured[i].0),
+            Axis::Col => positive_finite(child_measured[i].1),
         };
-        match main_size {
-            Size::Px(px) => fixed_sum += px,
-            Size::Auto => fixed_sum += measured_main,
-            Size::Grow(w) => grow_sum += w.max(0.0),
+        let min_main = match style.axis {
+            Axis::Row => positive_finite(cs.min_width),
+            Axis::Col => 0.0,
+        };
+        match main_spec {
+            Size::Px(px) => {
+                let base = positive_finite(px);
+                main_sizes[i] = base;
+                non_grow_sum += base;
+                if positive_finite(cs.shrink) > 0.0 && base > min_main {
+                    has_shrink = true;
+                }
+            }
+            Size::Auto => {
+                main_sizes[i] = measured_main;
+                non_grow_sum += measured_main;
+                if positive_finite(cs.shrink) > 0.0 && measured_main > min_main {
+                    has_shrink = true;
+                }
+            }
+            Size::Grow(w) => {
+                has_grow = true;
+                grow_min_sum += min_main;
+                grow_weight_sum += positive_finite(w);
+            }
         }
     }
 
-    let remaining = (inner_main - fixed_sum - total_gaps).max(0.0);
-    let overflow = (fixed_sum + total_gaps - inner_main).max(0.0);
-
-    // Resolve `shrink` reductions when fixed/auto children overflow `inner_main`.
-    let shrink_deltas = if overflow > 0.0 && child_styles.iter().any(|cs| cs.shrink > 0.0) {
-        let mut deltas = vec![0.0f32; count];
+    // 2. If fixed/auto bases plus `Grow` minimums exceed `inner_main`, shrink shrinkable siblings.
+    let overflow = (non_grow_sum + grow_min_sum + total_gaps - inner_main).max(0.0);
+    if overflow > 0.0 && has_shrink {
         let mut frozen = vec![false; count];
         let mut max_shrink = vec![0.0f32; count];
+        let mut weights = vec![0.0f32; count];
         let mut active_weight = 0.0f32;
+
         for (i, cs) in child_styles.iter().enumerate() {
-            if cs.shrink <= 0.0 {
-                frozen[i] = true;
-                continue;
-            }
             let main_spec = match style.axis {
                 Axis::Row => cs.width,
                 Axis::Col => cs.height,
             };
-            let base = match main_spec {
-                Size::Px(px) => px,
-                Size::Auto => match style.axis {
-                    Axis::Row => child_measured[i].0,
-                    Axis::Col => child_measured[i].1,
-                },
-                Size::Grow(_) => 0.0,
-            };
+            let weight = positive_finite(cs.shrink);
+            if matches!(main_spec, Size::Grow(_)) || weight <= 0.0 {
+                frozen[i] = true;
+                continue;
+            }
             let min_main = match style.axis {
-                Axis::Row => cs.min_width,
+                Axis::Row => positive_finite(cs.min_width),
                 Axis::Col => 0.0,
             };
-            let avail = (base - min_main).max(0.0);
+            let avail = (main_sizes[i] - min_main).max(0.0);
             if avail > 0.0 {
                 max_shrink[i] = avail;
-                active_weight += cs.shrink;
+                weights[i] = weight;
+                active_weight += weight;
             } else {
                 frozen[i] = true;
             }
         }
+
         let mut rem_overflow = overflow;
         loop {
             if rem_overflow <= 0.0 || active_weight <= 0.0 {
                 break;
             }
             let mut froze_any = false;
-            for (i, cs) in child_styles.iter().enumerate() {
+            for i in 0..count {
                 if frozen[i] {
                     continue;
                 }
-                let share = rem_overflow * (cs.shrink / active_weight);
+                if rem_overflow <= 0.0 || active_weight <= 0.0 {
+                    break;
+                }
+                let share = rem_overflow * (weights[i] / active_weight);
                 if share >= max_shrink[i] {
-                    deltas[i] = max_shrink[i];
+                    let reduction = max_shrink[i];
+                    main_sizes[i] = (main_sizes[i] - reduction).max(0.0);
+                    non_grow_sum = (non_grow_sum - reduction).max(0.0);
                     frozen[i] = true;
-                    rem_overflow = (rem_overflow - max_shrink[i]).max(0.0);
-                    active_weight -= cs.shrink;
+                    rem_overflow = (rem_overflow - reduction).max(0.0);
+                    active_weight = (active_weight - weights[i]).max(0.0);
                     froze_any = true;
                 }
             }
             if !froze_any {
-                for (i, cs) in child_styles.iter().enumerate() {
-                    if !frozen[i] {
-                        deltas[i] = (rem_overflow * (cs.shrink / active_weight)).min(max_shrink[i]);
+                if active_weight > 0.0 {
+                    for i in 0..count {
+                        if !frozen[i] {
+                            let reduction =
+                                (rem_overflow * (weights[i] / active_weight)).min(max_shrink[i]);
+                            main_sizes[i] = (main_sizes[i] - reduction).max(0.0);
+                            non_grow_sum = (non_grow_sum - reduction).max(0.0);
+                        }
                     }
                 }
                 break;
             }
         }
-        Some(deltas)
-    } else {
-        None
-    };
+    }
 
-    // Resolve `Size::Grow` shares, freezing any child whose share falls below its `min_width`.
-    let grow_sizes = if grow_sum > 0.0
-        && style.axis == Axis::Row
-        && child_styles.iter().any(|cs| cs.min_width > 0.0)
-    {
-        let mut sizes = vec![0.0f32; count];
+    // 3. Distribute remaining main-axis space across `Size::Grow` children, honoring `min_width`.
+    let remaining = (inner_main - non_grow_sum - total_gaps).max(0.0);
+    if has_grow {
         let mut frozen = vec![false; count];
         let mut avail = remaining;
-        let mut active_weight = grow_sum;
+        let mut active_weight = grow_weight_sum;
+
         loop {
             let mut froze_any = false;
             for (i, cs) in child_styles.iter().enumerate() {
                 if frozen[i] {
                     continue;
                 }
-                if let Size::Grow(w) = cs.width {
-                    let weight = w.max(0.0);
-                    let share = if active_weight > 0.0 {
-                        avail * (weight / active_weight)
-                    } else {
-                        0.0
-                    };
-                    if cs.min_width > 0.0 && share < cs.min_width {
-                        let clamped = cs.min_width.min(avail);
-                        sizes[i] = clamped;
-                        frozen[i] = true;
-                        avail = (avail - clamped).max(0.0);
-                        active_weight -= weight;
-                        froze_any = true;
-                    }
+                let main_spec = match style.axis {
+                    Axis::Row => cs.width,
+                    Axis::Col => cs.height,
+                };
+                let Size::Grow(w) = main_spec else {
+                    frozen[i] = true;
+                    continue;
+                };
+                let min_main = match style.axis {
+                    Axis::Row => positive_finite(cs.min_width),
+                    Axis::Col => 0.0,
+                };
+                let weight = positive_finite(w);
+                let share = if active_weight > 0.0 {
+                    avail * (weight / active_weight)
+                } else {
+                    0.0
+                };
+                if min_main > 0.0 && share < min_main {
+                    let clamped = min_main.min(avail);
+                    main_sizes[i] = clamped;
+                    frozen[i] = true;
+                    avail = (avail - clamped).max(0.0);
+                    active_weight = (active_weight - weight).max(0.0);
+                    froze_any = true;
                 }
             }
             if !froze_any {
@@ -285,9 +330,14 @@ pub fn arrange_children(
                     if frozen[i] {
                         continue;
                     }
-                    if let Size::Grow(w) = cs.width {
-                        sizes[i] = if active_weight > 0.0 {
-                            avail * (w.max(0.0) / active_weight)
+                    let main_spec = match style.axis {
+                        Axis::Row => cs.width,
+                        Axis::Col => cs.height,
+                    };
+                    if let Size::Grow(w) = main_spec {
+                        let weight = positive_finite(w);
+                        main_sizes[i] = if active_weight > 0.0 {
+                            avail * (weight / active_weight)
                         } else {
                             0.0
                         };
@@ -296,14 +346,11 @@ pub fn arrange_children(
                 break;
             }
         }
-        Some(sizes)
-    } else {
-        None
-    };
+    }
 
-    // 2. Place each child sequentially along the main axis.
+    // 4. Place each child sequentially along the main axis.
     let mut out = Vec::with_capacity(count);
-    let mut cursor = if grow_sum == 0.0 {
+    let mut cursor = if !has_grow {
         match style.justify {
             Justify::Start => 0.0,
             Justify::Center => remaining * 0.5,
@@ -314,32 +361,18 @@ pub fn arrange_children(
     };
 
     for (i, cs) in child_styles.iter().enumerate() {
-        let (main_spec, cross_spec) = match style.axis {
-            Axis::Row => (cs.width, cs.height),
-            Axis::Col => (cs.height, cs.width),
+        let cross_spec = match style.axis {
+            Axis::Row => cs.height,
+            Axis::Col => cs.width,
         };
-        let (measured_main, measured_cross) = match style.axis {
-            Axis::Row => child_measured[i],
-            Axis::Col => (child_measured[i].1, child_measured[i].0),
+        let measured_cross = match style.axis {
+            Axis::Row => positive_finite(child_measured[i].1),
+            Axis::Col => positive_finite(child_measured[i].0),
         };
-
-        let shrink_by = shrink_deltas.as_ref().map_or(0.0, |d| d[i]);
-        let child_main = match main_spec {
-            Size::Px(px) => (px - shrink_by).max(0.0),
-            Size::Auto => (measured_main - shrink_by).max(0.0),
-            Size::Grow(w) => {
-                if let Some(sizes) = &grow_sizes {
-                    sizes[i]
-                } else if grow_sum > 0.0 {
-                    remaining * (w.max(0.0) / grow_sum)
-                } else {
-                    0.0
-                }
-            }
-        };
+        let child_main = main_sizes[i];
 
         let child_cross = match cross_spec {
-            Size::Px(px) => px,
+            Size::Px(px) => positive_finite(px),
             Size::Grow(_) => inner_cross,
             Size::Auto => match style.align {
                 Align::Stretch => inner_cross,
@@ -368,7 +401,7 @@ pub fn arrange_children(
             ),
         };
         out.push(rect);
-        cursor += child_main + style.gap;
+        cursor += child_main + gap;
     }
 
     out
@@ -415,5 +448,100 @@ mod tests {
         assert!((rects[1].w - 200.0).abs() < 1e-3);
         assert!((rects[2].w - 80.0).abs() < 1e-3);
         assert!((rects[2].right() - 400.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arrange_children_shrinks_siblings_to_preserve_grow_min_width() {
+        let style = LayoutStyle {
+            axis: Axis::Row,
+            ..Default::default()
+        };
+        let child_styles = [
+            LayoutStyle {
+                width: Size::Auto,
+                height: Size::Auto,
+                shrink: 1.0,
+                min_width: 50.0,
+                ..Default::default()
+            },
+            LayoutStyle {
+                width: Size::Grow(1.0),
+                height: Size::Auto,
+                min_width: 160.0,
+                ..Default::default()
+            },
+            LayoutStyle {
+                width: Size::Grow(1.0),
+                height: Size::Auto,
+                min_width: 140.0,
+                ..Default::default()
+            },
+        ];
+        let measured = [(300.0, 20.0), (0.0, 20.0), (0.0, 20.0)];
+
+        // Narrow (500 px): Auto (300) + Grow mins (160 + 140) = 600 -> Auto shrinks to 200.
+        let narrow = arrange_children(
+            Rect::new(0.0, 0.0, 500.0, 24.0),
+            style,
+            &child_styles,
+            &measured,
+        );
+        assert!((narrow[0].w - 200.0).abs() < 1e-3);
+        assert!((narrow[1].w - 160.0).abs() < 1e-3);
+        assert!((narrow[2].w - 140.0).abs() < 1e-3);
+        assert!((narrow[2].right() - 500.0).abs() < 1e-3);
+
+        // Wide (800 px): Auto stays 300; Grow items split 500 equally (250 each).
+        let wide = arrange_children(
+            Rect::new(0.0, 0.0, 800.0, 24.0),
+            style,
+            &child_styles,
+            &measured,
+        );
+        assert!((wide[0].w - 300.0).abs() < 1e-3);
+        assert!((wide[1].w - 250.0).abs() < 1e-3);
+        assert!((wide[2].w - 250.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arrange_children_ignores_nan_and_negative_flex_weights() {
+        let style = LayoutStyle {
+            axis: Axis::Row,
+            ..Default::default()
+        };
+        let child_styles = [
+            LayoutStyle {
+                width: Size::Auto,
+                height: Size::Auto,
+                shrink: f32::NAN,
+                min_width: f32::NAN,
+                ..Default::default()
+            },
+            LayoutStyle {
+                width: Size::Auto,
+                height: Size::Auto,
+                shrink: 1.0,
+                ..Default::default()
+            },
+            LayoutStyle {
+                width: Size::Grow(f32::NAN),
+                height: Size::Auto,
+                min_width: 40.0,
+                ..Default::default()
+            },
+        ];
+        let measured = [(100.0, 20.0), (200.0, 20.0), (0.0, 20.0)];
+        let rects = arrange_children(
+            Rect::new(0.0, 0.0, 240.0, 24.0),
+            style,
+            &child_styles,
+            &measured,
+        );
+        for r in &rects {
+            assert!(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite());
+        }
+        assert!((rects[0].w - 100.0).abs() < 1e-3);
+        assert!((rects[1].w - 100.0).abs() < 1e-3);
+        assert!((rects[2].w - 40.0).abs() < 1e-3);
     }
 }
