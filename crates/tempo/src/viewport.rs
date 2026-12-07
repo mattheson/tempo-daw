@@ -105,6 +105,24 @@ impl Viewport {
         Some(row)
     }
 
+    /// Map a timeline-space Y coordinate to a track row index only when strictly inside `[0, num_tracks)`.
+    pub fn strict_track_row_at_y(
+        &self,
+        y: f32,
+        timeline_origin_y: f32,
+        num_tracks: usize,
+    ) -> Option<usize> {
+        if num_tracks == 0 {
+            return None;
+        }
+        let row = ((y - timeline_origin_y + self.scroll_y_px) / self.track_height).floor() as isize;
+        if row >= 0 && (row as usize) < num_tracks {
+            Some(row as usize)
+        } else {
+            None
+        }
+    }
+
     /// Snap a musical beat to the active adaptive grid unless `bypass` is held.
     pub fn snap_tick(&self, beat: f64, bypass: bool) -> tempo_core::Tick {
         let raw = tempo_core::Tick::from_beats(beat.max(0.0));

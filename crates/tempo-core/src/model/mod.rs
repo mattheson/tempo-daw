@@ -6,7 +6,7 @@ pub mod time;
 pub use audio::AudioData;
 pub use command::{Command, CommandOutcome, TrimAnchor};
 pub use project::{
-    AssetStore, AudioAssetEntry, AudioAssetId, AudioClip, ClipId, ColorRgb, DEFAULT_SAMPLE_RATE,
-    LoopRegion, MIN_CLIP_LENGTH, Project, Track, TrackId,
+    AssetStore, AudioAssetId, AudioClip, ClipId, ColorRgb, DEFAULT_SAMPLE_RATE, LoopRegion,
+    MIN_CLIP_LENGTH, Project, Track, TrackId,
 };
 pub use time::{PPQN, TempoMap, Tick};

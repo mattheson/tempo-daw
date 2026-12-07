@@ -5,7 +5,9 @@ use tempo_core::{
     TrimAnchor,
 };
 
-use crate::app::{AppState, ClipDrag, DragKind, SessionKind};
+use crate::app::{
+    AppState, ClipDrag, DragKind, IMPORT_ERROR_SECS, ImportOverlay, ImportVisual, SessionKind,
+};
 use crate::arrangement::{COMPACT_TRACK_HEIGHT, snap_px};
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::quad::{ClipRect, Color};
@@ -487,18 +489,6 @@ fn paint_clip_waveform(
         return;
     }
     let Some(asset) = ctx.assets.get(asset_id) else {
-        if ctx.assets.is_loading(asset_id) && body_h >= 12.0 && rect.w >= 44.0 {
-            let label_y = (body_y + (body_h - 11.0) * 0.5).max(body_y);
-            cx.draw_text_clipped(
-                rect.x + 6.0,
-                label_y,
-                "Loading...",
-                9.5,
-                FontFace::MonoRegular,
-                ink.with_alpha(0.55),
-                wf_clip,
-            );
-        }
         return;
     };
 
@@ -517,6 +507,217 @@ fn paint_clip_waveform(
         spp_logical,
         item.gain,
     );
+}
+
+/// Paint an in-flight audio import overlay:
+/// - `Loading`: thick track-colored insertion beacon + filename pill with animated progress bar
+/// - `GhostClip`: translucent real-length clip preview with live GPU waveform
+/// - `Failed`: red insertion beacon + compact error badge (fades out cleanly after drop)
+pub(crate) fn paint_import_overlay(
+    overlay: &ImportOverlay<'_>,
+    bounds: Rect,
+    ctx: &ClipPaintCx<'_>,
+    cx: &mut PaintCx,
+) {
+    let Some(track_idx) = ctx.project.track_index(overlay.track_id) else {
+        return;
+    };
+    let track = &ctx.project.tracks[track_idx];
+    let y = bounds.y + ctx.vp.track_local_y(track_idx) + CLIP_PAD_Y;
+    let h = (ctx.vp.track_height - CLIP_PAD_Y * 2.0).max(4.0);
+    if y + h < bounds.y || y > bounds.bottom() {
+        return;
+    }
+
+    let x = ctx.vp.beat_to_x(overlay.start.to_beats(), bounds.x);
+    let hue = color_from_rgb(track.color, 1.0);
+    let label = display_clip_name(overlay.name);
+
+    match &overlay.visual {
+        ImportVisual::GhostClip { asset_id, audio } => {
+            let duration = ctx
+                .project
+                .tempo
+                .seconds_to_tick(audio.duration_seconds())
+                .max(MIN_CLIP_LENGTH);
+            let x1 = ctx.vp.beat_to_x((overlay.start + duration).to_beats(), bounds.x);
+            let w = (x1 - x).max(2.0);
+            if x + w < bounds.x || x > bounds.right() {
+                return;
+            }
+            let rect = Rect::new(x, y, w, h);
+            let lane_bg = Theme::lane();
+            let accent = hue.mix_oklab(Color::WHITE, 0.22);
+
+            cx.rounded_rect(
+                rect.x + 0.5,
+                rect.y,
+                (rect.w - 1.0).max(1.0),
+                rect.h,
+                4.0,
+                lane_bg.mix_oklab(hue, 0.30).with_alpha(0.76),
+                1.0,
+                accent.with_alpha(0.90),
+            );
+
+            let show_header = ctx.vp.track_height >= COMPACT_TRACK_HEIGHT;
+            let header_h = if show_header { CLIP_HEADER_H } else { 0.0 };
+            if show_header {
+                paint_clip_header(
+                    rect,
+                    label,
+                    lane_bg.mix_oklab(hue, 0.42).with_alpha(0.84),
+                    accent.with_alpha(0.45),
+                    accent,
+                    ctx.outer_clip,
+                    cx,
+                );
+            }
+
+            let body_y = rect.y + header_h + 1.0;
+            let body_h = (rect.h - header_h - 3.0).max(0.0);
+            let wf_clip =
+                ClipRect::new(rect.x + 2.0, body_y, (rect.w - 4.0).max(0.0), body_h)
+                    .intersect(ctx.outer_clip);
+            if !wf_clip.is_empty() {
+                let samples_per_beat = ctx.project.tempo.samples_per_beat(audio.sample_rate);
+                let spp_logical = (samples_per_beat / ctx.vp.px_per_beat as f64) as f32;
+                cx.draw_waveform(
+                    *asset_id,
+                    Arc::clone(audio),
+                    rect.x,
+                    body_y,
+                    rect.w,
+                    body_h,
+                    accent.with_alpha(0.88),
+                    wf_clip,
+                    0.0,
+                    spp_logical,
+                    1.0,
+                );
+            }
+
+            // Crisp left snap edge so the exact drop beat stays unmistakable.
+            cx.fill_rounded_rect(x - 1.0, y, 2.5, h, 1.25, accent);
+        }
+        ImportVisual::Loading { started_at } => {
+            if x + 2.0 < bounds.x || x - 2.0 > bounds.right() {
+                return;
+            }
+            let accent = hue.mix_oklab(Color::WHITE, 0.25);
+            cx.fill_rounded_rect(x - 1.25, y, 2.5, h, 1.25, accent);
+
+            let (text_w, _) =
+                cx.fonts
+                    .measure_text(label, 10.5, FontFace::UiMedium, cx.scale_factor);
+            let pill_w = (text_w + 18.0).clamp(80.0, 180.0);
+            let pill_h = 26.0_f32.min(h);
+            let pill_y = y + (h - pill_h) * 0.5;
+            let pill_x = place_beacon_pill_x(x, pill_w, bounds);
+
+            cx.rounded_rect(
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                5.0,
+                Theme::raised().with_alpha(0.95),
+                1.0,
+                accent.with_alpha(0.70),
+            );
+            cx.draw_text_ellipsis(
+                pill_x + 8.0,
+                pill_y + 4.0,
+                pill_w - 16.0,
+                label,
+                10.5,
+                FontFace::UiMedium,
+                Theme::text_primary(),
+            );
+
+            // Indeterminate sweeping loading bar along the bottom edge of the pill.
+            let bar_x = pill_x + 8.0;
+            let bar_w = (pill_w - 16.0).max(8.0);
+            let bar_y = pill_y + pill_h - 5.0;
+            cx.fill_rounded_rect(bar_x, bar_y, bar_w, 2.0, 1.0, Theme::line2());
+            let phase = ((started_at.elapsed().as_secs_f32() * 4.2).sin() + 1.0) * 0.5;
+            let seg_w = (bar_w * 0.36).max(12.0).min(bar_w);
+            let seg_x = bar_x + (bar_w - seg_w) * phase;
+            cx.fill_rounded_rect(seg_x, bar_y, seg_w, 2.0, 1.0, accent);
+        }
+        ImportVisual::Failed {
+            reason,
+            elapsed_secs,
+            transient,
+        } => {
+            if x + 2.0 < bounds.x || x - 2.0 > bounds.right() {
+                return;
+            }
+            let fade = if *transient {
+                ((IMPORT_ERROR_SECS - elapsed_secs) / 0.45).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if fade <= 0.0 {
+                return;
+            }
+            let rec = Theme::rec();
+            cx.fill_rounded_rect(x - 1.25, y, 2.5, h, 1.25, rec.with_alpha(fade));
+
+            // Lead with the failure reason so long filenames never truncate away why it failed.
+            let msg = format!("{reason} · {label}");
+            let (text_w, _) =
+                cx.fonts
+                    .measure_text(&msg, 10.5, FontFace::UiMedium, cx.scale_factor);
+            let (pill_w, text_max_w) = error_badge_widths(text_w);
+            let pill_h = 24.0_f32.min(h);
+            let pill_y = y + (h - pill_h) * 0.5;
+            let pill_x = place_beacon_pill_x(x, pill_w, bounds);
+
+            cx.rounded_rect(
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                5.0,
+                Theme::raised().mix_oklab(rec, 0.16).with_alpha(0.95 * fade),
+                1.0,
+                rec.with_alpha(0.85 * fade),
+            );
+            cx.fill_rounded_rect(
+                pill_x + 8.0,
+                pill_y + (pill_h - 6.0) * 0.5,
+                6.0,
+                6.0,
+                3.0,
+                rec.with_alpha(fade),
+            );
+            cx.draw_text_ellipsis(
+                pill_x + 19.0,
+                pill_y + (pill_h - 13.0) * 0.5,
+                text_max_w,
+                &msg,
+                10.5,
+                FontFace::UiMedium,
+                Theme::text_primary().with_alpha(fade),
+            );
+        }
+    }
+}
+
+/// Compute `(pill_w, text_max_w)` for the inline error badge (`19px` left chrome + `8px` right pad).
+fn error_badge_widths(text_w: f32) -> (f32, f32) {
+    let pill_w = (text_w + 30.0).clamp(112.0, 224.0);
+    (pill_w, pill_w - 27.0)
+}
+
+fn place_beacon_pill_x(anchor_x: f32, pill_w: f32, bounds: Rect) -> f32 {
+    let gap = 6.0;
+    if anchor_x + gap + pill_w <= bounds.right() - 4.0 {
+        (anchor_x + gap).max(bounds.x + 4.0)
+    } else {
+        (anchor_x - gap - pill_w).max(bounds.x + 4.0)
+    }
 }
 
 #[cfg(test)]
@@ -554,5 +755,26 @@ mod tests {
         };
         let rect = visible_clip_rect(&clip, 0, bounds, &vp);
         assert!(rect.is_some(), "min-width clip overlapping left edge should stay visible");
+    }
+
+    #[test]
+    fn error_badge_fits_normal_text_without_truncating_reason() {
+        let fonts = crate::text::FontSystem::new();
+        for scale in [1.0f32, 2.0f32] {
+            let normal = "Unsupported · notes.txt";
+            let (tw, _) = fonts.measure_text(normal, 10.5, FontFace::UiMedium, scale);
+            let (_, max_w) = error_badge_widths(tw);
+            assert_eq!(
+                fonts.fit_text_with_ellipsis(normal, max_w, 10.5, FontFace::UiMedium, scale),
+                normal
+            );
+
+            let long = "Unsupported · very_long_filename_that_should_truncate_tail_only_2026_final_v3.pdf";
+            let (ltw, _) = fonts.measure_text(long, 10.5, FontFace::UiMedium, scale);
+            let (_, lmax_w) = error_badge_widths(ltw);
+            let fitted = fonts.fit_text_with_ellipsis(long, lmax_w, 10.5, FontFace::UiMedium, scale);
+            assert!(fitted.starts_with("Unsupported · "), "reason truncated: {fitted}");
+            assert!(fitted.ends_with('…'));
+        }
     }
 }

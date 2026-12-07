@@ -10,7 +10,7 @@ pub use engine::{
     default_bounce_range,
 };
 pub use model::{
-    AssetStore, AudioAssetEntry, AudioAssetId, AudioClip, AudioData, ClipId, ColorRgb, Command,
-    CommandOutcome, DEFAULT_SAMPLE_RATE, LoopRegion, MIN_CLIP_LENGTH, PPQN, Project, TempoMap,
-    Tick, Track, TrackId, TrimAnchor,
+    AssetStore, AudioAssetId, AudioClip, AudioData, ClipId, ColorRgb, Command, CommandOutcome,
+    DEFAULT_SAMPLE_RATE, LoopRegion, MIN_CLIP_LENGTH, PPQN, Project, TempoMap, Tick, Track,
+    TrackId, TrimAnchor,
 };

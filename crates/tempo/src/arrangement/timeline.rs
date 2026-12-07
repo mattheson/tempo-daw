@@ -1,7 +1,9 @@
 use tempo_core::{AudioClip, ClipId, Project, Tick};
 
 use crate::app::AppState;
-use crate::arrangement::clip::{ClipPaintCx, paint_clip, prepaint_clip, visible_clip_rect};
+use crate::arrangement::clip::{
+    ClipPaintCx, paint_clip, paint_import_overlay, prepaint_clip, visible_clip_rect,
+};
 use crate::arrangement::theme::Theme;
 use crate::arrangement::{for_each_grid_line, snap_px, timeline_id, zoom_from_pinch, zoom_from_scroll};
 use crate::ui::{CursorHint, Element, PaintCx, PrepaintCx, Rect, canvas};
@@ -33,6 +35,7 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
     let active_drag_clip = app.clip_drag().map(|d| d.clip_id);
     let playhead = app.playhead();
     let insert_marker = app.insert_marker();
+    let import_overlays = app.import_overlays();
 
     canvas(
         move |bounds, cx| {
@@ -67,6 +70,10 @@ pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> +
                         cx,
                     );
                 }
+            }
+
+            for overlay in &import_overlays {
+                paint_import_overlay(overlay, bounds, &clip_ctx, cx);
             }
 
             paint_cursors(bounds, vp, loop_span, playhead, insert_marker, cx);

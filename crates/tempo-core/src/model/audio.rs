@@ -34,52 +34,19 @@ impl AudioData {
         self.frame_count() as f64 / self.sample_rate.max(1) as f64
     }
 
-    /// Probe container metadata without decoding audio packets.
-    /// Returns `Ok(Some(seconds))` when the container header reports frame count and sample rate,
-    /// `Ok(None)` when the file is a valid decodable audio stream with unknown total length
-    /// (e.g. headerless VBR MP3), or `Err` if the file cannot be opened/probed/decoded.
-    pub fn probe_duration(path: &Path) -> Result<Option<f64>, String> {
-        let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
-        let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            hint.with_extension(ext);
-        }
-
-        let probed = symphonia::default::get_probe()
-            .format(
-                &hint,
-                mss,
-                &format_options(),
-                &MetadataOptions::default(),
-            )
-            .map_err(|e| format!("failed to probe {}: {e}", path.display()))?;
-
-        let track = probed
-            .format
-            .tracks()
-            .iter()
-            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-            .ok_or_else(|| format!("no supported audio track in {}", path.display()))?;
-
-        // Validate that a decoder exists for this track before accepting the drop.
-        symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(|e| format!("failed to initialize decoder: {e}"))?;
-
-        let duration = match (
-            track.codec_params.n_frames.filter(|&n| n > 0),
-            track.codec_params.sample_rate.filter(|&r| r > 0),
-        ) {
-            (Some(frames), Some(sr)) => Some(frames as f64 / sr as f64),
-            _ => None,
-        };
-        Ok(duration)
-    }
-
     /// Decode a WAV, MP3, FLAC, or OGG file into planar `f32` channels and a mono mixdown.
     pub fn decode_file(path: &Path) -> Result<Self, String> {
+        Self::decode_file_cancellable(path, || false)
+    }
+
+    /// Decode a WAV, MP3, FLAC, or OGG file, cooperatively aborting whenever `is_cancelled()` becomes `true`.
+    pub fn decode_file_cancellable(
+        path: &Path,
+        mut is_cancelled: impl FnMut() -> bool,
+    ) -> Result<Self, String> {
+        if is_cancelled() {
+            return Err("decode cancelled".to_string());
+        }
         let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -117,6 +84,9 @@ impl AudioData {
         let mut sample_buf_channels: usize = 0;
 
         loop {
+            if is_cancelled() {
+                return Err("decode cancelled".to_string());
+            }
             let packet = match format.next_packet() {
                 Ok(packet) => packet,
                 Err(SymphoniaError::IoError(err))
@@ -126,7 +96,7 @@ impl AudioData {
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     // Only decode the first logical stream of chained containers (e.g. chained Ogg)
-                    // so decoded PCM matches `probe_duration` and preserves a single rate/channel layout.
+                    // so decoded PCM preserves a single sample rate and channel layout.
                     break;
                 }
                 Err(e) => return Err(format!("packet read error: {e}")),
@@ -310,14 +280,17 @@ mod tests {
         ));
         std::fs::write(&path, &mp3).unwrap();
 
-        let probed = AudioData::probe_duration(&path)
-            .expect("mp3 should probe")
-            .expect("xing mp3 should report duration");
         let decoded = AudioData::decode_file(&path).expect("mp3 should decode");
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(decoded.sample_rate, 44_100);
         assert_eq!(decoded.frame_count(), 1780);
-        assert!((probed - decoded.duration_seconds()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decode_file_cancellable_aborts_immediately_when_cancelled() {
+        let err = AudioData::decode_file_cancellable(Path::new("/nonexistent/should_not_open.wav"), || true)
+            .expect_err("pre-cancelled decode should abort");
+        assert!(err.contains("cancelled"));
     }
 }

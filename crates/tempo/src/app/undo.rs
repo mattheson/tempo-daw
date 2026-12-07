@@ -65,38 +65,6 @@ impl UndoHistory {
             .chain(self.redo_stack.iter())
             .any(|entry| entry.project.references_asset(asset_id))
     }
-
-    fn entries_mut(&mut self) -> impl Iterator<Item = &mut UndoEntry> {
-        self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut())
-    }
-
-    /// Update placeholder clip length across stored snapshots when a headerless audio file's
-    /// true duration becomes known on decode completion.
-    pub fn expand_clips_to_free_space(
-        &mut self,
-        asset_id: AudioAssetId,
-        total_frames: u64,
-        sample_rate: u32,
-    ) {
-        for entry in self.entries_mut() {
-            entry
-                .project
-                .expand_clips_to_free_space(asset_id, total_frames, sample_rate);
-        }
-    }
-
-    /// Remove placeholder clips for an asset whose background decode failed after header probe.
-    pub fn remove_clips_for_asset(&mut self, asset_id: AudioAssetId) {
-        for entry in self.entries_mut() {
-            if entry.project.remove_clips_for_asset(asset_id)
-                && entry
-                    .selected_clip
-                    .is_some_and(|cid| entry.project.clip(cid).is_none())
-            {
-                entry.selected_clip = None;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

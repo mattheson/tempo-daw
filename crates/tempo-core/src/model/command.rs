@@ -173,7 +173,7 @@ impl Project {
                 start,
                 length,
             } => {
-                if self.track(track_id).is_none() || !assets.contains(asset_id) {
+                if self.track(track_id).is_none() || assets.get(asset_id).is_none() {
                     return CommandOutcome::NoOp;
                 }
                 let id = self.add_audio_clip(track_id, name, asset_id, start, length);

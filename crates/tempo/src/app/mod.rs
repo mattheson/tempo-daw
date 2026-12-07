@@ -1,24 +1,29 @@
 mod action;
 mod bounce;
+mod import;
 mod meters;
 mod undo;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tempo_core::{
-    AssetStore, AudioData, AudioHost, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE,
-    MIN_CLIP_LENGTH, Project, Tick, TrackId,
+    AssetStore, AudioAssetId, AudioData, AudioHost, ClipId, Command, CommandOutcome,
+    DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH, Project, Tick, TrackId,
 };
 
 use crate::jobs::{JobEvent, JobRunner, WakeFn};
 use crate::ui::{Modifiers, Rect};
 use crate::viewport::Viewport;
+use crate::waveform::MipPyramid;
 
 pub use action::{ActionAvailability, AppAction};
 pub use bounce::BounceStatus;
+pub use import::{IMPORT_ERROR_SECS, ImportOverlay, ImportVisual};
 pub use meters::MeterBallistics;
 use bounce::BounceJob;
+use import::{DropOutcome, ImportManager, ReadyCommit};
 use meters::MeterBank;
 use undo::{UndoEntry, UndoHistory};
 
@@ -89,6 +94,7 @@ pub struct AppState {
     audio_dirty: bool,
     undo: UndoHistory,
     bounce: BounceJob,
+    imports: ImportManager,
     jobs: JobRunner,
     session: Option<InteractiveSession>,
 }
@@ -127,6 +133,7 @@ impl AppState {
             audio_dirty: false,
             undo: UndoHistory::default(),
             bounce: BounceJob::new(),
+            imports: ImportManager::default(),
             jobs: JobRunner::new(),
             session: None,
         }
@@ -140,12 +147,28 @@ impl AppState {
     /// Cancel and join background workers and stop the audio stream cleanly before process exit.
     /// Idempotent so AppKit's window-close and app-terminate hooks can both invoke it safely.
     pub fn shutdown(&mut self) {
+        self.imports.cancel_all();
         self.jobs.shutdown();
         self.audio = None;
     }
 
     pub fn pending_imports(&self) -> usize {
-        self.jobs.pending_imports()
+        self.imports.pending_loading_count()
+    }
+
+    /// Active timeline overlays for hover previews, pinned loading beacons, and error markers.
+    pub fn import_overlays(&self) -> Vec<ImportOverlay<'_>> {
+        self.imports.overlays(Instant::now())
+    }
+
+    /// Drain worker-built CPU mipmap pyramids to upload to the GPU before first paint.
+    pub fn take_pending_gpu_uploads(&mut self) -> Vec<(AudioAssetId, Arc<AudioData>, MipPyramid)> {
+        self.imports.take_pending_gpu_uploads()
+    }
+
+    /// True if `asset_id` is referenced by `AssetStore` or any active hover/queued import preview.
+    pub fn retains_waveform_asset(&self, asset_id: AudioAssetId) -> bool {
+        self.assets.get(asset_id).is_some() || self.imports.references_asset(asset_id)
     }
 
     /// Read-only view of the pure document state; all mutations flow through `apply(Command)`.
@@ -263,7 +286,7 @@ impl AppState {
     }
 
     /// Apply a command within an open interactive drag session, coalescing into its `pre_edit`.
-    /// Returns `NoOp` if no session is active (e.g. after `Esc` cancel or failed placeholder decode).
+    /// Returns `NoOp` if no session is active (e.g. after `Esc` cancel).
     pub(crate) fn apply_session_command(&mut self, cmd: Command) -> CommandOutcome {
         let Some(session) = &self.session else {
             return CommandOutcome::NoOp;
@@ -389,90 +412,64 @@ impl AppState {
     }
 
     /// Drain all completed background jobs (bounces and asset decodes).
-    /// Asset decode completions hydrate `AssetStore` in one place without mutating clip topology,
-    /// selection, or undo history, so they are completely safe even mid-drag.
     pub fn poll_jobs(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
         while let Some(event) = self.jobs.try_recv() {
-            changed = true;
             match event {
                 JobEvent::BounceFinished(result) => {
                     self.bounce.on_finished(result, now);
+                    changed = true;
                 }
-                JobEvent::AssetDecoded {
-                    asset_id,
-                    name,
-                    expand_unknown_duration,
-                    result,
-                } => match result {
-                    Ok(audio) => {
-                        let total_frames = audio.frame_count() as u64;
-                        let sample_rate = audio.sample_rate;
-                        if self.assets.hydrate(asset_id, audio) {
-                            if expand_unknown_duration {
-                                self.project.expand_clips_to_free_space(
-                                    asset_id,
-                                    total_frames,
-                                    sample_rate,
-                                );
-                                self.undo.expand_clips_to_free_space(
-                                    asset_id,
-                                    total_frames,
-                                    sample_rate,
-                                );
-                                if let Some(entry) =
-                                    self.session.as_mut().and_then(|s| s.pre_edit.as_mut())
-                                {
-                                    entry.project.expand_clips_to_free_space(
-                                        asset_id,
-                                        total_frames,
-                                        sample_rate,
-                                    );
-                                }
-                            }
-                            if self.project.references_asset(asset_id) {
-                                self.audio_dirty = true;
-                            }
-                        }
+                JobEvent::AssetDecoded { job_id, result } => {
+                    let in_session = self.is_in_session();
+                    let (matched, ready) = self.imports.on_job_finished(
+                        job_id,
+                        result,
+                        &mut self.assets,
+                        in_session,
+                        now,
+                    );
+                    if matched {
+                        changed = true;
                     }
-                    Err(err) => {
-                        eprintln!("failed to load audio file {name}: {err}");
-                        if self.assets.remove(asset_id) {
-                            if self.project.remove_clips_for_asset(asset_id) {
-                                if self
-                                    .selected_clip
-                                    .is_some_and(|cid| self.project.clip(cid).is_none())
-                                {
-                                    self.selected_clip = None;
-                                }
-                                if self
-                                    .clip_drag()
-                                    .is_some_and(|d| self.project.clip(d.clip_id).is_none())
-                                {
-                                    // Drop the entire drag session (and its pre-edit snapshot) together.
-                                    self.session = None;
-                                }
-                                self.audio_dirty = true;
-                            }
-                            self.undo.remove_clips_for_asset(asset_id);
-                            if let Some(entry) =
-                                self.session.as_mut().and_then(|s| s.pre_edit.as_mut())
-                            {
-                                if entry.project.remove_clips_for_asset(asset_id)
-                                    && entry
-                                        .selected_clip
-                                        .is_some_and(|cid| entry.project.clip(cid).is_none())
-                                {
-                                    entry.selected_clip = None;
-                                }
-                            }
-                        }
+                    if let Some(ready) = ready {
+                        self.commit_ready_import(ready);
                     }
-                },
+                }
             }
         }
         changed
+    }
+
+    fn commit_ready_import(&mut self, ready: ReadyCommit) -> bool {
+        let duration_ticks = self
+            .project
+            .tempo
+            .seconds_to_tick(ready.audio.duration_seconds())
+            .max(MIN_CLIP_LENGTH);
+        self.assets.insert(ready.asset_id, ready.audio);
+        let outcome = self.apply_command(Command::AddAudioClip {
+            track_id: ready.track_id,
+            name: ready.name,
+            asset_id: ready.asset_id,
+            start: ready.start,
+            length: duration_ticks,
+        });
+        if let CommandOutcome::CreatedClip(clip_id) = outcome {
+            self.selected_clip = Some(clip_id);
+            true
+        } else {
+            self.prune_unreferenced_assets();
+            false
+        }
+    }
+
+    fn flush_ready_imports(&mut self) {
+        debug_assert!(!self.is_in_session());
+        for ready in self.imports.drain_ready_commits() {
+            self.commit_ready_import(ready);
+        }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -487,7 +484,9 @@ impl AppState {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.meters.is_active() || self.bounce.has_transient_feedback()
+        self.meters.is_active()
+            || self.bounce.has_transient_feedback()
+            || self.imports.is_animating()
     }
 
     pub fn track_meter(&self, track_idx: usize) -> MeterBallistics {
@@ -543,6 +542,7 @@ impl AppState {
             self.undo.push(pre_edit);
         }
         self.prune_unreferenced_assets();
+        self.flush_ready_imports();
     }
 
     /// Abort an in-flight interactive drag session (e.g. on `Esc`), rolling back to its
@@ -555,6 +555,7 @@ impl AppState {
             self.restore_undo_entry(pre_edit);
             self.prune_unreferenced_assets();
         }
+        self.flush_ready_imports();
         true
     }
 
@@ -642,6 +643,7 @@ impl AppState {
         let now = Instant::now();
         let dt_sec = self.meters.dt_since(now);
         let _ = self.bounce.expire_feedback(now);
+        let _ = self.imports.expire_failed(now);
 
         let track_count = self.project.tracks.len();
         let Some(audio) = self.audio.as_mut() else {
@@ -722,7 +724,29 @@ impl AppState {
         had
     }
 
+    /// Update speculative background decode and live timeline preview while dragging a Finder file.
+    /// Performs zero disk I/O on the main thread; returns `(accepted, visual_changed)`.
+    pub fn on_drag_hover(
+        &mut self,
+        path: PathBuf,
+        pos: (f32, f32),
+        timeline_bounds: Option<Rect>,
+    ) -> (bool, bool) {
+        if !self.can_perform(ActionAvailability::RequiresIdle) {
+            return (false, self.imports.on_drag_exit());
+        }
+        let target = timeline_bounds.and_then(|tb| self.resolve_timeline_drop_target(pos, tb));
+        self.imports
+            .on_drag_hover(path, target, &mut self.jobs, Instant::now())
+    }
+
+    /// Clear any active Finder drag-hover preview and cancel its in-flight decode if not dropped.
+    pub fn on_drag_exit(&mut self) -> bool {
+        self.imports.on_drag_exit()
+    }
+
     /// True when the app can accept an audio drop right now and `pos` lies over a valid track row.
+    #[cfg(test)]
     pub fn can_accept_audio_drop(&self, pos: (f32, f32), timeline_bounds: Option<Rect>) -> bool {
         self.can_perform(ActionAvailability::RequiresIdle)
             && timeline_bounds
@@ -730,59 +754,22 @@ impl AppState {
                 .is_some()
     }
 
-    /// Probe an audio file header, insert its placeholder clip immediately (resolving overlaps
-    /// and capturing one clean undo step), and queue background PCM decode + GPU mipmap build.
+    /// Commit an already-preloaded Finder file immediately, or pin a loading beacon while decoding
+    /// on the worker pool (zero main-thread disk I/O).
     fn queue_audio_import(
         &mut self,
         path: PathBuf,
         cursor: Option<(f32, f32)>,
         timeline_bounds: Option<Rect>,
     ) -> bool {
-        let Some((track_id, start_tick)) = self.resolve_import_target(cursor, timeline_bounds)
-        else {
-            return false;
-        };
-        let probed_duration = match AudioData::probe_duration(&path) {
-            Ok(dur) => dur,
-            Err(err) => {
-                eprintln!("failed to load audio file: {err}");
-                return false;
-            }
-        };
-        let duration_ticks = probed_duration
-            .map(|secs| self.project.tempo.seconds_to_tick(secs))
-            .unwrap_or(Tick::from_beats(4.0))
-            .max(MIN_CLIP_LENGTH);
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("audio")
-            .to_string();
-
-        let asset_id = self.assets.register_loading();
-        if let Err(err) = self.jobs.submit_asset_decode(
-            path,
-            name.clone(),
-            asset_id,
-            probed_duration.is_none(),
-        ) {
-            eprintln!("failed to start audio import worker: {err}");
-            self.assets.remove(asset_id);
-            return false;
-        }
-        let outcome = self.apply_command(Command::AddAudioClip {
-            track_id,
-            name,
-            asset_id,
-            start: start_tick,
-            length: duration_ticks,
-        });
-        if let CommandOutcome::CreatedClip(clip_id) = outcome {
-            self.selected_clip = Some(clip_id);
-            true
-        } else {
-            self.assets.remove(asset_id);
-            false
+        let target = self.resolve_import_target(cursor, timeline_bounds);
+        match self
+            .imports
+            .on_drop(path, target, &mut self.jobs, Instant::now())
+        {
+            DropOutcome::CommitNow(ready) => self.commit_ready_import(ready),
+            DropOutcome::Pending => true,
+            DropOutcome::Rejected => false,
         }
     }
 
@@ -797,7 +784,7 @@ impl AppState {
         }
         let row = self
             .viewport
-            .track_row_at_y(cy, tb.y, self.project.tracks.len())?;
+            .strict_track_row_at_y(cy, tb.y, self.project.tracks.len())?;
         let beat = self.viewport.x_to_beat(cx, tb.x);
         Some((
             self.project.tracks[row].id,
@@ -849,7 +836,7 @@ impl AppState {
             self.selected_clip = Some(clip_id);
             true
         } else {
-            self.assets.remove(asset_id);
+            self.prune_unreferenced_assets();
             false
         }
     }
@@ -948,7 +935,7 @@ mod tests {
 
         // Making a new edit clears Redo and prunes the now-unreachable asset from AssetStore.
         assert!(app.perform(AppAction::ApplyCommand(Command::SetTempo(130.0))));
-        assert!(!app.assets().contains(asset_id));
+        assert!(app.assets().get(asset_id).is_none());
     }
 
     #[test]
@@ -966,11 +953,11 @@ mod tests {
 
         // Undo keeps asset alive for Redo.
         assert!(app.perform(AppAction::Undo));
-        assert!(app.assets().contains(asset_id));
+        assert!(app.assets().get(asset_id).is_some());
 
         // Coalesced BPM scroll invalidates Redo immediately and prunes the unreachable asset.
         assert!(app.perform(AppAction::ScrollTempo(125.0)));
-        assert!(!app.assets().contains(asset_id));
+        assert!(app.assets().get(asset_id).is_none());
         assert!(!app.perform(AppAction::Redo));
 
         // Second scenario: an imported clip is deleted and pushed to the oldest slot of undo history,
@@ -980,19 +967,19 @@ mod tests {
         let clip2 = app.selected_clip.unwrap();
         let asset2 = app.project().clip(clip2).unwrap().asset_id.unwrap();
         assert!(app.perform(AppAction::DeleteSelectedClip));
-        assert!(app.assets().contains(asset2));
+        assert!(app.assets().get(asset2).is_some());
 
         // Push 99 more standalone edits so the snapshot holding `asset2` sits at `undo_stack[0]`.
         for i in 0..99 {
             let bpm = 90.0 + (i % 50) as f64;
             assert!(app.perform(AppAction::ApplyCommand(Command::SetTempo(bpm))));
         }
-        assert!(app.assets().contains(asset2));
+        assert!(app.assets().get(asset2).is_some());
 
         // First BPM scroll tick pushes directly onto `undo_stack`, evicting `undo_stack[0]`
         // and immediately pruning `asset2` without waiting for a timeout.
         assert!(app.perform(AppAction::ScrollTempo(141.0)));
-        assert!(!app.assets().contains(asset2));
+        assert!(app.assets().get(asset2).is_none());
     }
 
     #[test]
@@ -1018,12 +1005,22 @@ mod tests {
         assert!(app.assets().get(asset_id).is_some());
     }
 
+    fn wait_for_poll_event(app: &mut AppState) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if app.poll_jobs() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
     #[test]
-    fn queued_audio_import_decodes_on_worker_and_inserts_clip() {
+    fn queued_audio_import_shows_beacon_then_commits_clip_on_decode() {
         let mut app = AppState::demo_offline();
         let initial_clips = app.project().clips.len();
 
-        // Bounce the demo project to a temporary WAV so we decode a real file via Symphonia.
         let tmp_wav = std::env::temp_dir().join(format!(
             "tempo-bg-import-test-{}.wav",
             std::process::id()
@@ -1045,47 +1042,102 @@ mod tests {
             timeline_bounds: None,
         }));
         assert_eq!(app.pending_imports(), 1);
-        // Placeholder clip is inserted immediately on drop while PCM decodes in background.
-        assert_eq!(app.project().clips.len(), initial_clips + 1);
-        let clip_id = app.selected_clip.expect("imported clip selected immediately");
-        let asset_id = app.project().clip(clip_id).unwrap().asset_id.unwrap();
-        assert!(app.assets().is_loading(asset_id));
-        assert!(app.assets().get(asset_id).is_none());
+        // No fake clip mutates Project before decode completes; a Loading beacon overlay is shown.
+        assert_eq!(app.project().clips.len(), initial_clips);
+        assert!(matches!(
+            app.import_overlays().as_slice(),
+            [ImportOverlay {
+                visual: ImportVisual::Loading { .. },
+                ..
+            }]
+        ));
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut hydrated = false;
-        while !hydrated && Instant::now() < deadline {
-            if app.poll_jobs() {
-                hydrated = true;
-            } else {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
+        assert!(wait_for_poll_event(&mut app));
         let _ = std::fs::remove_file(&tmp_wav);
 
-        assert!(hydrated);
         assert!(woken.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(app.pending_imports(), 0);
+        assert!(app.import_overlays().is_empty());
         assert_eq!(app.project().clips.len(), initial_clips + 1);
-        assert!(!app.assets().is_loading(asset_id));
+        let clip_id = app.selected_clip.expect("decoded clip selected on commit");
+        let asset_id = app.project().clip(clip_id).unwrap().asset_id.unwrap();
         assert!(app.assets().get(asset_id).is_some());
+        assert_eq!(app.take_pending_gpu_uploads().len(), 1);
 
-        // Undoing the background import removes the clip from the active project cleanly.
+        // Undoing the import removes the clip cleanly; Redo restores it with asset intact.
         assert!(app.perform(AppAction::Undo));
         assert_eq!(app.project().clips.len(), initial_clips);
         assert!(!app.project().references_asset(asset_id));
 
-        // Redo restores the already-hydrated clip seamlessly from AssetStore.
         assert!(app.perform(AppAction::Redo));
         assert!(app.project().references_asset(asset_id));
         assert!(app.assets().get(asset_id).is_some());
     }
 
     #[test]
-    fn async_hydration_mid_drag_does_not_delete_dragged_clip_or_hijack_undo() {
+    fn finder_hover_preloads_into_live_ghost_and_drops_instantly() {
+        let mut app = AppState::demo_offline();
+        let initial_clips = app.project().clips.len();
+        let timeline = Rect::new(200.0, 80.0, 900.0, 600.0);
+
+        let tmp_wav = std::env::temp_dir().join(format!(
+            "tempo-hover-ghost-test-{}.wav",
+            std::process::id()
+        ));
+        let snapshot =
+            tempo_core::ArrangementSnapshot::from_project(app.project(), app.assets(), 48_000);
+        tempo_core::bounce_snapshot_to_wav(&snapshot, 0, 24_000, &tmp_wav, None)
+            .expect("write test wav");
+
+        // Drag enters over track 0 -> accepted with a Loading beacon, zero clips mutated.
+        assert_eq!(
+            app.on_drag_hover(tmp_wav.clone(), (320.0, 110.0), Some(timeline)),
+            (true, true)
+        );
+        assert_eq!(app.project().clips.len(), initial_clips);
+        assert!(matches!(
+            app.import_overlays().as_slice(),
+            [ImportOverlay {
+                visual: ImportVisual::Loading { .. },
+                ..
+            }]
+        ));
+
+        // Background decode finishes while still hovering -> swaps to live GhostClip with waveform.
+        assert!(wait_for_poll_event(&mut app));
+        let _ = std::fs::remove_file(&tmp_wav);
+        let ghost_asset_id = match app.import_overlays().as_slice() {
+            [ImportOverlay {
+                visual: ImportVisual::GhostClip { asset_id, audio },
+                ..
+            }] => {
+                assert_eq!(audio.frame_count(), 24_000);
+                *asset_id
+            }
+            _ => panic!("expected live GhostClip overlay after hover decode"),
+        };
+        assert!(app.retains_waveform_asset(ghost_asset_id));
+
+        // Dropping commits immediately on the drop frame, reusing the exact same AudioAssetId.
+        assert!(app.perform(AppAction::ImportAudio {
+            path: tmp_wav,
+            cursor: Some((320.0, 110.0)),
+            timeline_bounds: Some(timeline),
+        }));
+        assert_eq!(app.pending_imports(), 0);
+        assert!(app.import_overlays().is_empty());
+        let clip_id = app.selected_clip.expect("dropped clip selected");
+        assert_eq!(
+            app.project().clip(clip_id).unwrap().asset_id,
+            Some(ghost_asset_id)
+        );
+    }
+
+    #[test]
+    fn mid_drag_decoded_import_waits_for_session_end_and_keeps_undo_separate() {
         let mut app = AppState::demo_offline();
         let tmp_wav = std::env::temp_dir().join(format!(
-            "tempo-bg-hydration-drag-{}.wav",
+            "tempo-bg-import-mid-drag-{}.wav",
             std::process::id()
         ));
         let snapshot =
@@ -1093,16 +1145,14 @@ mod tests {
         tempo_core::bounce_snapshot_to_wav(&snapshot, 0, 48_000, &tmp_wav, None)
             .expect("write test wav");
 
-        // Drop at (track 0, Tick::ZERO), creating placeholder immediately.
+        // Fast-flick drop pins a loading beacon at (track 0, Tick::ZERO).
         assert!(app.perform(AppAction::ImportAudio {
             path: tmp_wav.clone(),
             cursor: None,
             timeline_bounds: None,
         }));
-        let imported_clip = app.selected_clip.unwrap();
-        let imported_asset = app.project().clip(imported_clip).unwrap().asset_id.unwrap();
 
-        // Start dragging another clip (kick_b) over the placeholder clip while decode is in flight.
+        // Start dragging another clip (kick_b) while decode is in flight.
         let track0 = app.project().tracks[0].id;
         let kick_b = app
             .project()
@@ -1123,73 +1173,148 @@ mod tests {
         app.apply_session_command(Command::MoveClip {
             clip_id: kick_b,
             track_id: track0,
-            start: Tick::ZERO,
+            start: Tick::from_beats(12.0),
         });
 
-        // Wait for background decode to hydrate mid-drag.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut hydrated = false;
-        while !hydrated && Instant::now() < deadline {
-            if app.poll_jobs() {
-                hydrated = true;
-            } else {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
+        // Decode completes mid-drag -> stays as Ready GhostClip overlay without hijacking the drag.
+        assert!(wait_for_poll_event(&mut app));
         let _ = std::fs::remove_file(&tmp_wav);
-
-        assert!(hydrated);
-        // Dragged clip is still alive, still selected, and imported asset is now ready.
-        assert!(app.project().clip(kick_b).is_some());
+        assert!(app.is_in_session());
         assert_eq!(app.selected_clip, Some(kick_b));
-        assert!(app.assets().get(imported_asset).is_some());
+        assert!(matches!(
+            app.import_overlays().as_slice(),
+            [ImportOverlay {
+                visual: ImportVisual::GhostClip { .. },
+                ..
+            }]
+        ));
 
-        // Move dragged clip back to bar 3 (beats 8..16) and release: placeholder stays intact & hydrated!
-        app.apply_session_command(Command::MoveClip {
-            clip_id: kick_b,
-            track_id: track0,
-            start: Tick::from_beats(8.0),
-        });
+        // Releasing the drag commits the drag AND flushes the decoded import cleanly as its own undo step.
         app.commit_session();
-        assert!(app.project().clip(imported_clip).is_some());
-        assert!(app.assets().get(imported_asset).is_some());
+        assert!(app.import_overlays().is_empty());
+        let imported_clip = app.selected_clip.expect("imported clip committed after drag");
+        assert_ne!(imported_clip, kick_b);
 
-        // Undoing the drag leaves the hydrated imported clip intact (did NOT collapse into drag undo).
+        // First Undo removes only the imported clip; kick_b stays at beat 12.
         assert!(app.perform(AppAction::Undo));
-        assert!(app.project().clip(imported_clip).is_some());
-        assert!(app.assets().get(imported_asset).is_some());
+        assert!(app.project().clip(imported_clip).is_none());
+        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(12.0));
+
+        // Second Undo reverts the kick_b drag back to beat 8.
+        assert!(app.perform(AppAction::Undo));
+        assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
     }
 
     #[test]
-    fn non_audio_drop_is_rejected_synchronously_without_creating_placeholder() {
+    fn non_audio_hover_and_drop_show_error_marker_without_polluting_project() {
         let mut app = AppState::demo_offline();
         let initial_clips = app.project().clips.len();
+        let timeline = Rect::new(200.0, 80.0, 900.0, 600.0);
         let bad_file = std::env::temp_dir().join(format!(
             "tempo-not-audio-{}.txt",
             std::process::id()
         ));
         std::fs::write(&bad_file, b"definitely not audio").unwrap();
 
-        assert!(!app.perform(AppAction::ImportAudio {
-            path: bad_file.clone(),
+        // Hover starts background validation without blocking main thread.
+        assert_eq!(
+            app.on_drag_hover(bad_file.clone(), (320.0, 110.0), Some(timeline)),
+            (true, true)
+        );
+        assert!(wait_for_poll_event(&mut app));
+        let _ = std::fs::remove_file(&bad_file);
+
+        // Once decoded as invalid, hover rejects drops and flips marker to Failed.
+        assert_eq!(
+            app.on_drag_hover(bad_file.clone(), (320.0, 110.0), Some(timeline)),
+            (false, false)
+        );
+        assert!(matches!(
+            app.import_overlays().as_slice(),
+            [ImportOverlay {
+                visual: ImportVisual::Failed {
+                    reason: "Unsupported",
+                    transient: false,
+                    ..
+                },
+                ..
+            }]
+        ));
+        assert_eq!(app.project().clips.len(), initial_clips);
+
+        // Exiting drag clears the hover error marker cleanly.
+        assert!(app.on_drag_exit());
+        assert!(app.import_overlays().is_empty());
+
+        // Fast-flick drop of a missing/corrupt file shows a transient Unreadable marker and leaves undo empty.
+        assert!(app.perform(AppAction::ImportAudio {
+            path: PathBuf::from("/nonexistent/tempo-corrupt-drop.wav"),
             cursor: None,
             timeline_bounds: None,
         }));
-        let _ = std::fs::remove_file(&bad_file);
-
-        assert_eq!(app.pending_imports(), 0);
+        assert!(wait_for_poll_event(&mut app));
+        assert!(matches!(
+            app.import_overlays().as_slice(),
+            [ImportOverlay {
+                visual: ImportVisual::Failed {
+                    reason: "Unreadable",
+                    transient: true,
+                    ..
+                },
+                ..
+            }]
+        ));
         assert_eq!(app.project().clips.len(), initial_clips);
+        assert!(!app.perform(AppAction::Undo));
+    }
+
+    #[test]
+    fn cancel_session_flushes_ready_imports_cleanly() {
+        let mut app = AppState::demo_offline();
+        let initial_clips = app.project().clips.len();
+        let tmp_wav = std::env::temp_dir().join(format!(
+            "tempo-cancel-session-import-{}.wav",
+            std::process::id()
+        ));
+        let snapshot =
+            tempo_core::ArrangementSnapshot::from_project(app.project(), app.assets(), 48_000);
+        tempo_core::bounce_snapshot_to_wav(&snapshot, 0, 12_000, &tmp_wav, None)
+            .expect("write test wav");
+
+        assert!(app.perform(AppAction::ImportAudio {
+            path: tmp_wav.clone(),
+            cursor: None,
+            timeline_bounds: None,
+        }));
+        let kick_b = app.project().clips[1].id;
+        app.begin_session(SessionKind::Clip(ClipDrag {
+            clip_id: kick_b,
+            grab_beat: 8.0,
+            orig_start: Tick::from_beats(8.0),
+            kind: DragKind::Move {
+                alt_duplicate_pending: false,
+            },
+        }));
+        assert!(wait_for_poll_event(&mut app));
+        let _ = std::fs::remove_file(&tmp_wav);
+
+        // Cancelling the drag (Esc) still commits the queued decoded import cleanly.
+        assert!(app.cancel_session());
+        assert!(app.import_overlays().is_empty());
+        assert_eq!(app.project().clips.len(), initial_clips + 1);
     }
 
     #[test]
     fn drop_outside_timeline_or_below_last_track_is_rejected() {
         let app = AppState::demo_offline();
-        let timeline = Rect::new(200.0, 80.0, 900.0, 600.0);
+        let timeline = Rect::new(200.0, 80.0, 900.0, 900.0);
 
         // Over track header column (left of timeline) -> rejected.
         assert!(!app.can_accept_audio_drop((80.0, 140.0), Some(timeline)));
         // Over top transport bar / ruler (above timeline) -> rejected.
         assert!(!app.can_accept_audio_drop((400.0, 30.0), Some(timeline)));
+        // Below the last track (10 tracks * 64px = 640px, so y = 80 + 700 is empty overscroll) -> rejected.
+        assert!(!app.can_accept_audio_drop((320.0, 780.0), Some(timeline)));
         // Valid track row inside timeline -> accepted.
         assert!(app.can_accept_audio_drop((320.0, 120.0), Some(timeline)));
     }
@@ -1243,68 +1368,6 @@ mod tests {
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
         assert!(!app.perform(AppAction::Undo));
         assert!(!app.perform(AppAction::Redo));
-    }
-
-    #[test]
-    fn failed_decode_of_dragged_placeholder_drops_entire_session_cleanly() {
-        let mut app = AppState::demo_offline();
-        let track0 = app.project().tracks[0].id;
-        let asset_id = app.assets.register_loading();
-        let CommandOutcome::CreatedClip(placeholder_id) =
-            app.apply_command(Command::AddAudioClip {
-                track_id: track0,
-                name: "corrupt.wav".to_string(),
-                asset_id,
-                start: Tick::from_beats(32.0),
-                length: Tick::from_beats(4.0),
-            })
-        else {
-            panic!("expected CreatedClip");
-        };
-        // Clear the AddAudioClip undo entry so we can assert no spurious drag entry is pushed.
-        app.undo = UndoHistory::default();
-
-        // Queue a failing decode for that asset, then begin dragging the placeholder.
-        app.jobs
-            .submit_asset_decode(
-                PathBuf::from("/nonexistent/tempo-corrupt-drag.wav"),
-                "corrupt.wav".to_string(),
-                asset_id,
-                false,
-            )
-            .unwrap();
-        app.selected_clip = Some(placeholder_id);
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: placeholder_id,
-            grab_beat: 32.0,
-            orig_start: Tick::from_beats(32.0),
-            kind: DragKind::Move {
-                alt_duplicate_pending: false,
-            },
-        }));
-        app.apply_session_command(Command::MoveClip {
-            clip_id: placeholder_id,
-            track_id: track0,
-            start: Tick::from_beats(36.0),
-        });
-
-        // Wait for the failed decode event to remove the placeholder mid-drag.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut handled = false;
-        while !handled && Instant::now() < deadline {
-            if app.poll_jobs() {
-                handled = true;
-            } else {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        assert!(handled);
-        assert!(!app.is_in_session());
-        assert!(app.project().clip(placeholder_id).is_none());
-
-        // Mouse release commits nothing and undo stack stays empty.
-        app.commit_session();
-        assert!(!app.perform(AppAction::Undo));
     }
 
     #[test]

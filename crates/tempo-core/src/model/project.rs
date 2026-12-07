@@ -20,19 +20,12 @@ pub struct ClipId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AudioAssetId(pub u64);
 
-/// Lifecycle state of an audio asset in `AssetStore`.
-#[derive(Clone, Debug)]
-pub enum AudioAssetEntry {
-    Loading,
-    Ready(Arc<AudioData>),
-}
-
-/// Non-undoable media pool mapping monotonic `AudioAssetId`s to decoded or in-flight audio.
+/// Non-undoable media pool mapping monotonic `AudioAssetId`s to decoded audio.
 /// Kept separate from `Project` so undo/redo snapshots stay pure document state and asset IDs
 /// never rewind or collide across history operations.
 #[derive(Debug)]
 pub struct AssetStore {
-    entries: HashMap<AudioAssetId, AudioAssetEntry>,
+    entries: HashMap<AudioAssetId, Arc<AudioData>>,
     next_id: u64,
 }
 
@@ -50,7 +43,7 @@ impl AssetStore {
         }
     }
 
-    fn alloc_id(&mut self) -> AudioAssetId {
+    pub fn alloc_id(&mut self) -> AudioAssetId {
         let id = AudioAssetId(self.next_id);
         self.next_id += 1;
         id
@@ -58,43 +51,16 @@ impl AssetStore {
 
     pub fn register(&mut self, data: Arc<AudioData>) -> AudioAssetId {
         let id = self.alloc_id();
-        self.entries.insert(id, AudioAssetEntry::Ready(data));
+        self.entries.insert(id, data);
         id
     }
 
-    pub fn register_loading(&mut self) -> AudioAssetId {
-        let id = self.alloc_id();
-        self.entries.insert(id, AudioAssetEntry::Loading);
-        id
-    }
-
-    pub fn contains(&self, id: AudioAssetId) -> bool {
-        self.entries.contains_key(&id)
+    pub fn insert(&mut self, id: AudioAssetId, data: Arc<AudioData>) {
+        self.entries.insert(id, data);
     }
 
     pub fn get(&self, id: AudioAssetId) -> Option<&Arc<AudioData>> {
-        match self.entries.get(&id) {
-            Some(AudioAssetEntry::Ready(data)) => Some(data),
-            _ => None,
-        }
-    }
-
-    pub fn is_loading(&self, id: AudioAssetId) -> bool {
-        matches!(self.entries.get(&id), Some(AudioAssetEntry::Loading))
-    }
-
-    /// Transition an in-flight `Loading` entry to `Ready(data)`.
-    /// Returns `false` if `id` was already pruned or hydrated.
-    pub fn hydrate(&mut self, id: AudioAssetId, data: Arc<AudioData>) -> bool {
-        if !matches!(self.entries.get(&id), Some(AudioAssetEntry::Loading)) {
-            return false;
-        }
-        self.entries.insert(id, AudioAssetEntry::Ready(data));
-        true
-    }
-
-    pub fn remove(&mut self, id: AudioAssetId) -> bool {
-        self.entries.remove(&id).is_some()
+        self.entries.get(&id)
     }
 
     /// Drop any assets not satisfying `keep` (e.g. unreferenced by both live project and undo history).
@@ -317,56 +283,6 @@ impl Project {
         self.clips.iter().any(|c| c.asset_id == Some(id))
     }
 
-    /// Adjust placeholder clips referencing `id` to the decoded asset's remaining length from each
-    /// clip's `source_offset_samples`, clamped to available free space before the next clip on the
-    /// same track (never overlaps or punches out neighbors).
-    pub fn expand_clips_to_free_space(
-        &mut self,
-        id: AudioAssetId,
-        total_frames: u64,
-        sample_rate: u32,
-    ) -> bool {
-        let clip_spans: Vec<(ClipId, TrackId, Tick)> = self
-            .clips
-            .iter()
-            .map(|c| (c.id, c.track_id, c.start))
-            .collect();
-        let mut changed = false;
-        for clip in &mut self.clips {
-            if clip.asset_id != Some(id) {
-                continue;
-            }
-            let remaining_frames = total_frames.saturating_sub(clip.source_offset_samples);
-            let full_len = self
-                .tempo
-                .samples_to_tick(remaining_frames, sample_rate)
-                .max(MIN_CLIP_LENGTH);
-            let next_start = clip_spans
-                .iter()
-                .filter(|&&(cid, tid, start)| {
-                    cid != clip.id && tid == clip.track_id && start >= clip.end()
-                })
-                .map(|&(_, _, start)| start)
-                .min();
-            let max_free_len = next_start
-                .map(|ns| (ns - clip.start).max(clip.length))
-                .unwrap_or(Tick(i64::MAX));
-            let next_len = full_len.min(max_free_len).max(MIN_CLIP_LENGTH);
-            if next_len != clip.length {
-                clip.length = next_len;
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    /// Remove any clips referencing `id` (used when a background decode fails after header probe).
-    pub fn remove_clips_for_asset(&mut self, id: AudioAssetId) -> bool {
-        let before = self.clips.len();
-        self.clips.retain(|c| c.asset_id != Some(id));
-        self.clips.len() != before
-    }
-
     pub fn add_track(&mut self, name: impl Into<String>, color: ColorRgb, gain: f32, muted: bool) -> TrackId {
         let id = TrackId(self.alloc_id());
         let gain = if gain.is_finite() {
@@ -457,7 +373,6 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::command::{Command, CommandOutcome};
 
     fn dummy_audio(frames: usize, sample_rate: u32) -> Arc<AudioData> {
         Arc::new(AudioData {
@@ -468,65 +383,16 @@ mod tests {
     }
 
     #[test]
-    fn asset_store_hydrates_and_project_expands_only_into_free_space() {
-        let mut p = Project::empty(120.0);
-        let mut assets = AssetStore::new();
-        let t0 = p.add_track("Audio", ColorRgb::new(100, 180, 240), 0.8, false);
-        let neighbor = p.add_clip(t0, "neighbor", Tick::from_beats(6.0), Tick::from_beats(2.0));
-
-        let asset_id = assets.register_loading();
-        let CommandOutcome::CreatedClip(clip_id) = p.apply(
-            Command::AddAudioClip {
-                track_id: t0,
-                name: "vbr.mp3".to_string(),
-                asset_id,
-                start: Tick::ZERO,
-                length: Tick::from_beats(4.0),
-            },
-            &assets,
-        ) else {
-            panic!("expected CreatedClip");
-        };
-        assert!(assets.is_loading(asset_id));
-        assert!(assets.get(asset_id).is_none());
-
-        let audio = dummy_audio(48_000 * 5, 48_000); // 5s = 10 beats at 120 BPM
-        let total_frames = audio.frame_count() as u64;
-        let sample_rate = audio.sample_rate;
-        assert!(assets.hydrate(asset_id, audio));
-        assert!(!assets.is_loading(asset_id));
-        assert!(assets.get(asset_id).is_some());
-
-        // Expands from 4 beats to 6 beats, stopping cleanly at `neighbor`.
-        assert!(p.expand_clips_to_free_space(asset_id, total_frames, sample_rate));
-        assert_eq!(p.clip(clip_id).unwrap().length, Tick::from_beats(6.0));
-        assert_eq!(p.clip(neighbor).unwrap().start, Tick::from_beats(6.0));
-        assert_eq!(p.clip(neighbor).unwrap().length, Tick::from_beats(2.0));
-
-        // A clip whose `source_offset_samples` is 4 beats in (2s) only expands to the remaining 6 beats.
-        let offset_track = p.add_track("Offset", ColorRgb::new(0, 255, 0), 1.0, false);
-        let offset_clip = p.add_audio_clip(
-            offset_track,
-            "trimmed.ogg",
-            asset_id,
-            Tick::ZERO,
-            Tick::from_beats(2.0),
-        );
-        p.clip_mut(offset_clip).unwrap().source_offset_samples = 48_000 * 2; // 4 beats
-        assert!(p.expand_clips_to_free_space(asset_id, total_frames, sample_rate));
-        assert_eq!(p.clip(offset_clip).unwrap().length, Tick::from_beats(6.0));
-    }
-
-    #[test]
     fn asset_store_ids_are_monotonic_and_retain_prunes_unreferenced() {
         let mut assets = AssetStore::new();
-        let a1 = assets.register_loading();
+        let a1 = assets.alloc_id();
         let a2 = assets.register(dummy_audio(4800, 48_000));
         assert_ne!(a1, a2);
-        assert!(assets.remove(a1));
-        assert!(!assets.hydrate(a1, dummy_audio(4800, 48_000)));
+        assert!(assets.get(a1).is_none());
+        assets.insert(a1, dummy_audio(4800, 48_000));
+        assert!(assets.get(a1).is_some());
         assets.retain(|id| id == a2);
-        assert!(!assets.contains(a1));
-        assert!(assets.contains(a2));
+        assert!(assets.get(a1).is_none());
+        assert!(assets.get(a2).is_some());
     }
 }

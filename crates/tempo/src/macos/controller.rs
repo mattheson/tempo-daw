@@ -128,11 +128,16 @@ impl Controller {
         self.state.flush_audio_sync();
         self.state.sync_from_audio();
         let outcome = {
-            let assets = self.state.assets();
-            // Align GPU waveform cache lifetime 1:1 with `AssetStore` so Undo/Redo of deleted
-            // stems stays instant instead of rebuilding mipmaps synchronously on the UI thread.
+            for (asset_id, audio, peaks) in self.state.take_pending_gpu_uploads() {
+                if self.state.retains_waveform_asset(asset_id) {
+                    self.gpu.stage_waveform_asset(asset_id, &audio, &peaks);
+                }
+            }
+            // Align GPU waveform cache lifetime with `AssetStore` + active import ghost previews
+            // so hover-to-drop and Undo/Redo never rebuild mipmaps on the UI thread.
+            let state = &self.state;
             self.gpu
-                .retain_waveform_assets(|id| assets.get(id).is_some());
+                .retain_waveform_assets(|id| state.retains_waveform_asset(id));
             let scale = self.gpu.scale_factor();
             let mut root = build_arrangement_ui(&self.state, scale);
             self.gpu
@@ -278,22 +283,35 @@ impl Controller {
         changed
     }
 
-    pub(super) fn can_accept_drop_at(&self, pos: (f32, f32)) -> bool {
+    pub(super) fn on_drag_hover(&mut self, path: PathBuf, pos: (f32, f32)) -> bool {
         let timeline_bounds = self.interaction.bounds_of(timeline_id());
-        self.state.can_accept_audio_drop(pos, timeline_bounds)
+        let (accepted, changed) = self.state.on_drag_hover(path, pos, timeline_bounds);
+        if changed {
+            self.request_redraw();
+        }
+        accepted
+    }
+
+    pub(super) fn on_drag_exit(&mut self) {
+        self.state.on_drag_exit();
+        self.on_cursor_left();
+    }
+
+    pub(super) fn on_drag_ended(&mut self) {
+        if self.state.on_drag_exit() {
+            self.request_redraw();
+        }
     }
 
     pub(super) fn on_drop_file(&mut self, path: PathBuf, pos: (f32, f32)) -> bool {
         let timeline_bounds = self.interaction.bounds_of(timeline_id());
-        let queued = self.state.perform(AppAction::ImportAudio {
+        let accepted = self.state.perform(AppAction::ImportAudio {
             path,
             cursor: Some(pos),
             timeline_bounds,
         });
-        if queued {
-            self.request_redraw();
-        }
-        queued
+        self.request_redraw();
+        accepted
     }
 
     pub(super) fn shutdown(&mut self) {

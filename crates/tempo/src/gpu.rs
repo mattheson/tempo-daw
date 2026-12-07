@@ -10,7 +10,7 @@ use tempo_core::{AudioAssetId, AudioData};
 use crate::quad::{ClipRect, Color, Direction, QuadInstance, QuadPipeline};
 use crate::text::{FontSystem, GlyphInstance, TextPipeline};
 use crate::ui::{Element, InteractionState, render_ui_frame};
-use crate::waveform::{WaveformBatch, WaveformPipeline};
+use crate::waveform::{MipPyramid, WaveformBatch, WaveformPipeline};
 
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     r: 0.0056,
@@ -408,6 +408,17 @@ impl UiRenderer {
         self.waveform_pipeline.retain_assets(keep);
     }
 
+    fn stage_waveform_asset(
+        &mut self,
+        device: &wgpu::Device,
+        asset_id: AudioAssetId,
+        data: &Arc<AudioData>,
+        peaks: &MipPyramid,
+    ) {
+        self.waveform_pipeline
+            .upload_asset(device, asset_id, data, Some(peaks));
+    }
+
     /// Lay out `root`, upload GPU batches, and encode the UI render pass targeting `view`.
     #[allow(clippy::too_many_arguments)]
     fn encode_frame<S>(
@@ -611,6 +622,16 @@ impl GpuState {
 
     pub fn retain_waveform_assets(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
         self.ui.retain_waveform_assets(keep);
+    }
+
+    pub fn stage_waveform_asset(
+        &mut self,
+        asset_id: AudioAssetId,
+        data: &Arc<AudioData>,
+        peaks: &MipPyramid,
+    ) {
+        self.ui
+            .stage_waveform_asset(&self.device, asset_id, data, peaks);
     }
 
     /// Render one UI frame. When `sync_with_transaction` is true (during live resize on macOS),

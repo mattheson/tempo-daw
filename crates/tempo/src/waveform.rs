@@ -100,10 +100,18 @@ struct GpuWaveformAsset {
     bind_group: wgpu::BindGroup,
 }
 
+/// Precomputed 5-level `(min, max, mean_sq, count)` CPU waveform mipmap pyramid.
+pub struct MipPyramid {
+    pub pcm_len: usize,
+    pub entries: Vec<[f32; 4]>,
+    pub levels: [[u32; 4]; 5],
+}
+
 /// Build the 5-level `(min, max, mean_sq, count)` waveform mipmap pyramid on the CPU at strides
 /// `[16, 64, 256, 1024, 4096]`, matching the layout read by `shaders/waveform.wgsl`.
-fn build_mip_pyramid(pcm: &[f32]) -> (Vec<[f32; 4]>, [[u32; 4]; 5]) {
-    debug_assert!(!pcm.is_empty());
+pub fn build_mip_pyramid(pcm: &[f32]) -> MipPyramid {
+    let fallback_zero = [0.0f32];
+    let pcm = if pcm.is_empty() { &fallback_zero[..] } else { pcm };
     let pcm_len = pcm.len() as u32;
 
     let mut levels = [[0u32; 4]; 5];
@@ -153,7 +161,11 @@ fn build_mip_pyramid(pcm: &[f32]) -> (Vec<[f32; 4]>, [[u32; 4]; 5]) {
     }
 
     debug_assert_eq!(entries.len(), total_entries as usize);
-    (entries, levels)
+    MipPyramid {
+        pcm_len: pcm.len(),
+        entries,
+        levels,
+    }
 }
 
 fn create_initialized_buffer(
@@ -259,10 +271,17 @@ impl WaveformPipeline {
         self.assets.retain(|&id, _| keep(id));
     }
 
-    /// Upload Level-0 mono PCM and its CPU-computed 5-level mipmap pyramid lazily on first draw.
+    /// Upload Level-0 mono PCM and its 5-level mipmap pyramid (reusing `prebuilt` when available
+    /// so decoded assets never run CPU peak reduction on the main thread).
     // TODO: For multi-hour stems exceeding `max_storage_buffer_binding_size`, stream only the
     // visible raw-PCM window when zoomed in below 32 spp while keeping the compact mip pyramid resident.
-    fn ensure_asset(&mut self, device: &wgpu::Device, asset_id: AudioAssetId, data: &Arc<AudioData>) {
+    pub fn upload_asset(
+        &mut self,
+        device: &wgpu::Device,
+        asset_id: AudioAssetId,
+        data: &Arc<AudioData>,
+        prebuilt: Option<&MipPyramid>,
+    ) {
         let data_ptr = Arc::as_ptr(data) as usize;
         if self
             .assets
@@ -290,7 +309,14 @@ impl WaveformPipeline {
             &data.mono_mix[..data.mono_mix.len().min(max_pcm_samples)]
         };
 
-        let (mip_entries, levels) = build_mip_pyramid(pcm_slice);
+        let owned_pyramid;
+        let pyramid = match prebuilt {
+            Some(p) if p.pcm_len == pcm_slice.len() => p,
+            _ => {
+                owned_pyramid = build_mip_pyramid(pcm_slice);
+                &owned_pyramid
+            }
+        };
         let pcm_buf = create_initialized_buffer(
             device,
             "waveform_pcm",
@@ -301,11 +327,11 @@ impl WaveformPipeline {
             device,
             "waveform_mip",
             wgpu::BufferUsages::STORAGE,
-            bytemuck::cast_slice(&mip_entries),
+            bytemuck::cast_slice(&pyramid.entries),
         );
         let meta = AssetMeta {
             info: [pcm_slice.len() as u32, 0, 0, 0],
-            levels,
+            levels: pyramid.levels,
         };
         let meta_buf = create_initialized_buffer(
             device,
@@ -343,6 +369,10 @@ impl WaveformPipeline {
                 bind_group,
             },
         );
+    }
+
+    fn ensure_asset(&mut self, device: &wgpu::Device, asset_id: AudioAssetId, data: &Arc<AudioData>) {
+        self.upload_asset(device, asset_id, data, None);
     }
 
     pub fn upload_batch(
@@ -402,7 +432,9 @@ mod tests {
             })
             .collect();
 
-        let (entries, levels) = build_mip_pyramid(&pcm);
+        let pyramid = build_mip_pyramid(&pcm);
+        let entries = &pyramid.entries;
+        let levels = pyramid.levels;
         assert_eq!(levels[0][1], 4103u32.div_ceil(16));
         assert_eq!(levels[1][1], 4103u32.div_ceil(64));
         assert_eq!(levels[2][1], 4103u32.div_ceil(256));
@@ -423,12 +455,16 @@ mod tests {
         assert!((top0[2] - expected_ms0).abs() < 1e-5);
         assert!((top1[2] - expected_ms1).abs() < 1e-5);
 
-        // Single-sample fallback never panics and produces 1 entry per level.
-        let (single, single_levels) = build_mip_pyramid(&[0.5]);
-        assert_eq!(single.len(), 5);
+        // Single-sample and empty-slice fallbacks never panic and produce 1 entry per level.
+        let single = build_mip_pyramid(&[0.5]);
+        assert_eq!(single.entries.len(), 5);
         for k in 0..5 {
-            assert_eq!(single_levels[k][1], 1);
-            assert_eq!(single[k], [0.5, 0.5, 0.25, 1.0]);
+            assert_eq!(single.levels[k][1], 1);
+            assert_eq!(single.entries[k], [0.5, 0.5, 0.25, 1.0]);
         }
+        let empty = build_mip_pyramid(&[]);
+        assert_eq!(empty.pcm_len, 1);
+        assert_eq!(empty.entries.len(), 5);
+        assert_eq!(empty.entries[0], [0.0, 0.0, 0.0, 1.0]);
     }
 }

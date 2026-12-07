@@ -5,7 +5,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use tempo_core::{AudioAssetId, AudioData, BounceReport};
+use tempo_core::{AudioData, BounceReport};
+
+use crate::waveform::{MipPyramid, build_mip_pyramid};
 
 /// Callback invoked by worker threads whenever a job pushes an event for the UI thread.
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
@@ -14,10 +16,8 @@ pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 pub enum JobEvent {
     BounceFinished(Result<BounceReport, String>),
     AssetDecoded {
-        asset_id: AudioAssetId,
-        name: String,
-        expand_unknown_duration: bool,
-        result: Result<Arc<AudioData>, String>,
+        job_id: u64,
+        result: Result<(Arc<AudioData>, MipPyramid), String>,
     },
 }
 
@@ -56,7 +56,6 @@ pub struct JobRunner {
     max_workers: usize,
     cancel: Arc<AtomicBool>,
     waker: WakeFn,
-    pending_imports: usize,
 }
 
 impl JobRunner {
@@ -76,17 +75,12 @@ impl JobRunner {
             max_workers,
             cancel: Arc::new(AtomicBool::new(false)),
             waker: Arc::new(|| {}),
-            pending_imports: 0,
         }
     }
 
     /// Attach the platform UI wake callback for background worker notifications.
     pub fn configure(&mut self, waker: WakeFn) {
         self.waker = waker;
-    }
-
-    pub fn pending_imports(&self) -> usize {
-        self.pending_imports
     }
 
     /// Cooperatively cancel in-flight jobs, disconnect the queue, and join all workers (idempotent).
@@ -98,7 +92,13 @@ impl JobRunner {
         }
     }
 
-    fn dispatch<T, F, E>(&mut self, panic_msg: &'static str, work: F, wrap: E) -> Result<(), String>
+    fn dispatch<T, F, E>(
+        &mut self,
+        panic_msg: &'static str,
+        job_cancel: Option<Arc<AtomicBool>>,
+        work: F,
+        wrap: E,
+    ) -> Result<(), String>
     where
         F: FnOnce(&AtomicBool) -> Result<T, String> + Send + 'static,
         E: FnOnce(Result<T, String>) -> JobEvent + Send + 'static,
@@ -127,11 +127,20 @@ impl JobRunner {
         let cancel = Arc::clone(&self.cancel);
         let waker = Arc::clone(&self.waker);
         let task: Task = Box::new(move || {
+            let is_cancelled = || {
+                cancel.load(Ordering::Acquire)
+                    || job_cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+            };
+            if is_cancelled() {
+                return;
+            }
             let result = match catch_unwind(AssertUnwindSafe(|| work(&cancel))) {
                 Ok(res) => res,
                 Err(_) => Err(panic_msg.to_string()),
             };
-            if !cancel.load(Ordering::Acquire) && tx.send(wrap(result)).is_ok() {
+            if !is_cancelled() && tx.send(wrap(result)).is_ok() {
                 waker();
             }
         });
@@ -146,36 +155,38 @@ impl JobRunner {
         &mut self,
         job: impl FnOnce(&AtomicBool) -> Result<BounceReport, String> + Send + 'static,
     ) -> Result<(), String> {
-        self.dispatch("bounce worker panicked", job, JobEvent::BounceFinished)
+        self.dispatch("bounce worker panicked", None, job, JobEvent::BounceFinished)
     }
 
+    /// Decode an audio file and compute its CPU waveform mipmap pyramid on the worker pool.
+    /// Cooperatively cancels if either `job_cancel` or pool shutdown becomes `true`.
     pub fn submit_asset_decode(
         &mut self,
+        job_id: u64,
         path: PathBuf,
-        name: String,
-        asset_id: AudioAssetId,
-        expand_unknown_duration: bool,
+        job_cancel: Arc<AtomicBool>,
     ) -> Result<(), String> {
+        let work_cancel = Arc::clone(&job_cancel);
         self.dispatch(
             "audio import worker panicked",
-            move |_| AudioData::decode_file(&path).map(Arc::new),
-            move |result| JobEvent::AssetDecoded {
-                asset_id,
-                name,
-                expand_unknown_duration,
-                result,
+            Some(job_cancel),
+            move |pool_cancel| {
+                let cancelled = || {
+                    pool_cancel.load(Ordering::Acquire) || work_cancel.load(Ordering::Acquire)
+                };
+                let audio = AudioData::decode_file_cancellable(&path, cancelled)?;
+                if cancelled() {
+                    return Err("decode cancelled".to_string());
+                }
+                let peaks = build_mip_pyramid(&audio.mono_mix);
+                Ok((Arc::new(audio), peaks))
             },
-        )?;
-        self.pending_imports += 1;
-        Ok(())
+            move |result| JobEvent::AssetDecoded { job_id, result },
+        )
     }
 
     pub fn try_recv(&mut self) -> Option<JobEvent> {
-        let event = self.rx.try_recv().ok()?;
-        if matches!(event, JobEvent::AssetDecoded { .. }) {
-            self.pending_imports = self.pending_imports.saturating_sub(1);
-        }
-        Some(event)
+        self.rx.try_recv().ok()
     }
 }
 
@@ -240,30 +251,21 @@ mod tests {
     }
 
     #[test]
-    fn failed_audio_import_clears_pending_count() {
+    fn failed_audio_import_delivers_error_event() {
         let mut runner = JobRunner::new();
         runner
             .submit_asset_decode(
+                99,
                 PathBuf::from("/nonexistent/tempo-missing-test-audio.wav"),
-                "missing.wav".to_string(),
-                AudioAssetId(99),
-                false,
+                Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
-        assert_eq!(runner.pending_imports(), 1);
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut received = false;
         while !received && Instant::now() < deadline {
-            if let Some(JobEvent::AssetDecoded {
-                asset_id,
-                name,
-                result,
-                ..
-            }) = runner.try_recv()
-            {
-                assert_eq!(asset_id, AudioAssetId(99));
-                assert_eq!(name, "missing.wav");
+            if let Some(JobEvent::AssetDecoded { job_id, result }) = runner.try_recv() {
+                assert_eq!(job_id, 99);
                 assert!(result.is_err());
                 received = true;
             } else {
@@ -272,7 +274,6 @@ mod tests {
         }
 
         assert!(received);
-        assert_eq!(runner.pending_imports(), 0);
     }
 
     #[test]
@@ -309,14 +310,41 @@ mod tests {
         assert!(runner.submit_bounce(|_| Err("never".to_string())).is_err());
         assert!(
             runner
-                .submit_asset_decode(
-                    PathBuf::from("x.wav"),
-                    "x.wav".to_string(),
-                    AudioAssetId(1),
-                    false,
-                )
+                .submit_asset_decode(1, PathBuf::from("x.wav"), Arc::new(AtomicBool::new(false)))
                 .is_err()
         );
-        assert_eq!(runner.pending_imports(), 0);
+    }
+
+    #[test]
+    fn cancelled_asset_decode_does_not_wake_or_emit_event() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let mut runner = JobRunner::new();
+        runner.configure(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        runner
+            .submit_asset_decode(42, PathBuf::from("/nonexistent/cancelled.wav"), cancel)
+            .unwrap();
+        // Run a sentinel bounce right after to ensure the worker finished processing job 42.
+        runner
+            .submit_bounce(|_| Err("sentinel".to_string()))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_sentinel = false;
+        while !saw_sentinel && Instant::now() < deadline {
+            match runner.try_recv() {
+                Some(JobEvent::BounceFinished(_)) => saw_sentinel = true,
+                Some(JobEvent::AssetDecoded { job_id, .. }) => {
+                    panic!("cancelled job {job_id} should not emit an event");
+                }
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        assert!(saw_sentinel);
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
     }
 }

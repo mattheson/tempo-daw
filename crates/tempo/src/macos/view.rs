@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use objc2::rc::Retained;
@@ -19,6 +20,9 @@ use super::controller::{SharedController, TitlebarAction, modifiers_from_flags};
 pub(super) struct TempoViewIvars {
     controller: SharedController,
     metal_layer: Retained<CAMetalLayer>,
+    /// Cached `(raw_url, resolved_path)` for the active Finder drag so `draggingUpdated:`
+    /// avoids repeatedly resolving Finder file-reference URLs on the main thread.
+    drag_path_cache: RefCell<Option<(String, PathBuf)>>,
 }
 
 define_class!(
@@ -104,18 +108,28 @@ define_class!(
 
         #[unsafe(method(draggingExited:))]
         fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
-            self.ivars().controller.borrow_mut().on_cursor_left();
+            self.ivars().drag_path_cache.borrow_mut().take();
+            self.ivars().controller.borrow_mut().on_drag_exit();
+        }
+
+        #[unsafe(method(draggingEnded:))]
+        fn dragging_ended(&self, _sender: &ProtocolObject<dyn NSDraggingInfo>) {
+            self.ivars().drag_path_cache.borrow_mut().take();
+            self.ivars().controller.borrow_mut().on_drag_ended();
         }
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            if let Some(path) = pasteboard_single_file_path(sender) {
+            let path = self.cached_drag_file_path(sender);
+            self.ivars().drag_path_cache.borrow_mut().take();
+            if let Some(path) = path {
                 let pos = self.convert_window_point(sender.draggingLocation());
                 self.ivars()
                     .controller
                     .borrow_mut()
                     .on_drop_file(path, pos)
             } else {
+                self.ivars().controller.borrow_mut().on_drag_ended();
                 false
             }
         }
@@ -335,6 +349,7 @@ impl TempoView {
         let this = mtm.alloc::<Self>().set_ivars(TempoViewIvars {
             controller,
             metal_layer: metal_layer.clone(),
+            drag_path_cache: RefCell::new(None),
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
 
@@ -400,12 +415,33 @@ impl TempoView {
         (pt.x as f32, (height - pt.y) as f32)
     }
 
-    fn drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-        if pasteboard_single_file_url(sender).is_none() {
-            return NSDragOperation::None;
+    fn cached_drag_file_path(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
+        let url_ns = pasteboard_single_file_url(sender)?;
+        let url_str = url_ns.to_string();
+        if let Some((cached_url, cached_path)) = self.ivars().drag_path_cache.borrow().as_ref() {
+            if *cached_url == url_str {
+                return Some(cached_path.clone());
+            }
         }
+        let url = NSURL::URLWithString(&url_ns)?;
+        let path = PathBuf::from(url.path()?.to_string());
+        *self.ivars().drag_path_cache.borrow_mut() = Some((url_str, path.clone()));
+        Some(path)
+    }
+
+    fn drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        let Some(path) = self.cached_drag_file_path(sender) else {
+            self.ivars().drag_path_cache.borrow_mut().take();
+            self.ivars().controller.borrow_mut().on_drag_ended();
+            return NSDragOperation::None;
+        };
         let pos = self.convert_window_point(sender.draggingLocation());
-        if self.ivars().controller.borrow().can_accept_drop_at(pos) {
+        if self
+            .ivars()
+            .controller
+            .borrow_mut()
+            .on_drag_hover(path, pos)
+        {
             NSDragOperation::Copy
         } else {
             NSDragOperation::None
@@ -435,11 +471,4 @@ fn pasteboard_single_file_url(
     items
         .objectAtIndex(0)
         .stringForType(unsafe { NSPasteboardTypeFileURL })
-}
-
-fn pasteboard_single_file_path(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
-    let url_str = pasteboard_single_file_url(sender)?;
-    let url = NSURL::URLWithString(&url_str)?;
-    let path = url.path()?;
-    Some(PathBuf::from(path.to_string()))
 }
