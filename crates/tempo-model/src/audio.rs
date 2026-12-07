@@ -49,7 +49,7 @@ impl AudioData {
             .format(
                 &hint,
                 mss,
-                &FormatOptions::default(),
+                &format_options(),
                 &MetadataOptions::default(),
             )
             .map_err(|e| format!("failed to probe {}: {e}", path.display()))?;
@@ -90,7 +90,7 @@ impl AudioData {
             .format(
                 &hint,
                 mss,
-                &FormatOptions::default(),
+                &format_options(),
                 &MetadataOptions::default(),
             )
             .map_err(|e| format!("failed to probe {}: {e}", path.display()))?;
@@ -152,6 +152,9 @@ impl AudioData {
                 Err(SymphoniaError::DecodeError(_)) => continue,
                 Err(e) => return Err(format!("decode error: {e}")),
             };
+            if decoded.frames() == 0 {
+                continue;
+            }
 
             let spec = *decoded.spec();
             if sample_rate.is_none() && spec.rate > 0 {
@@ -209,6 +212,13 @@ impl AudioData {
             channels,
             mono_mix,
         })
+    }
+}
+
+fn format_options() -> FormatOptions {
+    FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
     }
 }
 
@@ -287,5 +297,52 @@ mod tests {
             vec![0.0, 0.0, 0.0, 0.0, 1000.0, -1000.0, 0.5, -2.5]
         );
         assert_eq!(decoded.mono_mix, decoded.channels[0]);
+    }
+
+    #[test]
+    fn gapless_mp3_probe_and_decode_trim_encoder_delay_and_padding() {
+        // MPEG-1 Layer 3, 128 kbps, 44.1 kHz, Mono, no CRC -> 417 bytes/frame, 1152 samples/frame.
+        const HEADER: [u8; 4] = [0xFF, 0xFB, 0x90, 0xC4];
+        const FRAME_LEN: usize = 417;
+
+        // Frame 0: Xing + Lavf gapless header for 3 audio frames (3 * 1152 = 3456 raw samples),
+        // with delay_raw = 576 (enc_delay = 529 + 576 = 1105) and padding_raw = 1100
+        // (enc_padding = 1100 - 529 = 571) -> 3456 - 1105 - 571 = 1780 trimmed samples.
+        let mut xing = [0u8; FRAME_LEN];
+        xing[..4].copy_from_slice(&HEADER);
+        // Mono MPEG-1 side info is 17 bytes (offset 4..21); Xing tag begins at byte 21.
+        xing[21..25].copy_from_slice(b"Xing");
+        xing[25..29].copy_from_slice(&1u32.to_be_bytes()); // flags: frames present
+        xing[29..33].copy_from_slice(&3u32.to_be_bytes()); // 3 audio frames
+        xing[33..42].copy_from_slice(b"Lavf58.76");
+        let trim_packed: u32 = (576u32 << 12) | 1100u32;
+        xing[54] = ((trim_packed >> 16) & 0xFF) as u8;
+        xing[55] = ((trim_packed >> 8) & 0xFF) as u8;
+        xing[56] = (trim_packed & 0xFF) as u8;
+
+        let mut silent_frame = [0u8; FRAME_LEN];
+        silent_frame[..4].copy_from_slice(&HEADER);
+
+        let mut mp3 = Vec::with_capacity(FRAME_LEN * 4);
+        mp3.extend_from_slice(&xing);
+        for _ in 0..3 {
+            mp3.extend_from_slice(&silent_frame);
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "tempo_gapless_mp3_test_{}.mp3",
+            std::process::id()
+        ));
+        std::fs::write(&path, &mp3).unwrap();
+
+        let probed = AudioData::probe_duration(&path)
+            .expect("mp3 should probe")
+            .expect("xing mp3 should report duration");
+        let decoded = AudioData::decode_file(&path).expect("mp3 should decode");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(decoded.sample_rate, 44_100);
+        assert_eq!(decoded.frame_count(), 1780);
+        assert!((probed - decoded.duration_seconds()).abs() < 1e-6);
     }
 }
