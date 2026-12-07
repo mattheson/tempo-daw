@@ -1,13 +1,10 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const MAX_METER_TRACKS: usize = 128;
 /// Power-of-two capacity for the wait-free SPSC audible-slice ring (~2.7 s at 128-frame chunks @
 /// 48 kHz, ~1.36 s at 96 kHz — comfortably above `MAX_OUTPUT_LATENCY_NS = 500 ms`).
 const AUDIBLE_SLICE_RING_CAP: usize = 1024;
 const AUDIBLE_SLICE_RING_MASK: usize = AUDIBLE_SLICE_RING_CAP - 1;
-
-const DIRTY_BIT: u8 = 0b100;
-const SLOT_MASK: u8 = 0b011;
 
 /// Consistent transport state snapshot published by the audio thread for pause/seek sync and fallback.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -20,44 +17,6 @@ pub struct TransportTelemetry {
     /// Tempo (BPM) of the snapshot that produced `playhead_samples`.
     pub bpm: f64,
     pub is_playing: bool,
-}
-
-#[derive(Default)]
-struct TransportSlot {
-    playhead_samples: AtomicU64,
-    host_time_ns: AtomicU64,
-    applied_seek_gen: AtomicU64,
-    applied_play_gen: AtomicU64,
-    bpm_bits: AtomicU64,
-    is_playing: AtomicBool,
-}
-
-impl TransportSlot {
-    fn write(&self, value: TransportTelemetry) {
-        self.playhead_samples
-            .store(value.playhead_samples, Ordering::Relaxed);
-        self.host_time_ns
-            .store(value.host_time_ns, Ordering::Relaxed);
-        self.applied_seek_gen
-            .store(value.applied_seek_gen, Ordering::Relaxed);
-        self.applied_play_gen
-            .store(value.applied_play_gen, Ordering::Relaxed);
-        self.bpm_bits
-            .store(value.bpm.to_bits(), Ordering::Relaxed);
-        self.is_playing
-            .store(value.is_playing, Ordering::Relaxed);
-    }
-
-    fn read(&self) -> TransportTelemetry {
-        TransportTelemetry {
-            playhead_samples: self.playhead_samples.load(Ordering::Relaxed),
-            host_time_ns: self.host_time_ns.load(Ordering::Relaxed),
-            applied_seek_gen: self.applied_seek_gen.load(Ordering::Relaxed),
-            applied_play_gen: self.applied_play_gen.load(Ordering::Relaxed),
-            bpm: f64::from_bits(self.bpm_bits.load(Ordering::Relaxed)),
-            is_playing: self.is_playing.load(Ordering::Relaxed),
-        }
-    }
 }
 
 /// One monotonic, non-wrapping audio slice rendered by the audio thread, stamped with the
@@ -169,53 +128,6 @@ impl AudibleSliceRing {
     }
 }
 
-/// Wait-free, single-producer / single-consumer triple buffer for `TransportTelemetry`.
-pub struct TransportTripleBuffer {
-    slots: [TransportSlot; 3],
-    /// Index (`0..=2`) of the latest published slot, with `DIRTY_BIT` set when unread.
-    published: AtomicU8,
-    /// Slot exclusively owned by the writer (audio thread).
-    writer_slot: AtomicU8,
-    /// Slot exclusively owned by the reader (UI thread).
-    reader_slot: AtomicU8,
-}
-
-impl Default for TransportTripleBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TransportTripleBuffer {
-    pub fn new() -> Self {
-        Self {
-            slots: Default::default(),
-            published: AtomicU8::new(1),
-            writer_slot: AtomicU8::new(0),
-            reader_slot: AtomicU8::new(2),
-        }
-    }
-
-    /// Publish a fresh snapshot from the single writer (audio thread). Never blocks or allocates.
-    pub fn publish(&self, value: TransportTelemetry) {
-        let back = self.writer_slot.load(Ordering::Relaxed);
-        self.slots[back as usize].write(value);
-        let prev = self.published.swap(back | DIRTY_BIT, Ordering::AcqRel);
-        self.writer_slot.store(prev & SLOT_MASK, Ordering::Relaxed);
-    }
-
-    /// Read the most recent consistent snapshot from the single reader (UI thread).
-    pub fn read(&self) -> TransportTelemetry {
-        let mut front = self.reader_slot.load(Ordering::Relaxed);
-        if (self.published.load(Ordering::Acquire) & DIRTY_BIT) != 0 {
-            let prev = self.published.swap(front, Ordering::AcqRel);
-            front = prev & SLOT_MASK;
-            self.reader_slot.store(front, Ordering::Relaxed);
-        }
-        self.slots[front as usize].read()
-    }
-}
-
 /// Raw stereo peak and RMS measurements drained from the audio thread for one UI frame.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MeterReading {
@@ -269,9 +181,8 @@ impl AtomicMeter {
     }
 }
 
-/// Shared lock-free audio → UI telemetry hub (transport clock, audible slices, meters, clip/fault flags).
+/// Shared lock-free audio → UI telemetry hub (audible slices, meters, clip/fault flags).
 pub struct Telemetry {
-    transport: TransportTripleBuffer,
     audible_slices: AudibleSliceRing,
     track_meters: Box<[AtomicMeter]>,
     master_meter: AtomicMeter,
@@ -292,23 +203,12 @@ impl Telemetry {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
-            transport: TransportTripleBuffer::new(),
             audible_slices: AudibleSliceRing::new(),
             track_meters,
             master_meter: AtomicMeter::default(),
             clipped: AtomicBool::new(false),
             faulted: AtomicBool::new(false),
         }
-    }
-
-    #[inline]
-    pub(crate) fn publish_transport(&self, snapshot: TransportTelemetry) {
-        self.transport.publish(snapshot);
-    }
-
-    #[inline]
-    pub fn read_transport(&self) -> TransportTelemetry {
-        self.transport.read()
     }
 
     #[inline]
@@ -396,34 +296,6 @@ pub(crate) fn measure_stereo_block(left: &[f32], right: &[f32], frames: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn triple_buffer_publishes_latest_consistent_snapshot() {
-        let tb = TransportTripleBuffer::new();
-        assert_eq!(tb.read(), TransportTelemetry::default());
-
-        let s1 = TransportTelemetry {
-            playhead_samples: 1024,
-            host_time_ns: 10_000_000,
-            applied_seek_gen: 1,
-            applied_play_gen: 1,
-            bpm: 120.0,
-            is_playing: true,
-        };
-        let s2 = TransportTelemetry {
-            playhead_samples: 2048,
-            host_time_ns: 20_000_000,
-            applied_seek_gen: 2,
-            applied_play_gen: 2,
-            bpm: 128.0,
-            is_playing: true,
-        };
-        tb.publish(s1);
-        tb.publish(s2);
-        assert_eq!(tb.read(), s2);
-        // Repeated reads without new publish return the same snapshot.
-        assert_eq!(tb.read(), s2);
-    }
 
     #[test]
     fn audible_slice_ring_preserves_fifo_wraps_and_drops_when_full() {

@@ -1,5 +1,4 @@
 pub mod bounce;
-pub mod control;
 pub mod engine;
 pub mod host;
 pub mod playhead;
@@ -13,8 +12,7 @@ pub use bounce::{
     BounceReport, bounce_project_to_wav, bounce_snapshot_to_wav,
     bounce_snapshot_to_wav_cancellable, default_bounce_range,
 };
-pub use control::{EngineControlRx, EngineControlTx, TransportCommand, engine_control};
-pub use engine::AudioEngine;
+pub use engine::{AudioEngine, TransportCommand};
 pub use host::AudioHost;
 pub use renderer::AudioRenderer;
 pub use snapshot::{ArrangementSnapshot, SnapshotClip, SnapshotTrack};

@@ -1,34 +1,55 @@
 use std::sync::Arc;
 
 use tempo_dsp::StereoBuffer;
+use tempo_model::{TempoMap, Tick};
 
-use crate::control::EngineControlRx;
 use crate::renderer::{AudioRenderer, BlockTiming};
+use crate::snapshot::ArrangementSnapshot;
 use crate::telemetry::{Telemetry, TransportTelemetry};
+use crate::triple_buffer::{TripleBufferRx, TripleBufferTx};
 
-/// Realtime wrapper binding `AudioRenderer` to lock-free control and telemetry channels.
+/// Latest desired transport state published from the control thread to the audio thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportCommand {
+    pub playing: bool,
+    pub seek_tick: Tick,
+    pub seek_gen: u64,
+    /// Monotonically incremented on each playback start so stale in-flight audible slices
+    /// from a previous pause/play cycle are ignored.
+    pub play_gen: u64,
+}
+
+/// Realtime wrapper binding `AudioRenderer` to wait-free SPSC triple buffers and telemetry.
 /// Never allocates, locks, or frees heap memory during `process()`.
 pub struct AudioEngine {
+    sample_rate: u32,
     renderer: AudioRenderer,
     applied_seek_gen: u64,
     applied_play_gen: u64,
 
-    control: EngineControlRx,
+    snapshot_rx: TripleBufferRx<ArrangementSnapshot>,
+    cmd_rx: TripleBufferRx<TransportCommand>,
+    transport_tx: TripleBufferTx<TransportTelemetry>,
     telemetry: Arc<Telemetry>,
 }
 
 impl AudioEngine {
     pub fn new(
         sample_rate: u32,
-        control: EngineControlRx,
+        snapshot_rx: TripleBufferRx<ArrangementSnapshot>,
+        cmd_rx: TripleBufferRx<TransportCommand>,
+        transport_tx: TripleBufferTx<TransportTelemetry>,
         telemetry: Arc<Telemetry>,
     ) -> Self {
-        let renderer = AudioRenderer::new(sample_rate, control.snapshot());
+        let renderer = AudioRenderer::new(sample_rate, snapshot_rx.get());
         Self {
+            sample_rate: sample_rate.max(1),
             renderer,
             applied_seek_gen: 0,
             applied_play_gen: 0,
-            control,
+            snapshot_rx,
+            cmd_rx,
+            transport_tx,
             telemetry,
         }
     }
@@ -38,13 +59,13 @@ impl AudioEngine {
     }
 
     /// Publish a consistent transport snapshot into the triple buffer with the audible host clock time.
-    pub fn publish_transport(&self, host_time_ns: u64) {
-        self.telemetry.publish_transport(TransportTelemetry {
+    pub fn publish_transport(&mut self, host_time_ns: u64) {
+        self.transport_tx.publish(TransportTelemetry {
             playhead_samples: self.renderer.playhead_samples(),
             host_time_ns,
             applied_seek_gen: self.applied_seek_gen,
             applied_play_gen: self.applied_play_gen,
-            bpm: self.control.snapshot().bpm,
+            bpm: self.snapshot_rx.get().bpm,
             is_playing: self.renderer.is_playing(),
         });
     }
@@ -54,9 +75,9 @@ impl AudioEngine {
         let was_audible = self.renderer.is_audible();
         let mut did_seek = false;
 
-        let old_bpm = self.control.snapshot().bpm;
-        if self.control.pull_snapshot() {
-            let new_snap = self.control.snapshot();
+        let old_bpm = self.snapshot_rx.get().bpm;
+        if self.snapshot_rx.pull() {
+            let new_snap = self.snapshot_rx.get();
             let new_bpm = new_snap.bpm;
             if old_bpm > 0.0 && new_bpm > 0.0 && (old_bpm - new_bpm).abs() > 1e-6 {
                 // Preserve musical position atomically on the audio thread when BPM changes.
@@ -66,17 +87,11 @@ impl AudioEngine {
             self.renderer.sync_snapshot(new_snap);
         }
 
-        let cur_bpm = self.control.snapshot().bpm;
-        let cmd = self.control.read_transport();
+        let cur_bpm = self.snapshot_rx.get().bpm;
+        let _ = self.cmd_rx.pull();
+        let cmd = *self.cmd_rx.get();
         if cmd.seek_gen != self.applied_seek_gen {
-            let sample = if cmd.seek_bpm > 0.0
-                && cur_bpm > 0.0
-                && (cmd.seek_bpm - cur_bpm).abs() > 1e-6
-            {
-                (cmd.seek_sample as f64 * (cmd.seek_bpm / cur_bpm)).round() as u64
-            } else {
-                cmd.seek_sample
-            };
+            let sample = TempoMap::constant(cur_bpm).tick_to_samples(cmd.seek_tick, self.sample_rate);
             self.renderer.seek(sample);
             self.applied_seek_gen = cmd.seek_gen;
             did_seek = true;
@@ -107,7 +122,7 @@ impl AudioEngine {
     pub fn process(&mut self, out: &mut StereoBuffer, frames: usize) {
         self.drain_control();
         self.renderer
-            .render_block(self.control.snapshot(), out, frames, Some(&self.telemetry));
+            .render_block(self.snapshot_rx.get(), out, frames, Some(&self.telemetry));
     }
 
     /// Render up to `MAX_BLOCK_SIZE` planar stereo frames and stamp each monotonic playing slice
@@ -120,7 +135,7 @@ impl AudioEngine {
             play_gen: self.applied_play_gen,
         };
         self.renderer.render_block_timed(
-            self.control.snapshot(),
+            self.snapshot_rx.get(),
             out,
             frames,
             Some(&self.telemetry),
@@ -132,10 +147,32 @@ impl AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{TransportCommand, engine_control};
     use crate::snapshot::ArrangementSnapshot;
+    use crate::triple_buffer::triple_buffer;
     use tempo_dsp::MAX_BLOCK_SIZE;
     use tempo_model::{AudioData, ColorRgb, Project, Tick};
+
+    struct TestRig {
+        engine: AudioEngine,
+        snapshot_tx: TripleBufferTx<ArrangementSnapshot>,
+        cmd_tx: TripleBufferTx<TransportCommand>,
+        transport_rx: TripleBufferRx<TransportTelemetry>,
+    }
+
+    fn make_rig(sr: u32, project: &Project, assets: &tempo_model::AssetStore) -> TestRig {
+        let (snapshot_tx, snapshot_rx) =
+            triple_buffer(ArrangementSnapshot::from_project(project, assets, sr));
+        let (cmd_tx, cmd_rx) = triple_buffer(TransportCommand::default());
+        let (transport_tx, transport_rx) = triple_buffer(TransportTelemetry::default());
+        let telemetry = Arc::new(Telemetry::new());
+        let engine = AudioEngine::new(sr, snapshot_rx, cmd_rx, transport_tx, telemetry);
+        TestRig {
+            engine,
+            snapshot_tx,
+            cmd_tx,
+            transport_rx,
+        }
+    }
 
     #[test]
     fn renders_clip_at_exact_sample_offset() {
@@ -154,32 +191,27 @@ mod tests {
         let len = project.tempo.samples_to_tick(1000, sr);
         project.add_audio_clip(track_id, "test", asset_id, start, len);
 
-        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
-        let telemetry = Arc::new(Telemetry::new());
-
-        let mut engine = AudioEngine::new(sr, rx, telemetry);
-        tx.publish_transport(TransportCommand {
+        let mut rig = make_rig(sr, &project, &assets);
+        rig.cmd_tx.publish(TransportCommand {
             playing: true,
-            seek_bpm: 120.0,
             ..Default::default()
         });
 
         let mut buf = StereoBuffer::new();
-        engine.process(&mut buf, 128);
+        rig.engine.process(&mut buf, 128);
 
         assert!(buf.left()[..64].iter().all(|&s| s.abs() < 1e-6));
         assert!(buf.left()[100..128].iter().any(|&s| s > 0.01));
-        assert_eq!(engine.playhead_samples(), 128);
+        assert_eq!(rig.engine.playhead_samples(), 128);
 
-        tx.publish_transport(TransportCommand {
+        rig.cmd_tx.publish(TransportCommand {
             playing: false,
-            seek_sample: 0,
+            seek_tick: Tick::ZERO,
             seek_gen: 1,
-            seek_bpm: 120.0,
             ..Default::default()
         });
-        engine.process(&mut buf, 128);
-        assert_eq!(engine.playhead_samples(), 0);
+        rig.engine.process(&mut buf, 128);
+        assert_eq!(rig.engine.playhead_samples(), 0);
     }
 
     #[test]
@@ -201,30 +233,25 @@ mod tests {
         let len = project.tempo.samples_to_tick(sr as u64, sr);
         project.add_audio_clip(track_id, "sine", asset_id, Tick::ZERO, len);
 
-        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
-        let telemetry = Arc::new(Telemetry::new());
-
-        let mut engine = AudioEngine::new(sr, rx, telemetry);
-        tx.publish_transport(TransportCommand {
+        let mut rig = make_rig(sr, &project, &assets);
+        rig.cmd_tx.publish(TransportCommand {
             playing: true,
-            seek_bpm: 120.0,
             ..Default::default()
         });
 
         let mut buf = StereoBuffer::new();
         for _ in 0..8 {
-            engine.process(&mut buf, 128);
+            rig.engine.process(&mut buf, 128);
         }
         let last_before_seek = buf.left()[127];
 
-        tx.publish_transport(TransportCommand {
+        rig.cmd_tx.publish(TransportCommand {
             playing: true,
-            seek_sample: 10_000,
+            seek_tick: project.tempo.samples_to_tick(10_000, sr),
             seek_gen: 1,
-            seek_bpm: 120.0,
             ..Default::default()
         });
-        engine.process(&mut buf, 128);
+        rig.engine.process(&mut buf, 128);
 
         let mut prev = last_before_seek;
         for &s in &buf.left()[..128] {
@@ -447,22 +474,19 @@ mod tests {
         project.loop_region.enabled = true;
 
         let loop_end_sample = project.tempo.tick_to_samples(Tick::from_beats(1.0), sr);
-        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, rx, telemetry);
+        let mut rig = make_rig(sr, &project, &assets);
 
-        tx.publish_transport(TransportCommand {
+        rig.cmd_tx.publish(TransportCommand {
             playing: true,
-            seek_sample: loop_end_sample - 64,
+            seek_tick: project.tempo.samples_to_tick(loop_end_sample - 75, sr),
             seek_gen: 1,
-            seek_bpm: 120.0,
             ..Default::default()
         });
 
         let mut buf = StereoBuffer::new();
         let mut max_abs = 0.0f32;
         for _ in 0..8 {
-            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
             for &s in &buf.left()[..MAX_BLOCK_SIZE] {
                 max_abs = max_abs.max(s.abs());
             }
@@ -500,35 +524,33 @@ mod tests {
         project.loop_region.enabled = true;
 
         let loop_end_sample = project.tempo.tick_to_samples(Tick::from_beats(1.0), sr);
-        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, rx, telemetry);
+        let start_tick = project.tempo.samples_to_tick(loop_end_sample - 625, sr);
+        let start_sample = project.tempo.tick_to_samples(start_tick, sr);
+        let mut rig = make_rig(sr, &project, &assets);
 
-        // Start playing 640 samples before loop_end so play_fade ramps up, then pause 128 samples before loop_end.
-        tx.publish_transport(TransportCommand {
+        // Start playing 625 samples before loop_end so play_fade ramps up, then pause 113 samples before loop_end.
+        rig.cmd_tx.publish(TransportCommand {
             playing: true,
-            seek_sample: loop_end_sample - 640,
+            seek_tick: start_tick,
             seek_gen: 1,
-            seek_bpm: 120.0,
             ..Default::default()
         });
         let mut buf = StereoBuffer::new();
         for _ in 0..4 {
-            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
         }
-        assert_eq!(engine.playhead_samples(), loop_end_sample - 128);
+        assert_eq!(rig.engine.playhead_samples(), start_sample + 512);
 
         // Pause just before loop_end: fade-out tail must wrap inside the silent loop and never read past loop_end.
-        tx.publish_transport(TransportCommand {
+        rig.cmd_tx.publish(TransportCommand {
             playing: false,
-            seek_sample: loop_end_sample - 640,
+            seek_tick: start_tick,
             seek_gen: 1,
-            seek_bpm: 120.0,
             ..Default::default()
         });
         let mut max_abs = 0.0f32;
         for _ in 0..16 {
-            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
             for &s in &buf.left()[..MAX_BLOCK_SIZE] {
                 max_abs = max_abs.max(s.abs());
             }
@@ -538,7 +560,7 @@ mod tests {
             "pause fade-out leaked clip starting at loop_end: max_abs={max_abs}"
         );
         // Playhead stays parked where we paused.
-        assert_eq!(engine.playhead_samples(), loop_end_sample - 128);
+        assert_eq!(rig.engine.playhead_samples(), start_sample + 512);
     }
 
     #[test]
@@ -564,34 +586,31 @@ mod tests {
             Tick::from_beats(2.0),
         );
 
-        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, rx, telemetry);
+        let mut rig = make_rig(sr, &project, &assets);
 
         // Play inside silence at beat 0 so play_fade ramps up to 1.0.
-        tx.publish_transport(TransportCommand {
+        rig.cmd_tx.publish(TransportCommand {
             playing: true,
-            seek_bpm: 120.0,
             ..Default::default()
         });
         let mut buf = StereoBuffer::new();
         for _ in 0..4 {
-            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
         }
 
         // Now Seek onto the loud clip AND Pause in the same block.
-        let loud_sample = project.tempo.tick_to_samples(Tick::from_beats(2.5), sr);
-        tx.publish_transport(TransportCommand {
+        let loud_tick = Tick::from_beats(2.5);
+        let loud_sample = project.tempo.tick_to_samples(loud_tick, sr);
+        rig.cmd_tx.publish(TransportCommand {
             playing: false,
-            seek_sample: loud_sample,
+            seek_tick: loud_tick,
             seek_gen: 1,
-            seek_bpm: 120.0,
             ..Default::default()
         });
 
         let mut max_abs = 0.0f32;
         for _ in 0..8 {
-            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
             for &s in &buf.left()[..MAX_BLOCK_SIZE] {
                 max_abs = max_abs.max(s.abs());
             }
@@ -600,7 +619,7 @@ mod tests {
             max_abs < 1e-6,
             "Seek+Pause leaked target audio during pause tail: max_abs={max_abs}"
         );
-        assert_eq!(engine.playhead_samples(), loud_sample);
+        assert_eq!(rig.engine.playhead_samples(), loud_sample);
     }
 
     #[test]
@@ -608,26 +627,24 @@ mod tests {
         let sr = 48_000;
         let project = Project::empty(120.0);
         let assets = tempo_model::AssetStore::new();
-        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, rx, telemetry);
+        let mut rig = make_rig(sr, &project, &assets);
         let mut buf = StereoBuffer::new();
 
         // Publish 100 snapshot swaps + Play in one burst; latest-state-wins triple buffer never fills.
         for _ in 0..100 {
-            tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, sr));
+            rig.snapshot_tx
+                .publish(ArrangementSnapshot::from_project(&project, &assets, sr));
         }
-        tx.publish_transport(TransportCommand {
+        rig.cmd_tx.publish(TransportCommand {
             playing: true,
-            seek_bpm: 120.0,
             ..Default::default()
         });
 
-        engine.process(&mut buf, MAX_BLOCK_SIZE);
-        assert!(engine.renderer.is_playing());
+        rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
+        assert!(rig.engine.renderer.is_playing());
         // Initial snapshot retired by the audio thread is reclaimed on the control thread.
-        assert!(tx.reclaim_snapshot());
-        assert!(!tx.reclaim_snapshot());
+        assert!(rig.snapshot_tx.reclaim());
+        assert!(!rig.snapshot_tx.reclaim());
     }
 
     #[test]
@@ -635,43 +652,42 @@ mod tests {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
         let assets = tempo_model::AssetStore::new();
-        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, rx, Arc::clone(&telemetry));
+        let mut rig = make_rig(sr, &project, &assets);
 
-        tx.publish_transport(TransportCommand {
+        rig.cmd_tx.publish(TransportCommand {
             playing: true,
-            seek_bpm: 120.0,
             ..Default::default()
         });
         let mut buf = StereoBuffer::new();
         // Advance 24,000 samples = 1.0 beat at 120 BPM.
         for _ in 0..(24_000 / MAX_BLOCK_SIZE) {
-            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
         }
         let mut prev_beats = project
             .tempo
-            .samples_to_tick(engine.playhead_samples(), sr)
+            .samples_to_tick(rig.engine.playhead_samples(), sr)
             .to_beats();
         assert!((prev_beats - 1.0).abs() < 0.02);
 
         // Continuously drag BPM upward from 120 -> 180 across 30 consecutive blocks.
         for step in 1..=30 {
             project.tempo.bpm = 120.0 + step as f64 * 2.0;
-            tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, sr));
-            engine.process(&mut buf, MAX_BLOCK_SIZE);
-            engine.publish_transport(step as u64 * 2_000_000);
+            rig.snapshot_tx
+                .publish(ArrangementSnapshot::from_project(&project, &assets, sr));
+            rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
+            rig.engine.publish_transport(step as u64 * 2_000_000);
 
             let beats = project
                 .tempo
-                .samples_to_tick(engine.playhead_samples(), sr)
+                .samples_to_tick(rig.engine.playhead_samples(), sr)
                 .to_beats();
             assert!(
                 beats > prev_beats,
                 "playhead stalled or jumped backward at step {step}: prev={prev_beats}, now={beats}"
             );
             prev_beats = beats;
-            assert!((telemetry.read_transport().bpm - project.tempo.bpm).abs() < 1e-6);
+            let _ = rig.transport_rx.pull();
+            assert!((rig.transport_rx.get().bpm - project.tempo.bpm).abs() < 1e-6);
         }
     }
 
@@ -680,29 +696,24 @@ mod tests {
         let sr = 48_000;
         let mut project = Project::empty(120.0);
         let assets = tempo_model::AssetStore::new();
-        let (mut tx, rx) = engine_control(ArrangementSnapshot::from_project(&project, &assets, sr));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(sr, rx, telemetry);
+        let mut rig = make_rig(sr, &project, &assets);
 
-        // Seek to beat 2.0 computed at 120 BPM (48,000 samples), then change BPM to 240 BPM
-        // in the same block before the audio thread processes either update.
-        let seek_at_120 = project.tempo.tick_to_samples(Tick::from_beats(2.0), sr);
-        assert_eq!(seek_at_120, 48_000);
-        tx.publish_transport(TransportCommand {
+        // Seek to beat 2.0 and change BPM to 240 BPM in the same block before audio processes either.
+        rig.cmd_tx.publish(TransportCommand {
             playing: false,
-            seek_sample: seek_at_120,
+            seek_tick: Tick::from_beats(2.0),
             seek_gen: 1,
-            seek_bpm: 120.0,
             ..Default::default()
         });
         project.tempo.bpm = 240.0;
-        tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, sr));
+        rig.snapshot_tx
+            .publish(ArrangementSnapshot::from_project(&project, &assets, sr));
 
         let mut buf = StereoBuffer::new();
-        engine.process(&mut buf, MAX_BLOCK_SIZE);
+        rig.engine.process(&mut buf, MAX_BLOCK_SIZE);
 
         // Beat 2.0 at 240 BPM is 24,000 samples.
-        assert_eq!(engine.playhead_samples(), 24_000);
+        assert_eq!(rig.engine.playhead_samples(), 24_000);
     }
 
     #[test]

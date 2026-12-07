@@ -7,18 +7,20 @@ use cpal::{OutputCallbackInfo, SampleFormat, Stream, StreamConfig};
 use tempo_dsp::{MAX_BLOCK_SIZE, StereoBuffer};
 use tempo_model::{AssetStore, Project, TempoMap, Tick};
 
-use crate::control::{EngineControlTx, TransportCommand, engine_control};
-use crate::engine::AudioEngine;
+use crate::engine::{AudioEngine, TransportCommand};
 use crate::playhead::{MAX_OUTPUT_LATENCY_NS, PlayheadEstimator};
 use crate::snapshot::ArrangementSnapshot;
-use crate::telemetry::Telemetry;
+use crate::telemetry::{Telemetry, TransportTelemetry};
+use crate::triple_buffer::{TripleBufferRx, TripleBufferTx, triple_buffer};
 
-/// Control-thread handle owning the live `cpal::Stream` and wait-free SPSC control channel.
+/// Control-thread handle owning the live `cpal::Stream` and wait-free SPSC triple buffers.
 pub struct AudioHost {
     // Field order matters: `_stream` drops first (stopping the audio callback and dropping
-    // `EngineControlRx`), then `control` drops the final `Arc<SharedControl>` on the control thread.
+    // `AudioEngine`'s `TripleBuffer` endpoints), then the control-thread endpoints drop the rest.
     _stream: Stream,
-    control: EngineControlTx,
+    snapshot_tx: TripleBufferTx<ArrangementSnapshot>,
+    cmd_tx: TripleBufferTx<TransportCommand>,
+    transport_rx: TripleBufferRx<TransportTelemetry>,
     sample_rate: u32,
     start_instant: Instant,
     telemetry: Arc<Telemetry>,
@@ -42,11 +44,19 @@ impl AudioHost {
         let config: StreamConfig = supported.into();
 
         let initial_snap = ArrangementSnapshot::from_project(project, assets, sample_rate);
-        let (control_tx, control_rx) = engine_control(initial_snap);
+        let (snapshot_tx, snapshot_rx) = triple_buffer(initial_snap);
+        let (cmd_tx, cmd_rx) = triple_buffer(TransportCommand::default());
+        let (transport_tx, transport_rx) = triple_buffer(TransportTelemetry::default());
         let telemetry = Arc::new(Telemetry::new());
         let start_instant = Instant::now();
 
-        let mut engine = AudioEngine::new(sample_rate, control_rx, Arc::clone(&telemetry));
+        let mut engine = AudioEngine::new(
+            sample_rate,
+            snapshot_rx,
+            cmd_rx,
+            transport_tx,
+            Arc::clone(&telemetry),
+        );
         let mut scratch = StereoBuffer::new();
         let cb_telemetry = Arc::clone(&telemetry);
 
@@ -105,17 +115,13 @@ impl AudioHost {
 
         Ok(Self {
             _stream: stream,
-            control: control_tx,
+            snapshot_tx,
+            cmd_tx,
+            transport_rx,
             sample_rate,
             start_instant,
             telemetry,
-            transport_cmd: TransportCommand {
-                playing: false,
-                seek_sample: 0,
-                seek_gen: 0,
-                play_gen: 0,
-                seek_bpm: project.tempo.bpm,
-            },
+            transport_cmd: TransportCommand::default(),
             playhead: PlayheadEstimator::new(sample_rate),
         })
     }
@@ -137,22 +143,20 @@ impl AudioHost {
             self.transport_cmd.playing = true;
             self.transport_cmd.play_gen = self.transport_cmd.play_gen.wrapping_add(1);
             self.playhead.on_play();
-            self.control.publish_transport(self.transport_cmd);
+            self.cmd_tx.publish(self.transport_cmd);
         }
     }
 
     pub fn pause(&mut self) {
         self.transport_cmd.playing = false;
-        self.control.publish_transport(self.transport_cmd);
+        self.cmd_tx.publish(self.transport_cmd);
     }
 
-    pub fn seek_tick(&mut self, tick: Tick, tempo: &TempoMap) {
-        let sample = tempo.tick_to_samples(tick, self.sample_rate);
-        self.transport_cmd.seek_sample = sample;
+    pub fn seek_tick(&mut self, tick: Tick) {
+        self.transport_cmd.seek_tick = tick;
         self.transport_cmd.seek_gen = self.transport_cmd.seek_gen.wrapping_add(1);
-        self.transport_cmd.seek_bpm = tempo.bpm;
-        self.control.publish_transport(self.transport_cmd);
-        self.playhead.on_seek(sample, tempo.bpm);
+        self.cmd_tx.publish(self.transport_cmd);
+        self.playhead.on_seek(tick);
     }
 
     /// Latency-compensated interpolated playhead tick derived from timestamped audible audio
@@ -161,21 +165,22 @@ impl AudioHost {
         let cmd = self.transport_cmd;
         self.telemetry
             .drain_audible_slices(|slice| self.playhead.ingest_slice(slice, cmd));
-        let snap = self.telemetry.read_transport();
+        let _ = self.transport_rx.pull();
+        let snap = *self.transport_rx.get();
         let now_ns = self.start_instant.elapsed().as_nanos() as u64;
         self.playhead.estimate_tick(snap, now_ns, cmd, tempo)
     }
 
     /// Reclaim and drop any retired `ArrangementSnapshot` once the audio thread has swapped past it.
     pub fn reclaim_retired(&mut self) {
-        self.control.reclaim_snapshot();
+        self.snapshot_tx.reclaim();
     }
 
     /// Compile a fresh `ArrangementSnapshot` from `project` and publish it to the audio thread.
     /// Always succeeds immediately (latest-state-wins) and drops any displaced/retired snapshot here.
     pub fn sync_project(&mut self, project: &Project, assets: &AssetStore) {
         let snap = ArrangementSnapshot::from_project(project, assets, self.sample_rate);
-        self.control.publish_snapshot(snap);
+        self.snapshot_tx.publish(snap);
     }
 }
 

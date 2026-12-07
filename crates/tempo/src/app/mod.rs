@@ -393,7 +393,7 @@ impl AppState {
         if clamped != self.cursor.playhead {
             self.cursor.playhead = clamped;
             if let Some(audio) = self.audio.as_mut() {
-                audio.seek_tick(clamped, &self.project.tempo);
+                audio.seek_tick(clamped);
             }
         }
     }
@@ -642,7 +642,7 @@ impl AppState {
         } else {
             self.cursor.playhead = start;
             if let Some(audio) = self.audio.as_mut() {
-                audio.seek_tick(start, &self.project.tempo);
+                audio.seek_tick(start);
                 audio.play();
                 audio.is_playing()
             } else {

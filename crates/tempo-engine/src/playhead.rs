@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use tempo_model::{TempoMap, Tick};
 
-use crate::control::TransportCommand;
+use crate::engine::TransportCommand;
 use crate::telemetry::{AudibleSlice, TransportTelemetry};
 
 /// Cap forward extrapolation between audio callbacks to prevent runaway on audio stalls.
@@ -40,13 +40,11 @@ impl PlayheadEstimator {
         }
     }
 
-    pub fn on_seek(&mut self, sample: u64, bpm: f64) {
+    pub fn on_seek(&mut self, tick: Tick) {
         self.slices.clear();
         self.last_slice = None;
         self.extrapolated_from = None;
-        if bpm > 0.0 && bpm.is_finite() {
-            self.last_tick = TempoMap::constant(bpm).samples_to_tick(sample, self.sample_rate);
-        }
+        self.last_tick = tick;
     }
 
     pub fn on_play(&mut self) {
@@ -101,14 +99,8 @@ impl PlayheadEstimator {
             self.slices.clear();
             self.last_slice = None;
             self.extrapolated_from = None;
-            let tick = if transport_cmd.seek_bpm > 0.0 && transport_cmd.seek_bpm.is_finite() {
-                TempoMap::constant(transport_cmd.seek_bpm)
-                    .samples_to_tick(transport_cmd.seek_sample, self.sample_rate)
-            } else {
-                tempo.samples_to_tick(transport_cmd.seek_sample, self.sample_rate)
-            };
-            self.last_tick = tick;
-            return tick;
+            self.last_tick = transport_cmd.seek_tick;
+            return transport_cmd.seek_tick;
         }
 
         // Paused: follow the audio thread's authoritative paused sample position.
@@ -216,10 +208,10 @@ mod tests {
     use tempo_model::{AssetStore, Project};
 
     use super::*;
-    use crate::control::engine_control;
     use crate::engine::AudioEngine;
     use crate::snapshot::ArrangementSnapshot;
     use crate::telemetry::Telemetry;
+    use crate::triple_buffer::{TripleBufferRx, TripleBufferTx, triple_buffer};
 
     const SR: u32 = 48_000;
     const MS: u64 = 1_000_000;
@@ -228,81 +220,98 @@ mod tests {
         ((frames as u128 * 1_000_000_000) / SR as u128) as u64
     }
 
-    /// Mirrors `run_audio_callback`: processes `total_frames` in `MAX_BLOCK_SIZE` chunks and
-    /// publishes the transport snapshot stamped at the end of the buffer.
-    fn process_callback(
-        engine: &mut AudioEngine,
-        buf: &mut StereoBuffer,
-        total_frames: usize,
-        cb_audible_start_ns: u64,
-    ) {
-        let mut offset = 0usize;
-        while offset < total_frames {
-            let chunk = MAX_BLOCK_SIZE.min(total_frames - offset);
-            let chunk_start_ns = cb_audible_start_ns + ns_for_frames(offset as u64);
-            engine.process_timed(buf, chunk, chunk_start_ns);
-            offset += chunk;
-        }
-        engine.publish_transport(cb_audible_start_ns + ns_for_frames(total_frames as u64));
+    struct PlayheadRig {
+        engine: AudioEngine,
+        snapshot_tx: TripleBufferTx<ArrangementSnapshot>,
+        cmd_tx: TripleBufferTx<TransportCommand>,
+        transport_rx: TripleBufferRx<TransportTelemetry>,
+        telemetry: Arc<Telemetry>,
+        est: PlayheadEstimator,
+        buf: StereoBuffer,
     }
 
-    fn drain_and_estimate(
-        est: &mut PlayheadEstimator,
-        telemetry: &Telemetry,
-        now_ns: u64,
-        cmd: TransportCommand,
-        tempo: &TempoMap,
-    ) -> Tick {
-        telemetry.drain_audible_slices(|s| est.ingest_slice(s, cmd));
-        let snap = telemetry.read_transport();
-        est.estimate_tick(snap, now_ns, cmd, tempo)
+    impl PlayheadRig {
+        fn new(project: &Project, assets: &AssetStore) -> Self {
+            let (snapshot_tx, snapshot_rx) =
+                triple_buffer(ArrangementSnapshot::from_project(project, assets, SR));
+            let (cmd_tx, cmd_rx) = triple_buffer(TransportCommand::default());
+            let (transport_tx, transport_rx) = triple_buffer(TransportTelemetry::default());
+            let telemetry = Arc::new(Telemetry::new());
+            let engine = AudioEngine::new(
+                SR,
+                snapshot_rx,
+                cmd_rx,
+                transport_tx,
+                Arc::clone(&telemetry),
+            );
+            Self {
+                engine,
+                snapshot_tx,
+                cmd_tx,
+                transport_rx,
+                telemetry,
+                est: PlayheadEstimator::new(SR),
+                buf: StereoBuffer::new(),
+            }
+        }
+
+        fn process_callback(&mut self, total_frames: usize, cb_audible_start_ns: u64) {
+            let mut offset = 0usize;
+            while offset < total_frames {
+                let chunk = MAX_BLOCK_SIZE.min(total_frames - offset);
+                let chunk_start_ns = cb_audible_start_ns + ns_for_frames(offset as u64);
+                self.engine.process_timed(&mut self.buf, chunk, chunk_start_ns);
+                offset += chunk;
+            }
+            self.engine
+                .publish_transport(cb_audible_start_ns + ns_for_frames(total_frames as u64));
+        }
+
+        fn estimate(&mut self, now_ns: u64, cmd: TransportCommand, tempo: &TempoMap) -> Tick {
+            let est = &mut self.est;
+            self.telemetry
+                .drain_audible_slices(|s| est.ingest_slice(s, cmd));
+            let _ = self.transport_rx.pull();
+            let snap = *self.transport_rx.get();
+            self.est.estimate_tick(snap, now_ns, cmd, tempo)
+        }
     }
 
     #[test]
     fn output_latency_parks_playhead_at_start_until_audio_reaches_dac() {
         let project = Project::empty(120.0);
         let assets = AssetStore::new();
-        let (mut tx, rx) =
-            engine_control(ArrangementSnapshot::from_project(&project, &assets, SR));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(SR, rx, Arc::clone(&telemetry));
-        let mut buf = StereoBuffer::new();
+        let mut rig = PlayheadRig::new(&project, &assets);
 
         let cmd = TransportCommand {
             playing: true,
-            seek_sample: 0,
+            seek_tick: Tick::ZERO,
             seek_gen: 1,
             play_gen: 1,
-            seek_bpm: 120.0,
         };
-        tx.publish_transport(cmd);
-
-        let mut est = PlayheadEstimator::new(SR);
-        est.on_seek(0, 120.0);
-        est.on_play();
+        rig.cmd_tx.publish(cmd);
+        rig.est.on_seek(Tick::ZERO);
+        rig.est.on_play();
 
         // Simulate 150 ms AirPods output latency + 512-frame callbacks.
         let latency_ns = 150 * MS;
         let block = 512usize;
 
         // First callback at t = 100 ms renders samples 0..512 (audible at t = 250..260.67 ms).
-        process_callback(&mut engine, &mut buf, block, 100 * MS + latency_ns);
+        rig.process_callback(block, 100 * MS + latency_ns);
 
         // At t = 105 ms (145 ms before sound reaches DAC), playhead stays cleanly at 0.
-        assert_eq!(
-            drain_and_estimate(&mut est, &telemetry, 105 * MS, cmd, &project.tempo),
-            Tick::ZERO
-        );
+        assert_eq!(rig.estimate(105 * MS, cmd, &project.tempo), Tick::ZERO);
 
         // Pump 250 ms of callbacks (up to t = 350 ms); audible audio at t = 350 ms is 100 ms = 0.2 beats.
         let mut rendered = block as u64;
         while rendered < 12_288 {
             let cb_time_ns = 100 * MS + ns_for_frames(rendered);
-            process_callback(&mut engine, &mut buf, block, cb_time_ns + latency_ns);
+            rig.process_callback(block, cb_time_ns + latency_ns);
             rendered += block as u64;
         }
 
-        let tick = drain_and_estimate(&mut est, &telemetry, 350 * MS, cmd, &project.tempo);
+        let tick = rig.estimate(350 * MS, cmd, &project.tempo);
         assert!(
             (tick.to_beats() - 0.2).abs() < 0.002,
             "expected 0.2 beats audible, got {}",
@@ -318,49 +327,38 @@ mod tests {
         project.loop_region.end = Tick::from_beats(0.4);
         project.loop_region.enabled = true;
         let assets = AssetStore::new();
-
-        let (mut tx, rx) =
-            engine_control(ArrangementSnapshot::from_project(&project, &assets, SR));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(SR, rx, Arc::clone(&telemetry));
-        let mut buf = StereoBuffer::new();
+        let mut rig = PlayheadRig::new(&project, &assets);
 
         let cmd = TransportCommand {
             playing: true,
-            seek_sample: 0,
+            seek_tick: Tick::ZERO,
             seek_gen: 1,
             play_gen: 1,
-            seek_bpm: 120.0,
         };
-        tx.publish_transport(cmd);
-
-        let mut est = PlayheadEstimator::new(SR);
-        est.on_seek(0, 120.0);
-        est.on_play();
+        rig.cmd_tx.publish(cmd);
+        rig.est.on_seek(Tick::ZERO);
+        rig.est.on_play();
 
         let latency_ns = 250 * MS;
         let block = 480usize; // 10 ms blocks
         let mut rendered = 0u64;
         for _ in 0..50 {
             let cb_ns = ns_for_frames(rendered);
-            process_callback(&mut engine, &mut buf, block, cb_ns + latency_ns);
+            rig.process_callback(block, cb_ns + latency_ns);
             rendered += block as u64;
         }
 
         // At t = 210 ms, audio thread already wrapped once, yet first sample hits DAC at t = 250 ms.
-        assert_eq!(
-            drain_and_estimate(&mut est, &telemetry, 210 * MS, cmd, &project.tempo),
-            Tick::ZERO
-        );
+        assert_eq!(rig.estimate(210 * MS, cmd, &project.tempo), Tick::ZERO);
         // At t = 350 ms (100 ms audible = 0.2 beats).
-        let t_mid = drain_and_estimate(&mut est, &telemetry, 350 * MS, cmd, &project.tempo);
+        let t_mid = rig.estimate(350 * MS, cmd, &project.tempo);
         assert!(
             (t_mid.to_beats() - 0.2).abs() < 0.002,
             "expected 0.2 beats audible, got {}",
             t_mid.to_beats()
         );
         // At t = 460 ms (210 ms audible = 10 ms past first wrap = 0.02 beats).
-        let t_wrap = drain_and_estimate(&mut est, &telemetry, 460 * MS, cmd, &project.tempo);
+        let t_wrap = rig.estimate(460 * MS, cmd, &project.tempo);
         assert!(
             (t_wrap.to_beats() - 0.02).abs() < 0.002,
             "expected 0.02 beats audible after wrap, got {}",
@@ -378,25 +376,17 @@ mod tests {
         project.loop_region.end = Tick::from_beats(1.4);
         project.loop_region.enabled = true;
         let assets = AssetStore::new();
-
-        let (mut tx, rx) =
-            engine_control(ArrangementSnapshot::from_project(&project, &assets, SR));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(SR, rx, Arc::clone(&telemetry));
-        let mut buf = StereoBuffer::new();
+        let mut rig = PlayheadRig::new(&project, &assets);
 
         let cmd = TransportCommand {
             playing: true,
-            seek_sample: 0,
+            seek_tick: Tick::ZERO,
             seek_gen: 1,
             play_gen: 1,
-            seek_bpm: 120.0,
         };
-        tx.publish_transport(cmd);
-
-        let mut est = PlayheadEstimator::new(SR);
-        est.on_seek(0, 120.0);
-        est.on_play();
+        rig.cmd_tx.publish(cmd);
+        rig.est.on_seek(Tick::ZERO);
+        rig.est.on_play();
 
         let latency_ns = 250 * MS;
         let block = 480usize; // 10 ms blocks
@@ -404,13 +394,13 @@ mod tests {
         // Render 800 ms (audio thread enters loop at 500 ms and wraps at 700 ms).
         for _ in 0..80 {
             let cb_ns = ns_for_frames(rendered);
-            process_callback(&mut engine, &mut buf, block, cb_ns + latency_ns);
+            rig.process_callback(block, cb_ns + latency_ns);
             rendered += block as u64;
         }
 
         // At t = 701 ms, the audio thread ALREADY wrapped at 700 ms, yet audible audio at the DAC
         // is at 701 - 250 = 451 ms = 0.902 beats (still BEFORE loop_start = 1.0!).
-        let t_pre_loop = drain_and_estimate(&mut est, &telemetry, 701 * MS, cmd, &project.tempo);
+        let t_pre_loop = rig.estimate(701 * MS, cmd, &project.tempo);
         assert!(
             (t_pre_loop.to_beats() - 0.902).abs() < 0.002,
             "expected pre-loop 0.902 beats (no teleport), got {}",
@@ -418,7 +408,7 @@ mod tests {
         );
 
         // At t = 760 ms, audible audio is 510 ms = 1.02 beats (just entered loop linearly).
-        let t_in_loop = drain_and_estimate(&mut est, &telemetry, 760 * MS, cmd, &project.tempo);
+        let t_in_loop = rig.estimate(760 * MS, cmd, &project.tempo);
         assert!(
             (t_in_loop.to_beats() - 1.02).abs() < 0.002,
             "expected 1.02 beats, got {}",
@@ -426,7 +416,7 @@ mod tests {
         );
 
         // At t = 960 ms, audible audio is 710 ms -> 10 ms after wrap = 1.02 beats.
-        let t_after_wrap = drain_and_estimate(&mut est, &telemetry, 960 * MS, cmd, &project.tempo);
+        let t_after_wrap = rig.estimate(960 * MS, cmd, &project.tempo);
         assert!(
             (t_after_wrap.to_beats() - 1.02).abs() < 0.002,
             "expected 1.02 beats after wrap, got {}",
@@ -444,25 +434,17 @@ mod tests {
         project.loop_region.end = Tick::from_beats(4.0);
         project.loop_region.enabled = true;
         let assets = AssetStore::new();
-
-        let (mut tx, rx) =
-            engine_control(ArrangementSnapshot::from_project(&project, &assets, SR));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(SR, rx, Arc::clone(&telemetry));
-        let mut buf = StereoBuffer::new();
+        let mut rig = PlayheadRig::new(&project, &assets);
 
         let cmd = TransportCommand {
             playing: true,
-            seek_sample: 0,
+            seek_tick: Tick::ZERO,
             seek_gen: 1,
             play_gen: 1,
-            seek_bpm: 120.0,
         };
-        tx.publish_transport(cmd);
-
-        let mut est = PlayheadEstimator::new(SR);
-        est.on_seek(0, 120.0);
-        est.on_play();
+        rig.cmd_tx.publish(cmd);
+        rig.est.on_seek(Tick::ZERO);
+        rig.est.on_play();
 
         let latency_ns = 100 * MS;
         let block = 480usize; // 10 ms blocks
@@ -471,13 +453,12 @@ mod tests {
         // Render 2020 ms (just wrapped 20 ms past beat 4.0 -> render pos = 0.04 beats).
         for _ in 0..202 {
             let cb_ns = ns_for_frames(rendered);
-            process_callback(&mut engine, &mut buf, block, cb_ns + latency_ns);
+            rig.process_callback(block, cb_ns + latency_ns);
             rendered += block as u64;
         }
 
         // At t = 2020 ms, audible position is 1920 ms = 3.84 beats (near old loop_end!).
-        let t_before_edit =
-            drain_and_estimate(&mut est, &telemetry, 2020 * MS, cmd, &project.tempo);
+        let t_before_edit = rig.estimate(2020 * MS, cmd, &project.tempo);
         assert!(
             (t_before_edit.to_beats() - 3.84).abs() < 0.005,
             "expected ~3.84 beats before edit, got {}",
@@ -486,18 +467,18 @@ mod tests {
 
         // User shortens loop_end to 2.0 beats while playhead is visually at 3.84 beats!
         project.loop_region.end = Tick::from_beats(2.0);
-        tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, SR));
+        rig.snapshot_tx
+            .publish(ArrangementSnapshot::from_project(&project, &assets, SR));
 
         // Render another 500 ms under the shortened loop.
         for _ in 0..50 {
             let cb_ns = ns_for_frames(rendered);
-            process_callback(&mut engine, &mut buf, block, cb_ns + latency_ns);
+            rig.process_callback(block, cb_ns + latency_ns);
             rendered += block as u64;
         }
 
         // At t = 2150 ms (50 ms after wrap reached DAC), playhead must be at 0.10 beats (NOT frozen at 3.84!).
-        let t_after_wrap =
-            drain_and_estimate(&mut est, &telemetry, 2150 * MS, cmd, &project.tempo);
+        let t_after_wrap = rig.estimate(2150 * MS, cmd, &project.tempo);
         assert!(
             (t_after_wrap.to_beats() - 0.10).abs() < 0.005,
             "playhead froze instead of advancing to 0.10 beats: got {}",
@@ -505,7 +486,7 @@ mod tests {
         );
 
         // At t = 2400 ms (300 ms into new loop), playhead advances smoothly to 0.60 beats.
-        let t_later = drain_and_estimate(&mut est, &telemetry, 2400 * MS, cmd, &project.tempo);
+        let t_later = rig.estimate(2400 * MS, cmd, &project.tempo);
         assert!(
             (t_later.to_beats() - 0.60).abs() < 0.005,
             "expected 0.60 beats, got {}",
@@ -523,25 +504,17 @@ mod tests {
         project.loop_region.end = Tick::from_beats(4.0);
         project.loop_region.enabled = true;
         let assets = AssetStore::new();
-
-        let (mut tx, rx) =
-            engine_control(ArrangementSnapshot::from_project(&project, &assets, SR));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(SR, rx, Arc::clone(&telemetry));
-        let mut buf = StereoBuffer::new();
+        let mut rig = PlayheadRig::new(&project, &assets);
 
         let cmd = TransportCommand {
             playing: true,
-            seek_sample: 0,
+            seek_tick: Tick::ZERO,
             seek_gen: 1,
             play_gen: 1,
-            seek_bpm: 120.0,
         };
-        tx.publish_transport(cmd);
-
-        let mut est = PlayheadEstimator::new(SR);
-        est.on_seek(0, 120.0);
-        est.on_play();
+        rig.cmd_tx.publish(cmd);
+        rig.est.on_seek(Tick::ZERO);
+        rig.est.on_play();
 
         let latency_ns = 100 * MS;
         let block = 480usize;
@@ -549,25 +522,26 @@ mod tests {
 
         for _ in 0..202 {
             let cb_ns = ns_for_frames(rendered);
-            process_callback(&mut engine, &mut buf, block, cb_ns + latency_ns);
+            rig.process_callback(block, cb_ns + latency_ns);
             rendered += block as u64;
         }
 
         // Audible playhead is at 3.84 beats.
-        let t_near_end = drain_and_estimate(&mut est, &telemetry, 2020 * MS, cmd, &project.tempo);
+        let t_near_end = rig.estimate(2020 * MS, cmd, &project.tempo);
         assert!((t_near_end.to_beats() - 3.84).abs() < 0.005);
 
         // User disables looping right after the render cursor wrapped.
         project.loop_region.enabled = false;
-        tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, SR));
+        rig.snapshot_tx
+            .publish(ArrangementSnapshot::from_project(&project, &assets, SR));
 
         for _ in 0..50 {
             let cb_ns = ns_for_frames(rendered);
-            process_callback(&mut engine, &mut buf, block, cb_ns + latency_ns);
+            rig.process_callback(block, cb_ns + latency_ns);
             rendered += block as u64;
         }
 
-        let t_resumed = drain_and_estimate(&mut est, &telemetry, 2300 * MS, cmd, &project.tempo);
+        let t_resumed = rig.estimate(2300 * MS, cmd, &project.tempo);
         assert!(
             (t_resumed.to_beats() - 0.40).abs() < 0.005,
             "playhead stalled instead of advancing to 0.40 beats: got {}",
@@ -579,24 +553,17 @@ mod tests {
     fn live_bpm_change_with_high_latency_keeps_musical_tick_continuous() {
         let mut project = Project::empty(120.0);
         let assets = AssetStore::new();
-        let (mut tx, rx) =
-            engine_control(ArrangementSnapshot::from_project(&project, &assets, SR));
-        let telemetry = Arc::new(Telemetry::new());
-        let mut engine = AudioEngine::new(SR, rx, Arc::clone(&telemetry));
-        let mut buf = StereoBuffer::new();
+        let mut rig = PlayheadRig::new(&project, &assets);
 
         let cmd = TransportCommand {
             playing: true,
-            seek_sample: 0,
+            seek_tick: Tick::ZERO,
             seek_gen: 1,
             play_gen: 1,
-            seek_bpm: 120.0,
         };
-        tx.publish_transport(cmd);
-
-        let mut est = PlayheadEstimator::new(SR);
-        est.on_seek(0, 120.0);
-        est.on_play();
+        rig.cmd_tx.publish(cmd);
+        rig.est.on_seek(Tick::ZERO);
+        rig.est.on_play();
 
         let latency_ns = 150 * MS;
         let block = 480usize; // 10 ms
@@ -605,16 +572,17 @@ mod tests {
         // Render 500 ms at 120 BPM (= 1.0 beat).
         for _ in 0..50 {
             let cb_ns = ns_for_frames(rendered);
-            process_callback(&mut engine, &mut buf, block, cb_ns + latency_ns);
+            rig.process_callback(block, cb_ns + latency_ns);
             rendered += block as u64;
         }
 
         // Change BPM to 240.0 live and render 250 ms more (= +1.0 beat -> 2.0 beats).
         project.tempo.bpm = 240.0;
-        tx.publish_snapshot(ArrangementSnapshot::from_project(&project, &assets, SR));
+        rig.snapshot_tx
+            .publish(ArrangementSnapshot::from_project(&project, &assets, SR));
         for _ in 0..25 {
             let cb_ns = ns_for_frames(rendered);
-            process_callback(&mut engine, &mut buf, block, cb_ns + latency_ns);
+            rig.process_callback(block, cb_ns + latency_ns);
             rendered += block as u64;
         }
 
@@ -622,7 +590,7 @@ mod tests {
         // must be strictly non-decreasing with no jump!
         let mut prev = Tick::ZERO;
         for ms in (150..=900).step_by(10) {
-            let t = drain_and_estimate(&mut est, &telemetry, ms * MS, cmd, &project.tempo);
+            let t = rig.estimate(ms * MS, cmd, &project.tempo);
             assert!(
                 t >= prev,
                 "playhead jumped backward at t={ms}ms: {} -> {}",
@@ -643,10 +611,9 @@ mod tests {
         let tempo = TempoMap::constant(120.0);
         let cmd = TransportCommand {
             playing: true,
-            seek_sample: 0,
+            seek_tick: Tick::ZERO,
             seek_gen: 1,
             play_gen: 1,
-            seek_bpm: 120.0,
         };
         let snap = TransportTelemetry {
             playhead_samples: 1440,
@@ -657,7 +624,7 @@ mod tests {
             is_playing: true,
         };
         let mut est = PlayheadEstimator::new(SR);
-        est.on_seek(0, 120.0);
+        est.on_seek(Tick::ZERO);
         est.on_play();
 
         // Slice 0: [100.0, 110.0] ms (samples 0..480)
@@ -742,15 +709,14 @@ mod tests {
     fn rapid_pause_play_within_latency_rejects_stale_slices_via_play_gen() {
         let tempo = TempoMap::constant(120.0);
         let mut est = PlayheadEstimator::new(SR);
-        est.on_seek(24_000, 120.0); // beat 1.0
+        est.on_seek(Tick::from_beats(1.0));
         est.on_play();
 
         let cmd2 = TransportCommand {
             playing: true,
-            seek_sample: 24_000,
+            seek_tick: Tick::from_beats(1.0),
             seek_gen: 1,
             play_gen: 2,
-            seek_bpm: 120.0,
         };
         // Stale slice from play_gen = 1 at beat 8.0 must be ignored.
         est.ingest_slice(
@@ -795,10 +761,9 @@ mod tests {
         let tempo = TempoMap::constant(120.0);
         let cmd = TransportCommand {
             playing: true,
-            seek_sample: 0,
+            seek_tick: Tick::ZERO,
             seek_gen: 1,
             play_gen: 1,
-            seek_bpm: 120.0,
         };
         let snap = TransportTelemetry {
             playhead_samples: 960,
@@ -809,7 +774,7 @@ mod tests {
             is_playing: true,
         };
         let mut est = PlayheadEstimator::new(SR);
-        est.on_seek(0, 120.0);
+        est.on_seek(Tick::ZERO);
         est.on_play();
 
         // High-latency slice scheduled far in the future (200 ms latency).
