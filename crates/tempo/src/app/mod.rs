@@ -8,14 +8,13 @@ use std::time::{Duration, Instant};
 
 use tempo_engine::AudioHost;
 use tempo_model::{
-    AssetStore, AudioAssetId, AudioData, AudioSync, ClipId, Command, CommandOutcome,
-    DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH, Project, Tick, TrackId,
+    AssetStore, AudioData, AudioSync, ClipId, Command, CommandOutcome, DEFAULT_SAMPLE_RATE,
+    MIN_CLIP_LENGTH, Project, Tick, TrackId,
 };
 
-use crate::jobs::{DecodedAudioAsset, JobEvent, JobRunner, WakeFn};
+use crate::jobs::{JobEvent, JobRunner, WakeFn};
 use crate::ui::{Modifiers, Rect};
 use crate::viewport::Viewport;
-use crate::waveform::{GpuWaveformAsset, WaveformBuilder};
 
 pub use action::{ActionAvailability, AppAction};
 pub use bounce::BounceStatus;
@@ -140,13 +139,9 @@ impl AppState {
         }
     }
 
-    /// Attach the platform UI wake callback and optional GPU waveform builder for background workers.
-    pub fn configure_background_jobs(
-        &mut self,
-        waker: WakeFn,
-        waveform_builder: Option<WaveformBuilder>,
-    ) {
-        self.jobs.configure(waker, waveform_builder);
+    /// Attach the platform UI wake callback for background worker completions.
+    pub fn configure_background_jobs(&mut self, waker: WakeFn) {
+        self.jobs.configure(waker);
     }
 
     /// Cancel and join background workers and stop the audio stream cleanly before process exit.
@@ -431,10 +426,7 @@ impl AppState {
     /// Drain all completed background jobs (bounces and asset decodes).
     /// Asset decode completions hydrate `AssetStore` in one place without mutating clip topology,
     /// selection, or undo history, so they are completely safe even mid-drag.
-    pub fn poll_jobs(
-        &mut self,
-        mut on_gpu_waveform: impl FnMut(AudioAssetId, GpuWaveformAsset),
-    ) -> bool {
+    pub fn poll_jobs(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
         while let Some(event) = self.jobs.try_recv() {
@@ -449,10 +441,7 @@ impl AppState {
                     expand_unknown_duration,
                     result,
                 } => match result {
-                    Ok(DecodedAudioAsset {
-                        audio,
-                        gpu_waveform,
-                    }) => {
+                    Ok(audio) => {
                         let total_frames = audio.frame_count() as u64;
                         let sample_rate = audio.sample_rate;
                         if self.assets.hydrate(asset_id, audio) {
@@ -476,9 +465,6 @@ impl AppState {
                                         sample_rate,
                                     );
                                 }
-                            }
-                            if let Some(gpu_asset) = gpu_waveform {
-                                on_gpu_waveform(asset_id, gpu_asset);
                             }
                             if self.project.references_asset(asset_id) {
                                 self.audio_dirty = true;
@@ -1112,12 +1098,9 @@ mod tests {
 
         let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let woken_clone = Arc::clone(&woken);
-        app.configure_background_jobs(
-            Arc::new(move || {
-                woken_clone.store(true, std::sync::atomic::Ordering::Release);
-            }),
-            None,
-        );
+        app.configure_background_jobs(Arc::new(move || {
+            woken_clone.store(true, std::sync::atomic::Ordering::Release);
+        }));
 
         assert!(app.perform(AppAction::ImportAudio {
             path: tmp_wav.clone(),
@@ -1135,7 +1118,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut hydrated = false;
         while !hydrated && Instant::now() < deadline {
-            if app.poll_jobs(|_, _| {}) {
+            if app.poll_jobs() {
                 hydrated = true;
             } else {
                 std::thread::sleep(Duration::from_millis(5));
@@ -1210,7 +1193,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut hydrated = false;
         while !hydrated && Instant::now() < deadline {
-            if app.poll_jobs(|_, _| {}) {
+            if app.poll_jobs() {
                 hydrated = true;
             } else {
                 std::thread::sleep(Duration::from_millis(5));
@@ -1372,7 +1355,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut handled = false;
         while !handled && Instant::now() < deadline {
-            if app.poll_jobs(|_, _| {}) {
+            if app.poll_jobs() {
                 handled = true;
             } else {
                 std::thread::sleep(Duration::from_millis(5));

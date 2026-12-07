@@ -47,10 +47,7 @@ pub(super) struct Controller {
 impl Controller {
     pub(super) fn new(gpu: GpuState) -> Self {
         let mut state = AppState::demo();
-        state.configure_background_jobs(
-            Arc::new(schedule_main_thread_wake),
-            Some(gpu.waveform_builder()),
-        );
+        state.configure_background_jobs(Arc::new(schedule_main_thread_wake));
         Self {
             gpu,
             interaction: InteractionState::default(),
@@ -118,14 +115,8 @@ impl Controller {
         resized
     }
 
-    fn drain_background_jobs(&mut self) -> bool {
-        let gpu = &mut self.gpu;
-        self.state
-            .poll_jobs(|asset_id, gpu_asset| gpu.insert_waveform_asset(asset_id, gpu_asset))
-    }
-
     pub(super) fn on_background_events(&mut self) {
-        if self.drain_background_jobs() {
+        if self.state.poll_jobs() {
             self.state.flush_audio_sync();
             self.request_redraw();
         }
@@ -133,7 +124,7 @@ impl Controller {
 
     pub(super) fn render_frame(&mut self, sync_with_transaction: bool) {
         self.needs_redraw = false;
-        let _ = self.drain_background_jobs();
+        let _ = self.state.poll_jobs();
         self.state.flush_audio_sync();
         self.state.sync_from_audio();
         let outcome = {

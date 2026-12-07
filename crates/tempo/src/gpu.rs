@@ -9,7 +9,7 @@ use tempo_model::{AudioAssetId, AudioData};
 use crate::quad::{ClipRect, Color, Direction, QuadBatch, QuadInstance, QuadPipeline};
 use crate::text::{FontSystem, GlyphBatch, TextPipeline};
 use crate::ui::{Element, InteractionState, render_ui_frame};
-use crate::waveform::{GpuWaveformAsset, WaveformBatch, WaveformBuilder, WaveformPipeline};
+use crate::waveform::{WaveformBatch, WaveformPipeline};
 
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     r: 0.0056,
@@ -259,11 +259,7 @@ struct UiRenderer {
 }
 
 impl UiRenderer {
-    fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        target_format: wgpu::TextureFormat,
-    ) -> Self {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame_uniforms"),
             size: std::mem::size_of::<FrameUniforms>() as u64,
@@ -271,7 +267,7 @@ impl UiRenderer {
             mapped_at_creation: false,
         });
         let quad_pipeline = QuadPipeline::new(device, target_format, &uniform_buf);
-        let waveform_pipeline = WaveformPipeline::new(device, queue, target_format, &uniform_buf);
+        let waveform_pipeline = WaveformPipeline::new(device, target_format, &uniform_buf);
         let text_pipeline = TextPipeline::new(device, target_format, &uniform_buf);
         Self {
             uniform_buf,
@@ -281,14 +277,6 @@ impl UiRenderer {
             fonts: FontSystem::new(),
             scene: SceneBatch::default(),
         }
-    }
-
-    fn waveform_builder(&self) -> WaveformBuilder {
-        self.waveform_pipeline.builder()
-    }
-
-    fn insert_waveform_asset(&mut self, asset_id: AudioAssetId, asset: GpuWaveformAsset) {
-        self.waveform_pipeline.insert_asset(asset_id, asset);
     }
 
     fn retain_waveform_assets(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
@@ -439,7 +427,7 @@ impl GpuState {
         };
         surface.configure(&device, &config);
 
-        let ui = UiRenderer::new(&device, &queue, config.format);
+        let ui = UiRenderer::new(&device, config.format);
 
         Self {
             surface,
@@ -479,14 +467,6 @@ impl GpuState {
         self.config.height = phys_h;
         self.surface.configure(&self.device, &self.config);
         true
-    }
-
-    pub fn waveform_builder(&self) -> WaveformBuilder {
-        self.ui.waveform_builder()
-    }
-
-    pub fn insert_waveform_asset(&mut self, asset_id: AudioAssetId, asset: GpuWaveformAsset) {
-        self.ui.insert_waveform_asset(asset_id, asset);
     }
 
     pub fn retain_waveform_assets(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
@@ -596,7 +576,7 @@ pub fn render_offscreen_png<S>(
         view_formats: &[],
     });
 
-    let mut ui = UiRenderer::new(&device, &queue, format);
+    let mut ui = UiRenderer::new(&device, format);
     let mut interaction = InteractionState::default();
 
     let unpadded_bpr = phys_w * 4;

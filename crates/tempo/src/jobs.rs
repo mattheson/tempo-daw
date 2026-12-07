@@ -9,16 +9,8 @@ use std::thread::{self, JoinHandle};
 use tempo_engine::BounceReport;
 use tempo_model::{AudioAssetId, AudioData};
 
-use crate::waveform::{GpuWaveformAsset, WaveformBuilder};
-
 /// Callback invoked by worker threads whenever a job pushes an event for the UI thread.
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
-
-/// Decoded PCM audio paired with an optional GPU waveform mipmap cache built on the worker thread.
-pub struct DecodedAudioAsset {
-    pub audio: Arc<AudioData>,
-    pub gpu_waveform: Option<GpuWaveformAsset>,
-}
 
 /// Completion messages sent from background worker threads back to `AppState`.
 pub enum JobEvent {
@@ -27,7 +19,7 @@ pub enum JobEvent {
         asset_id: AudioAssetId,
         name: String,
         expand_unknown_duration: bool,
-        result: Result<DecodedAudioAsset, String>,
+        result: Result<Arc<AudioData>, String>,
     },
 }
 
@@ -157,7 +149,6 @@ pub struct JobRunner {
     pool: WorkerPool,
     cancel: Arc<AtomicBool>,
     waker: WakeFn,
-    waveform_builder: Option<WaveformBuilder>,
     pending_imports: usize,
 }
 
@@ -170,15 +161,13 @@ impl JobRunner {
             pool: WorkerPool::default_bounded(),
             cancel: Arc::new(AtomicBool::new(false)),
             waker: Arc::new(|| {}),
-            waveform_builder: None,
             pending_imports: 0,
         }
     }
 
-    /// Attach the platform UI wake callback and optional GPU waveform builder.
-    pub fn configure(&mut self, waker: WakeFn, waveform_builder: Option<WaveformBuilder>) {
+    /// Attach the platform UI wake callback for background worker notifications.
+    pub fn configure(&mut self, waker: WakeFn) {
         self.waker = waker;
-        self.waveform_builder = waveform_builder;
     }
 
     pub fn pending_imports(&self) -> usize {
@@ -226,23 +215,12 @@ impl JobRunner {
         let tx = self.tx.clone();
         let cancel = Arc::clone(&self.cancel);
         let waker = Arc::clone(&self.waker);
-        let builder = self.waveform_builder.clone();
         self.pool.spawn(move || {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
-            let cancel_inner = Arc::clone(&cancel);
             let result = match catch_unwind(AssertUnwindSafe(move || {
-                let audio = Arc::new(AudioData::decode_file(&path)?);
-                let gpu_waveform = if cancel_inner.load(Ordering::Acquire) {
-                    None
-                } else {
-                    builder.as_ref().map(|b| b.build(&audio))
-                };
-                Ok(DecodedAudioAsset {
-                    audio,
-                    gpu_waveform,
-                })
+                AudioData::decode_file(&path).map(Arc::new)
             })) {
                 Ok(res) => res,
                 Err(_) => Err("audio import worker panicked".to_string()),
@@ -290,12 +268,9 @@ mod tests {
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_clone = Arc::clone(&wakes);
         let mut runner = JobRunner::new();
-        runner.configure(
-            Arc::new(move || {
-                wakes_clone.fetch_add(1, Ordering::AcqRel);
-            }),
-            None,
-        );
+        runner.configure(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::AcqRel);
+        }));
 
         runner
             .submit_bounce(|_| panic!("simulated worker panic"))
