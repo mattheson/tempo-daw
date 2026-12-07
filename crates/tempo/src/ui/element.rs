@@ -414,6 +414,21 @@ impl<S> InteractionState<S> {
         }
     }
 
+    pub fn has_active_capture(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Release pointer capture without firing `on_mouse_up` or `on_click` (used for `Esc` cancel).
+    pub fn cancel_active(&mut self) -> bool {
+        let had = self.active.is_some();
+        self.active = None;
+        self.active_bounds = None;
+        self.drag_origin = None;
+        self.dragging = false;
+        self.hovered = self.compute_hovered();
+        had
+    }
+
     pub fn on_middle_press(&mut self) {
         let Some((x, y)) = self.cursor else {
             return;

@@ -50,6 +50,7 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 
 - [x] Loop brace in the ruler (drag to set/toggle loop region).
 - [ ] Clip editing tools: slice/split at playhead, clip fade-in/out handles, clip gain.
+- [ ] Multi-file drag-and-drop import (default vertical stacking across tracks, with modifier option to place horizontally end-to-end on one track).
 - [ ] Compiled audio graph (`ExecutionPlan` + `BufferPool` + persistent generational `NodeArena`) enabling glitch-free live rewiring without resetting audio tails.
 - [ ] Track insert FX chains, buses/sends, and automatic Plugin Delay Compensation (PDC).
 - [ ] Built-in core effects in `tempo-dsp` (EQ/filter, delay, reverb, compressor) + ping-pong phosphor oscilloscope / vectorscope (Shader 3).

@@ -263,7 +263,16 @@ impl Controller {
             KEY_BACKSPACE | KEY_FORWARD_DELETE if !mods.command() && !mods.alt => {
                 self.state.delete_selected_clip()
             }
-            KEY_ESCAPE => self.state.clear_selection(),
+            KEY_ESCAPE => {
+                if self.state.is_interactive_editing() || self.interaction.has_active_capture() {
+                    let cancelled_ptr = self.interaction.cancel_active();
+                    let cancelled_tx = self.state.cancel_drag();
+                    self.sync_cursor(false);
+                    cancelled_ptr || cancelled_tx
+                } else {
+                    self.state.clear_selection()
+                }
+            }
             _ => chars.is_some_and(|ch| {
                 self.state.handle_char_key(
                     ch,
@@ -279,6 +288,11 @@ impl Controller {
             self.request_redraw();
         }
         changed
+    }
+
+    pub(super) fn can_accept_drop_at(&self, pos: (f32, f32)) -> bool {
+        let timeline_bounds = self.interaction.bounds_of(timeline_id());
+        self.state.can_accept_audio_drop(pos, timeline_bounds)
     }
 
     pub(super) fn on_drop_file(&mut self, path: PathBuf, pos: (f32, f32)) -> bool {

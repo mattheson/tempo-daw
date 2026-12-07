@@ -38,7 +38,11 @@ define_class!(
     unsafe impl NSDraggingDestination for TempoView {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if pasteboard_has_single_file_url(sender) {
+            if !pasteboard_has_single_file_url(sender) {
+                return NSDragOperation::None;
+            }
+            let pos = self.convert_window_point(sender.draggingLocation());
+            if self.ivars().controller.borrow().can_accept_drop_at(pos) {
                 NSDragOperation::Copy
             } else {
                 NSDragOperation::None
@@ -47,12 +51,13 @@ define_class!(
 
         #[unsafe(method(draggingUpdated:))]
         fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if pasteboard_has_single_file_url(sender) {
-                let pos = self.convert_window_point(sender.draggingLocation());
-                self.ivars()
-                    .controller
-                    .borrow_mut()
-                    .on_cursor_moved(pos, Modifiers::default());
+            if !pasteboard_has_single_file_url(sender) {
+                return NSDragOperation::None;
+            }
+            let pos = self.convert_window_point(sender.draggingLocation());
+            let mut ctrl = self.ivars().controller.borrow_mut();
+            ctrl.on_cursor_moved(pos, Modifiers::default());
+            if ctrl.can_accept_drop_at(pos) {
                 NSDragOperation::Copy
             } else {
                 NSDragOperation::None
@@ -367,6 +372,9 @@ impl TempoView {
     }
 }
 
+// TODO: Support multi-file Finder drops (default to stacking vertically across consecutive
+// tracks, auto-creating tracks as needed, with a modifier key to place horizontally end-to-end
+// on a single track).
 fn pasteboard_has_single_file_url(sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
     let pb = sender.draggingPasteboard();
     let Some(items) = pb.pasteboardItems() else {
