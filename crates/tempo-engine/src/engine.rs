@@ -54,6 +54,7 @@ impl AudioEngine {
             playhead_samples: self.renderer.playhead_samples(),
             host_time_ns,
             applied_seek_gen: self.applied_seek_gen,
+            bpm: self.snapshot.bpm,
             is_playing: self.renderer.is_playing(),
         });
     }
@@ -77,6 +78,16 @@ impl AudioEngine {
                     did_seek = true;
                 }
                 EngineCommand::SwapSnapshot(new_snap) => {
+                    let old_bpm = self.snapshot.bpm;
+                    let new_bpm = new_snap.bpm;
+                    if old_bpm > 0.0 && new_bpm > 0.0 && (old_bpm - new_bpm).abs() > 1e-6 {
+                        // Preserve musical position atomically on the audio thread when BPM changes.
+                        let rescaled =
+                            (self.renderer.playhead_samples() as f64 * (old_bpm / new_bpm)).round()
+                                as u64;
+                        self.renderer.seek(rescaled);
+                        did_seek = true;
+                    }
                     self.renderer.sync_snapshot(&new_snap);
                     // Replacing `self.snapshot` drops the old `RtBox` onto the lock-free GC stack.
                     self.snapshot = new_snap;
@@ -534,5 +545,51 @@ mod tests {
         assert_eq!(engine.cmd_rx.slots(), 0);
         assert_eq!(collector.collect(), 100);
         assert_eq!(collector.collect(), 0);
+    }
+
+    #[test]
+    fn live_bpm_changes_rescale_playhead_and_advance_monotonically() {
+        let sr = 48_000;
+        let mut project = Project::empty(120.0);
+        let assets = tempo_model::AssetStore::new();
+        let mut collector = crate::gc::Collector::new();
+        let gc = collector.handle();
+        let snap0 = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
+        let (mut cmd_tx, cmd_rx) = RingBuffer::new(32);
+        let telemetry = Arc::new(Telemetry::new());
+        let mut engine = AudioEngine::new(sr, snap0, cmd_rx, Arc::clone(&telemetry));
+
+        cmd_tx.push(EngineCommand::Play).unwrap();
+        let mut buf = StereoBuffer::new();
+        // Advance 24,000 samples = 1.0 beat at 120 BPM.
+        for _ in 0..(24_000 / MAX_BLOCK_SIZE) {
+            engine.process(&mut buf, MAX_BLOCK_SIZE);
+        }
+        let mut prev_beats = project
+            .tempo
+            .samples_to_tick(engine.playhead_samples(), sr)
+            .to_beats();
+        assert!((prev_beats - 1.0).abs() < 0.02);
+
+        // Continuously drag BPM upward from 120 -> 180 across 30 consecutive blocks.
+        for step in 1..=30 {
+            project.tempo.bpm = 120.0 + step as f64 * 2.0;
+            let snap = RtBox::new(&gc, ArrangementSnapshot::from_project(&project, &assets, sr));
+            cmd_tx.push(EngineCommand::SwapSnapshot(snap)).unwrap();
+            engine.process(&mut buf, MAX_BLOCK_SIZE);
+            engine.publish_transport(step as u64 * 2_000_000);
+
+            let beats = project
+                .tempo
+                .samples_to_tick(engine.playhead_samples(), sr)
+                .to_beats();
+            assert!(
+                beats > prev_beats,
+                "playhead stalled or jumped backward at step {step}: prev={prev_beats}, now={beats}"
+            );
+            prev_beats = beats;
+            assert!((telemetry.read_transport().bpm - project.tempo.bpm).abs() < 1e-6);
+        }
+        let _ = collector.collect();
     }
 }

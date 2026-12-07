@@ -233,12 +233,6 @@ impl AppState {
                 AudioSync::Snapshot => {
                     self.audio_dirty = true;
                 }
-                AudioSync::SnapshotAndSeek => {
-                    // Defer Seek until after SwapSnapshot flushes so the audio thread
-                    // never seeks with a new BPM against an old-tempo snapshot.
-                    self.audio_dirty = true;
-                    self.audio_seek_dirty = true;
-                }
             }
         }
         outcome
@@ -275,16 +269,10 @@ impl AppState {
     }
 
     fn restore_undo_entry(&mut self, entry: UndoEntry) {
-        let prev_bpm = self.project.tempo.bpm;
-
         self.project = entry.project;
         self.selected_clip = entry.selected_clip;
         self.active_drag = None;
         self.audio_dirty = true;
-
-        if (self.project.tempo.bpm - prev_bpm).abs() > 1e-6 {
-            self.audio_seek_dirty = true;
-        }
     }
 
     fn set_playhead(&mut self, tick: Tick) {

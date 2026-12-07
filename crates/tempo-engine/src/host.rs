@@ -31,6 +31,7 @@ pub struct AudioHost {
     seek_gen: u64,
     last_seek_sample: u64,
     last_interpolated_samples: f64,
+    last_telemetry_bpm: f64,
 }
 
 impl AudioHost {
@@ -128,6 +129,7 @@ impl AudioHost {
             seek_gen: 0,
             last_seek_sample: 0,
             last_interpolated_samples: 0.0,
+            last_telemetry_bpm: project.tempo.bpm,
         })
     }
 
@@ -194,8 +196,23 @@ impl AudioHost {
             return tempo.samples_to_tick(self.last_seek_sample, self.sample_rate);
         }
 
-        let loop_start = tempo.tick_to_samples(loop_region.start, self.sample_rate);
-        let loop_end = tempo.tick_to_samples(loop_region.end, self.sample_rate);
+        let effective_bpm = if snap.bpm > 0.0 && snap.bpm.is_finite() {
+            snap.bpm
+        } else {
+            tempo.bpm
+        };
+        if (effective_bpm - self.last_telemetry_bpm).abs() > 1e-6 {
+            if self.last_telemetry_bpm > 0.0 {
+                self.last_interpolated_samples *= self.last_telemetry_bpm / effective_bpm;
+            } else {
+                self.last_interpolated_samples = snap.playhead_samples as f64;
+            }
+            self.last_telemetry_bpm = effective_bpm;
+        }
+        let snap_tempo = TempoMap::constant(effective_bpm);
+
+        let loop_start = snap_tempo.tick_to_samples(loop_region.start, self.sample_rate);
+        let loop_end = snap_tempo.tick_to_samples(loop_region.end, self.sample_rate);
         let looping = loop_region.enabled && loop_end > loop_start;
 
         let samples_f = if snap.is_playing && self.playing {
@@ -228,7 +245,7 @@ impl AudioHost {
             self.last_interpolated_samples
         };
 
-        tempo.seconds_to_tick(samples_f / self.sample_rate.max(1) as f64)
+        snap_tempo.seconds_to_tick(samples_f / self.sample_rate.max(1) as f64)
     }
 
     /// Free all retired RT allocations (`RtBox`/`RtArc`) on the control thread.

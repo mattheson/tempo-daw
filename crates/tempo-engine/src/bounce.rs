@@ -1,6 +1,8 @@
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tempo_dsp::{StereoBuffer, MAX_BLOCK_SIZE};
 use tempo_model::{AssetStore, Project, Tick};
@@ -77,71 +79,58 @@ pub fn bounce_snapshot_to_wav(
         }
     }
 
-    // Write to a sibling temporary path and rename only after flushing so failed exports
-    // never leave a truncated WAV at the destination path.
-    let tmp_path = temp_bounce_path(path);
-    let write_res = (|| -> Result<f32, String> {
-        let file = File::create(&tmp_path)
-            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
-        let mut writer = BufWriter::new(file);
+    // Stage into an exclusively created unique sibling file and rename only after flushing
+    // so failed or concurrent exports never clobber existing `.tmp` files or corrupt `path`.
+    let (file, mut tmp_guard) = create_unique_temp_file(path)?;
+    let mut writer = BufWriter::new(file);
 
-        write_wav_header(&mut writer, sample_rate, num_channels, 24, byte_rate, data_bytes)
-            .map_err(|e| format!("failed to write WAV header: {e}"))?;
+    write_wav_header(&mut writer, sample_rate, num_channels, 24, byte_rate, data_bytes)
+        .map_err(|e| format!("failed to write WAV header: {e}"))?;
 
-        let mut renderer = AudioRenderer::new(sample_rate, snapshot);
-        renderer.start_offline(start_sample);
+    let mut renderer = AudioRenderer::new(sample_rate, snapshot);
+    renderer.start_offline(start_sample);
 
-        let mut buf = StereoBuffer::new();
-        let mut remaining = total_frames;
-        let mut peak_linear = 0.0f32;
-        let mut pcm_chunk = [0u8; MAX_BLOCK_SIZE * 6];
+    let mut buf = StereoBuffer::new();
+    let mut remaining = total_frames;
+    let mut peak_linear = 0.0f32;
+    let mut pcm_chunk = [0u8; MAX_BLOCK_SIZE * 6];
 
-        while remaining > 0 {
-            let frames = (remaining as usize).min(MAX_BLOCK_SIZE);
-            renderer.render_block(snapshot, &mut buf, frames, None);
+    while remaining > 0 {
+        let frames = (remaining as usize).min(MAX_BLOCK_SIZE);
+        renderer.render_block(snapshot, &mut buf, frames, None);
 
-            let left = buf.left();
-            let right = buf.right();
-            for i in 0..frames {
-                let l = left[i].clamp(-1.0, 1.0);
-                let r = right[i].clamp(-1.0, 1.0);
-                peak_linear = peak_linear.max(l.abs()).max(r.abs());
+        let left = buf.left();
+        let right = buf.right();
+        for i in 0..frames {
+            let l = left[i].clamp(-1.0, 1.0);
+            let r = right[i].clamp(-1.0, 1.0);
+            peak_linear = peak_linear.max(l.abs()).max(r.abs());
 
-                let l24 = float_to_i24(l).to_le_bytes();
-                let r24 = float_to_i24(r).to_le_bytes();
-                let base = i * 6;
-                pcm_chunk[base] = l24[0];
-                pcm_chunk[base + 1] = l24[1];
-                pcm_chunk[base + 2] = l24[2];
-                pcm_chunk[base + 3] = r24[0];
-                pcm_chunk[base + 4] = r24[1];
-                pcm_chunk[base + 5] = r24[2];
-            }
-
-            writer
-                .write_all(&pcm_chunk[..frames * 6])
-                .map_err(|e| format!("failed to write PCM audio: {e}"))?;
-            remaining -= frames as u64;
+            let l24 = float_to_i24(l).to_le_bytes();
+            let r24 = float_to_i24(r).to_le_bytes();
+            let base = i * 6;
+            pcm_chunk[base] = l24[0];
+            pcm_chunk[base + 1] = l24[1];
+            pcm_chunk[base + 2] = l24[2];
+            pcm_chunk[base + 3] = r24[0];
+            pcm_chunk[base + 4] = r24[1];
+            pcm_chunk[base + 5] = r24[2];
         }
 
         writer
-            .flush()
-            .map_err(|e| format!("failed to flush WAV file: {e}"))?;
-        Ok(peak_linear)
-    })();
-
-    let peak_linear = match write_res {
-        Ok(peak) => peak,
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    };
-
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("failed to finalize {}: {err}", path.display()));
+            .write_all(&pcm_chunk[..frames * 6])
+            .map_err(|e| format!("failed to write PCM audio: {e}"))?;
+        remaining -= frames as u64;
     }
+
+    writer
+        .flush()
+        .map_err(|e| format!("failed to flush WAV file: {e}"))?;
+    drop(writer);
+
+    std::fs::rename(tmp_guard.path(), path)
+        .map_err(|e| format!("failed to finalize {}: {e}", path.display()))?;
+    tmp_guard.disarm();
 
     Ok(BounceReport {
         path: path.to_path_buf(),
@@ -151,13 +140,67 @@ pub fn bounce_snapshot_to_wav(
     })
 }
 
-fn temp_bounce_path(path: &Path) -> PathBuf {
-    let mut name = path
+/// Removes the staged temporary file on drop unless `disarm()` was called after `rename`.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("temp file guard still armed")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn create_unique_temp_file(dest: &Path) -> Result<(File, TempFileGuard), String> {
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let base_name = dest
         .file_name()
         .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("tempo-bounce.wav"));
-    name.push(".tmp");
-    path.with_file_name(name)
+        .unwrap_or_else(|| OsString::from("tempo-bounce.wav"));
+
+    for _ in 0..64 {
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(&base_name);
+        name.push(format!(".{pid}-{seq}.tmp"));
+        let candidate = dest.with_file_name(name);
+
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                return Ok((
+                    file,
+                    TempFileGuard {
+                        path: Some(candidate),
+                    },
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("failed to create {}: {err}", candidate.display()));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp file for {}",
+        dest.display()
+    ))
 }
 
 /// Convenience wrapper compiling `project` into an `ArrangementSnapshot` and bouncing `[start, end)`.
@@ -269,6 +312,52 @@ mod tests {
             .fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!((max_amp - report.peak_linear).abs() < 1e-3);
 
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn bounce_preserves_existing_tmp_file_and_handles_concurrent_same_dest() {
+        let sr = 48_000;
+        let mut project = Project::empty(120.0);
+        let mut assets = AssetStore::new();
+        let track_id = project.add_track("Tone", ColorRgb::new(255, 255, 255), 0.8, false);
+        let frames = 24_000usize;
+        let samples = vec![0.4f32; frames];
+        let asset_id = assets.register(Arc::new(AudioData {
+            sample_rate: sr,
+            channels: vec![samples.clone(), samples.clone()],
+            mono_mix: samples,
+        }));
+        project.add_audio_clip(track_id, "tone.wav", asset_id, Tick::ZERO, Tick::from_beats(1.0));
+
+        let out_path = std::env::temp_dir().join(format!(
+            "tempo_bounce_concurrent_{}.wav",
+            std::process::id()
+        ));
+        let pre_existing_tmp = out_path.with_file_name(format!(
+            "{}.tmp",
+            out_path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&pre_existing_tmp, b"keep-me").unwrap();
+
+        let snap = Arc::new(ArrangementSnapshot::from_project(&project, &assets, sr));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let s = Arc::clone(&snap);
+                let p = out_path.clone();
+                std::thread::spawn(move || bounce_snapshot_to_wav(&s, 0, frames as u64, &p))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().expect("concurrent bounce should succeed");
+        }
+
+        // Pre-existing `<dest>.tmp` is untouched and the final WAV decodes cleanly.
+        assert_eq!(std::fs::read(&pre_existing_tmp).unwrap(), b"keep-me");
+        let decoded = AudioData::decode_file(&out_path).expect("final WAV valid");
+        assert_eq!(decoded.frame_count(), frames);
+
+        let _ = std::fs::remove_file(&pre_existing_tmp);
         let _ = std::fs::remove_file(&out_path);
     }
 }

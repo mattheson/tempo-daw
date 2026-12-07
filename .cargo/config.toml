@@ -1,0 +1,3 @@
+[env]
+# Tempo uses `NSView::displayLinkWithTarget:selector:`, introduced in macOS 14.0 (Sonoma).
+MACOSX_DEPLOYMENT_TARGET = "14.0"

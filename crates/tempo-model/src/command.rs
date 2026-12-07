@@ -67,7 +67,6 @@ pub enum Command {
 pub enum AudioSync {
     None,
     Snapshot,
-    SnapshotAndSeek,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +81,7 @@ impl Command {
             Command::ToggleTrackMute(_)
             | Command::ToggleTrackSolo(_)
             | Command::SetTrackGain { .. }
+            | Command::SetTempo(_)
             | Command::ToggleLoop
             | Command::SetLoopRegion { .. }
             | Command::AddAudioClip { .. }
@@ -94,10 +94,6 @@ impl Command {
             | Command::DeleteClip(_) => CommandEffects {
                 undoable: true,
                 audio_sync: AudioSync::Snapshot,
-            },
-            Command::SetTempo(_) => CommandEffects {
-                undoable: true,
-                audio_sync: AudioSync::SnapshotAndSeek,
             },
         }
     }

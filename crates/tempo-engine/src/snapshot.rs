@@ -27,6 +27,7 @@ pub struct SnapshotClip {
 #[derive(Clone, Debug)]
 pub struct ArrangementSnapshot {
     pub sample_rate: u32,
+    pub bpm: f64,
     pub loop_start_sample: u64,
     pub loop_end_sample: u64,
     pub loop_enabled: bool,
@@ -121,6 +122,7 @@ impl ArrangementSnapshot {
 
         Self {
             sample_rate: engine_sample_rate,
+            bpm: project.tempo.bpm,
             loop_start_sample,
             loop_end_sample,
             loop_enabled: project.loop_region.enabled && loop_end_sample > loop_start_sample,

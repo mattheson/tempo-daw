@@ -6,12 +6,14 @@ const DIRTY_BIT: u8 = 0b100;
 const SLOT_MASK: u8 = 0b011;
 
 /// Consistent playback clock snapshot published by the audio thread for 120 Hz UI interpolation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TransportTelemetry {
     pub playhead_samples: u64,
     /// Monotonic nanoseconds since `AudioHost` startup when `playhead_samples` was captured.
     pub host_time_ns: u64,
     pub applied_seek_gen: u64,
+    /// Tempo (BPM) of the snapshot that produced `playhead_samples`.
+    pub bpm: f64,
     pub is_playing: bool,
 }
 
@@ -20,6 +22,7 @@ struct TransportSlot {
     playhead_samples: AtomicU64,
     host_time_ns: AtomicU64,
     applied_seek_gen: AtomicU64,
+    bpm_bits: AtomicU64,
     is_playing: AtomicBool,
 }
 
@@ -31,6 +34,8 @@ impl TransportSlot {
             .store(value.host_time_ns, Ordering::Relaxed);
         self.applied_seek_gen
             .store(value.applied_seek_gen, Ordering::Relaxed);
+        self.bpm_bits
+            .store(value.bpm.to_bits(), Ordering::Relaxed);
         self.is_playing
             .store(value.is_playing, Ordering::Relaxed);
     }
@@ -40,6 +45,7 @@ impl TransportSlot {
             playhead_samples: self.playhead_samples.load(Ordering::Relaxed),
             host_time_ns: self.host_time_ns.load(Ordering::Relaxed),
             applied_seek_gen: self.applied_seek_gen.load(Ordering::Relaxed),
+            bpm: f64::from_bits(self.bpm_bits.load(Ordering::Relaxed)),
             is_playing: self.is_playing.load(Ordering::Relaxed),
         }
     }
@@ -270,12 +276,14 @@ mod tests {
             playhead_samples: 1024,
             host_time_ns: 10_000_000,
             applied_seek_gen: 1,
+            bpm: 120.0,
             is_playing: true,
         };
         let s2 = TransportTelemetry {
             playhead_samples: 2048,
             host_time_ns: 20_000_000,
             applied_seek_gen: 2,
+            bpm: 128.0,
             is_playing: true,
         };
         tb.publish(s1);
