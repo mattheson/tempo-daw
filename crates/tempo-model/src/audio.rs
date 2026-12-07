@@ -183,12 +183,16 @@ impl AudioData {
             let interleaved = buf.samples();
 
             for frame in interleaved.chunks_exact(ch_count) {
-                let left = frame[0];
+                let left = sanitize_decoded_sample(frame[0]);
                 if channels.len() == 1 {
                     channels[0].push(left);
                     mono_mix.push(left);
                 } else {
-                    let right = if ch_count > 1 { frame[1] } else { left };
+                    let right = if ch_count > 1 {
+                        sanitize_decoded_sample(frame[1])
+                    } else {
+                        left
+                    };
                     channels[0].push(left);
                     channels[1].push(right);
                     mono_mix.push(0.5 * (left + right));
@@ -208,6 +212,20 @@ impl AudioData {
     }
 }
 
+/// Sanitize decoded `f32` PCM samples so corrupted 32-bit float files containing `NaN`, `Inf`,
+/// subnormals, or overflow-prone extreme values cannot poison waveform mipmaps or audio buses.
+#[inline]
+fn sanitize_decoded_sample(s: f32) -> f32 {
+    const DECODED_CEILING: f32 = 1000.0; // +60 dBFS headroom
+    if !s.is_finite() || s.abs() < 1e-24 {
+        0.0
+    } else if s.abs() > DECODED_CEILING {
+        s.clamp(-DECODED_CEILING, DECODED_CEILING)
+    } else {
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +241,51 @@ mod tests {
         assert!(data.frame_count() > 0);
         assert!(data.num_channels() >= 1);
         assert_eq!(data.channels[0].len(), data.frame_count());
+    }
+
+    #[test]
+    fn decode_float_wav_sanitizes_nan_inf_subnormal_and_extreme_values() {
+        let samples = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-30_f32,
+            1e35_f32,
+            -1e35_f32,
+            0.5_f32,
+            -2.5_f32,
+        ];
+        let data_bytes = (samples.len() * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "tempo_float_nan_sanitize_{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, &wav).unwrap();
+        let decoded = AudioData::decode_file(&path).expect("float wav should decode");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            decoded.channels[0],
+            vec![0.0, 0.0, 0.0, 0.0, 1000.0, -1000.0, 0.5, -2.5]
+        );
+        assert_eq!(decoded.mono_mix, decoded.channels[0]);
     }
 }

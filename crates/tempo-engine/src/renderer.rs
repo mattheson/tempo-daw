@@ -1,4 +1,6 @@
-use tempo_dsp::{StereoBuffer, MAX_BLOCK_SIZE, Smoother, clip_edge_fade, sanitize_slice};
+use tempo_dsp::{
+    MAX_BLOCK_SIZE, Smoother, StereoBuffer, clip_edge_fade, sanitize_slice, sanitize_track_slice,
+};
 use tempo_model::TrackId;
 
 use crate::snapshot::{ArrangementSnapshot, SnapshotClip};
@@ -321,18 +323,30 @@ impl AudioRenderer {
 
         for (track_idx, track) in snapshot.tracks.iter().enumerate() {
             // Advance per-track gain and pan smoothers once per slice (avoiding trig at steady pan).
+            let mut track_muted = false;
             if let Some(slot) = self.track_slots[..self.active_slot_count].get_mut(track_idx) {
                 if slot.gain.is_settled() {
-                    self.track_gain_block[..slice_frames].fill(slot.gain.current());
+                    let g = slot.gain.current();
+                    if g == 0.0 {
+                        track_muted = true;
+                    } else {
+                        self.track_gain_block[..slice_frames].fill(g);
+                    }
                 } else {
                     for g in &mut self.track_gain_block[..slice_frames] {
                         *g = slot.gain.next();
                     }
                 }
                 if slot.pan.is_settled() {
-                    let (pl, pr) = constant_power_pan(slot.pan.current());
-                    self.track_pan_l_block[..slice_frames].fill(pl);
-                    self.track_pan_r_block[..slice_frames].fill(pr);
+                    if !track_muted {
+                        let (pl, pr) = constant_power_pan(slot.pan.current());
+                        self.track_pan_l_block[..slice_frames].fill(pl);
+                        self.track_pan_r_block[..slice_frames].fill(pr);
+                    }
+                } else if track_muted {
+                    for _ in 0..slice_frames {
+                        let _ = slot.pan.next();
+                    }
                 } else {
                     for i in 0..slice_frames {
                         let (pl, pr) = constant_power_pan(slot.pan.next());
@@ -340,11 +354,17 @@ impl AudioRenderer {
                         self.track_pan_r_block[i] = pr;
                     }
                 }
+            } else if track.effective_gain == 0.0 {
+                track_muted = true;
             } else {
                 let (pl, pr) = constant_power_pan(track.pan);
                 self.track_gain_block[..slice_frames].fill(track.effective_gain);
                 self.track_pan_l_block[..slice_frames].fill(pl);
                 self.track_pan_r_block[..slice_frames].fill(pr);
+            }
+
+            if track_muted {
+                continue;
             }
 
             let track_clips = &snapshot.clips[track.clip_range.clone()];
@@ -432,6 +452,14 @@ impl AudioRenderer {
                         tr_r[i] *= fade_in;
                     }
                 }
+            }
+
+            // Isolate non-finite, subnormal, and overflow-prone values per track before metering
+            // and master summing while preserving internal >0 dBFS mixing headroom.
+            {
+                let (tr_l, tr_r) = self.track_buf.stereo_mut(slice_frames);
+                sanitize_track_slice(tr_l);
+                sanitize_track_slice(tr_r);
             }
 
             let tr_l = self.track_buf.left();

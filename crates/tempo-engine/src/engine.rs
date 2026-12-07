@@ -677,4 +677,52 @@ mod tests {
         // Beat 2.0 at 240 BPM is 24,000 samples.
         assert_eq!(engine.playhead_samples(), 24_000);
     }
+
+    #[test]
+    fn muted_or_active_track_with_nan_inf_never_poisons_other_tracks() {
+        let sr = 48_000;
+        let mut project = Project::empty(120.0);
+        let mut assets = tempo_model::AssetStore::new();
+        let clean_track = project.add_track("Clean", ColorRgb::new(255, 255, 255), 1.0, false);
+        let muted_bad_track = project.add_track("MutedBad", ColorRgb::new(255, 0, 0), 1.0, true);
+        let live_bad_track = project.add_track("LiveBad", ColorRgb::new(255, 128, 0), 1.0, false);
+
+        let clean_samples = vec![0.4f32; 2048];
+        let clean_id = assets.register(Arc::new(AudioData {
+            sample_rate: sr,
+            channels: vec![clean_samples.clone(), clean_samples.clone()],
+            mono_mix: clean_samples,
+        }));
+        let bad_samples = vec![f32::NAN; 2048];
+        let bad_id = assets.register(Arc::new(AudioData {
+            sample_rate: sr,
+            channels: vec![bad_samples.clone(), vec![f32::INFINITY; 2048]],
+            mono_mix: bad_samples,
+        }));
+        let len = project.tempo.samples_to_tick(2048, sr);
+        project.add_audio_clip(clean_track, "clean", clean_id, Tick::ZERO, len);
+        project.add_audio_clip(muted_bad_track, "muted_nan", bad_id, Tick::ZERO, len);
+        project.add_audio_clip(live_bad_track, "live_nan", bad_id, Tick::ZERO, len);
+
+        let snap = ArrangementSnapshot::from_project(&project, &assets, sr);
+        let mut renderer = AudioRenderer::new(sr, &snap);
+        renderer.start_offline(0);
+
+        let mut buf = StereoBuffer::new();
+        // Skip initial 2.5ms clip-edge fade-in (120 frames) and inspect steady-state samples.
+        renderer.render_block(&snap, &mut buf, MAX_BLOCK_SIZE, None);
+        renderer.render_block(&snap, &mut buf, MAX_BLOCK_SIZE, None);
+        for i in 0..MAX_BLOCK_SIZE {
+            assert!(
+                buf.left()[i].is_finite() && (buf.left()[i] - 0.4).abs() < 1e-4,
+                "master left[{i}] was poisoned: {}",
+                buf.left()[i]
+            );
+            assert!(
+                buf.right()[i].is_finite() && (buf.right()[i] - 0.4).abs() < 1e-4,
+                "master right[{i}] was poisoned: {}",
+                buf.right()[i]
+            );
+        }
+    }
 }
