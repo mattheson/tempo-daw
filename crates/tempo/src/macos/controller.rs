@@ -193,7 +193,8 @@ impl Controller {
     }
 
     pub(super) fn on_resign_key(&mut self) {
-        self.interaction.on_left_release(&mut self.state);
+        // Release pointer capture without firing `on_click` on a held button when focus is lost.
+        self.interaction.cancel_active();
         self.interaction.on_middle_release();
         self.state.commit_session();
         self.request_redraw();

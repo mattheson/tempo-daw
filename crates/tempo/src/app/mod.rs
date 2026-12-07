@@ -804,21 +804,25 @@ impl AppState {
             .to_string();
 
         let asset_id = self.assets.register_loading();
+        if let Err(err) = self.jobs.submit_asset_decode(
+            path,
+            name.clone(),
+            asset_id,
+            probed_duration.is_none(),
+        ) {
+            eprintln!("failed to start audio import worker: {err}");
+            self.assets.remove(asset_id);
+            return false;
+        }
         let outcome = self.apply_command(Command::AddAudioClip {
             track_id,
-            name: name.clone(),
+            name,
             asset_id,
             start: start_tick,
             length: duration_ticks,
         });
         if let CommandOutcome::CreatedClip(clip_id) = outcome {
             self.selected_clip = Some(clip_id);
-            self.jobs.submit_asset_decode(
-                path,
-                name,
-                asset_id,
-                probed_duration.is_none(),
-            );
             true
         } else {
             self.assets.remove(asset_id);
@@ -1264,12 +1268,14 @@ mod tests {
         app.undo = UndoHistory::default();
 
         // Queue a failing decode for that asset, then begin dragging the placeholder.
-        app.jobs.submit_asset_decode(
-            PathBuf::from("/nonexistent/tempo-corrupt-drag.wav"),
-            "corrupt.wav".to_string(),
-            asset_id,
-            false,
-        );
+        app.jobs
+            .submit_asset_decode(
+                PathBuf::from("/nonexistent/tempo-corrupt-drag.wav"),
+                "corrupt.wav".to_string(),
+                asset_id,
+                false,
+            )
+            .unwrap();
         app.selected_clip = Some(placeholder_id);
         app.begin_session(SessionKind::Clip(ClipDrag {
             clip_id: placeholder_id,

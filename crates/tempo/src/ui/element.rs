@@ -825,5 +825,12 @@ mod tests {
         assert_eq!(inter.hovered, None);
         inter.on_left_release(&mut state);
         assert_eq!(state, 1);
+
+        // Cancelling pointer capture (e.g. window resigns key) must not fire `on_click`.
+        inter.on_cursor_moved((10.0, 12.0), Modifiers::default(), &mut state);
+        assert!(inter.on_left_press(Modifiers::default(), &mut state));
+        assert!(inter.cancel_active());
+        assert!(!inter.has_active_capture());
+        assert_eq!(state, 1);
     }
 }

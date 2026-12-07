@@ -69,27 +69,41 @@ impl WorkerPool {
         Self::new(workers)
     }
 
-    pub fn spawn(&mut self, task: impl FnOnce() + Send + 'static) {
+    /// Enqueue `task`, ensuring at least one worker thread is alive to run it.
+    /// Returns `Err` if the pool is already shut down or if no worker thread can be started.
+    pub fn spawn(&mut self, task: impl FnOnce() + Send + 'static) -> Result<(), String> {
         let (lock, cvar) = &*self.shared;
         {
-            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let queue = lock.lock().unwrap_or_else(|e| e.into_inner());
             if queue.closed {
-                return;
+                return Err("worker pool is shut down".to_string());
             }
-            queue.tasks.push_back(Box::new(task));
-            cvar.notify_one();
         }
 
         if self.workers.len() < self.max_workers {
             let shared = Arc::clone(&self.shared);
             let idx = self.workers.len();
-            if let Ok(handle) = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("tempo-worker-{idx}"))
                 .spawn(move || worker_loop(shared))
             {
-                self.workers.push(handle);
+                Ok(handle) => self.workers.push(handle),
+                Err(err) if self.workers.is_empty() => {
+                    return Err(format!("failed to spawn worker thread: {err}"));
+                }
+                Err(_) => {
+                    // Existing workers will still drain the queue.
+                }
             }
         }
+
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.closed {
+            return Err("worker pool is shut down".to_string());
+        }
+        queue.tasks.push_back(Box::new(task));
+        cvar.notify_one();
+        Ok(())
     }
 
     /// Close the queue, drop any unstarted tasks, and join all worker threads (idempotent).
@@ -181,7 +195,10 @@ impl JobRunner {
     pub fn submit_bounce(
         &mut self,
         job: impl FnOnce(&AtomicBool) -> Result<BounceReport, String> + Send + 'static,
-    ) {
+    ) -> Result<(), String> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("background job runner is shut down".to_string());
+        }
         let tx = self.tx.clone();
         let cancel = Arc::clone(&self.cancel);
         let waker = Arc::clone(&self.waker);
@@ -193,7 +210,7 @@ impl JobRunner {
             if !cancel.load(Ordering::Acquire) && tx.send(JobEvent::BounceFinished(result)).is_ok() {
                 waker();
             }
-        });
+        })
     }
 
     pub fn submit_asset_decode(
@@ -202,11 +219,10 @@ impl JobRunner {
         name: String,
         asset_id: AudioAssetId,
         expand_unknown_duration: bool,
-    ) {
+    ) -> Result<(), String> {
         if self.cancel.load(Ordering::Acquire) {
-            return;
+            return Err("background job runner is shut down".to_string());
         }
-        self.pending_imports += 1;
         let tx = self.tx.clone();
         let cancel = Arc::clone(&self.cancel);
         let waker = Arc::clone(&self.waker);
@@ -243,7 +259,9 @@ impl JobRunner {
             {
                 waker();
             }
-        });
+        })?;
+        self.pending_imports += 1;
+        Ok(())
     }
 
     pub fn try_recv(&mut self) -> Option<JobEvent> {
@@ -279,15 +297,19 @@ mod tests {
             None,
         );
 
-        runner.submit_bounce(|_| panic!("simulated worker panic"));
-        runner.submit_bounce(|_| {
-            Ok(BounceReport {
-                path: PathBuf::from("test.wav"),
-                sample_rate: 48_000,
-                frames: 48_000,
-                peak_linear: 0.5,
+        runner
+            .submit_bounce(|_| panic!("simulated worker panic"))
+            .unwrap();
+        runner
+            .submit_bounce(|_| {
+                Ok(BounceReport {
+                    path: PathBuf::from("test.wav"),
+                    sample_rate: 48_000,
+                    frames: 48_000,
+                    peak_linear: 0.5,
+                })
             })
-        });
+            .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut saw_err = false;
@@ -317,12 +339,14 @@ mod tests {
     #[test]
     fn failed_audio_import_clears_pending_count() {
         let mut runner = JobRunner::new();
-        runner.submit_asset_decode(
-            PathBuf::from("/nonexistent/tempo-missing-test-audio.wav"),
-            "missing.wav".to_string(),
-            AudioAssetId(99),
-            false,
-        );
+        runner
+            .submit_asset_decode(
+                PathBuf::from("/nonexistent/tempo-missing-test-audio.wav"),
+                "missing.wav".to_string(),
+                AudioAssetId(99),
+                false,
+            )
+            .unwrap();
         assert_eq!(runner.pending_imports(), 1);
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -356,14 +380,16 @@ mod tests {
         let saw_cancel_w = Arc::clone(&saw_cancel);
 
         let mut runner = JobRunner::new();
-        runner.submit_bounce(move |cancel| {
-            started_w.store(true, Ordering::Release);
-            while !cancel.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(2));
-            }
-            saw_cancel_w.store(true, Ordering::Release);
-            Err("bounce cancelled".to_string())
-        });
+        runner
+            .submit_bounce(move |cancel| {
+                started_w.store(true, Ordering::Release);
+                while !cancel.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                saw_cancel_w.store(true, Ordering::Release);
+                Err("bounce cancelled".to_string())
+            })
+            .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while !started.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -375,5 +401,19 @@ mod tests {
         // Second call must be an idempotent no-op.
         runner.shutdown();
         assert!(saw_cancel.load(Ordering::Acquire));
+
+        // Submitting new jobs after shutdown returns Err instead of stranding state.
+        assert!(runner.submit_bounce(|_| Err("never".to_string())).is_err());
+        assert!(
+            runner
+                .submit_asset_decode(
+                    PathBuf::from("x.wav"),
+                    "x.wav".to_string(),
+                    AudioAssetId(1),
+                    false,
+                )
+                .is_err()
+        );
+        assert_eq!(runner.pending_imports(), 0);
     }
 }

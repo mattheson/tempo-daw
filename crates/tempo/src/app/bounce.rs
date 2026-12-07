@@ -62,10 +62,14 @@ impl BounceJob {
         self.next_seq = self.next_seq.wrapping_add(1);
         let out_path = PathBuf::from("exports").join(format!("tempo-bounce-{ts_ms}-{seq}.wav"));
 
-        self.status = BounceStatus::Running;
-        jobs.submit_bounce(move |cancel| {
+        if let Err(err) = jobs.submit_bounce(move |cancel| {
             bounce_snapshot_to_wav_cancellable(&snapshot, start_sample, end_sample, &out_path, cancel)
-        });
+        }) {
+            eprintln!("bounce failed to start: {err}");
+            self.status = BounceStatus::Failed { at: Instant::now() };
+            return true;
+        }
+        self.status = BounceStatus::Running;
         true
     }
 
