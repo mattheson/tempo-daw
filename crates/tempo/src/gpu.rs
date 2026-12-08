@@ -1,3 +1,51 @@
+//! Metal/`wgpu` UI renderer, painter's-order scene batching, and headless PNG capture.
+//!
+//! # Responsibility & Boundaries
+//! Owns the `wgpu` device/queue, shared `@group(0)` uniform and instance-buffer plumbing,
+//! per-frame [`SceneBatch`] collection, live [`CAMetalLayer`](https://developer.apple.com/documentation/quartzcore/cametallayer)
+//! presentation ([`GpuState`]), and offscreen screenshot export ([`render_offscreen_png`]).
+//! Intentionally knows nothing about audio DSP, project state, or AppKit windowing (window
+//! and `CAMetalLayer` lifecycles live in `crate::macos`).
+//!
+//! # Rendering Pipeline
+//! Every frame executes a single `ui_pass` render pass that clears the target and replays
+//! contiguous [`DrawRun`] segments in exact painter's order across three instanced pipelines:
+//!
+//! ```text
+//! Element tree ─▶ render_ui_frame ─▶ SceneBatch (quads / waveforms / glyphs + DrawRuns)
+//!                                           │
+//!                                           ▼
+//!                   upload FrameUniforms, instance buffers & glyph atlas
+//!                                           │
+//!                                           ▼
+//!               single UI render pass replaying DrawRuns in painter's order
+//!                     │                                           │
+//!                     ▼                                           ▼
+//!           CAMetalLayer surface                        offscreen Rgba8UnormSrgb
+//!             (GpuState::render)                          (render_offscreen_png)
+//! ```
+//!
+//! - [`QuadPipeline`]: SDF rectangles, rounded borders, and directional triangles.
+//! - [`WaveformPipeline`]: raw mono PCM (zoomed in) + CPU-built 5-level mipmap pyramid (zoomed out).
+//! - [`TextPipeline`]: `R8Unorm` shelf-packed glyph atlas.
+//!
+//! # Coordinate Spaces & Color
+//! - UI geometry and [`ClipRect`]s are specified in **logical points** (`f32`, top-left origin, Y-down).
+//! - Render targets are sized in **physical pixels** (`logical * scale_factor`, `u32`).
+//! - Vertex shaders map logical points to `wgpu`/Metal NDC (`[-1, 1]`, Y-up), while fragment
+//!   shaders evaluate SDF anti-aliasing and waveform columns in physical pixels.
+//! - All instance [`Color`] values are in **linear RGBA**; the live surface prefers an `*Srgb`
+//!   format (and offscreen capture uses `Rgba8UnormSrgb`) so the GPU encodes to sRGB on store.
+//!
+//! # Thread Contract
+//! - [`GpuState`]: **Main thread only** (`CAMetalLayer` presentation and
+//!   `setPresentsWithTransaction` must execute on the macOS main thread).
+//! - [`render_offscreen_png`]: self-contained synchronous headless render on the calling thread.
+//!
+//! # Key Entrypoints
+//! [`GpuState`], [`SceneBatch`], [`DrawRun`], [`RenderOutcome`], [`FrameUniforms`],
+//! [`InstanceBuffer`], [`create_group0_bgl`], [`create_ui_pipeline`], [`render_offscreen_png`].
+
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -12,6 +60,7 @@ use crate::text::{FontSystem, GlyphInstance, TextPipeline};
 use crate::ui::{Element, InteractionState, render_ui_frame};
 use crate::waveform::{MipPyramid, WaveformBatch, WaveformPipeline};
 
+// Linear RGB equivalent of `#0B0C0E` sRGB, matching the AppKit window and `CAMetalLayer` background.
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     r: 0.0056,
     g: 0.0060,
@@ -19,17 +68,20 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-/// Shared per-frame screen metrics uniform bound at `@group(0) @binding(0)` by all UI pipelines.
+/// Shared per-frame viewport metrics bound at `@group(0) @binding(0)` by every UI pipeline.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FrameUniforms {
+    /// Viewport dimensions `(width, height)` in logical points (clamped `>= 1.0`).
     pub logical_size: [f32; 2],
+    /// HiDPI backing scale factor (`physical_px / logical_pt`, clamped `>= 1.0`).
     pub scale_factor: f32,
+    /// Explicit padding to satisfy 16-byte WGSL uniform alignment.
     pub _pad: f32,
 }
 
-/// Shared `@group(0)` layout (`FrameUniforms` @ 0 + read-only instance storage array @ 1)
-/// used by every UI render pipeline.
+/// Create the shared `@group(0)` bind group layout (`FrameUniforms` at binding 0 + read-only
+/// instance storage array at binding 1) used by every UI render pipeline.
 pub fn create_group0_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("ui_group0_bgl"),
@@ -58,8 +110,8 @@ pub fn create_group0_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// Shared render pipeline factory for instanced fullscreen-quad UI shaders (`vs_main`/`fs_main`,
-/// alpha blending, no vertex buffers or depth attachment).
+/// Build an instanced UI render pipeline using procedural 6-vertex quads (`vs_main`/`fs_main`,
+/// straight alpha blending, no vertex buffers or depth attachment).
 pub fn create_ui_pipeline(
     device: &wgpu::Device,
     label: &'static str,
@@ -108,6 +160,9 @@ pub fn create_ui_pipeline(
 }
 
 /// Dynamically growing GPU storage buffer paired with its `@group(0)` bind group.
+///
+/// Reallocates at 2x capacity when an upload exceeds the current buffer size and automatically
+/// rebuilds the `@group(0)` bind group referencing [`FrameUniforms`] and the new storage buffer.
 pub struct InstanceBuffer<T: Pod> {
     label: &'static str,
     buffer: wgpu::Buffer,
@@ -197,18 +252,27 @@ impl<T: Pod> InstanceBuffer<T> {
     }
 }
 
-/// Painter's-order run of contiguous instances within one GPU pipeline.
+/// Painter's-order run of contiguous instance indices within a single GPU pipeline.
+///
+/// Adjacent draws of the same pipeline (and same [`AudioAssetId`] for waveforms) are coalesced
+/// into one run so the render pass minimizes pipeline and bind-group switches.
 #[derive(Clone, Debug)]
 pub enum DrawRun {
+    /// Contiguous slice of [`QuadInstance`]s.
     Quads(Range<u32>),
+    /// Contiguous slice of [`crate::waveform::WaveformInstance`]s sharing `asset_id`.
     Waveform {
         asset_id: AudioAssetId,
         range: Range<u32>,
     },
+    /// Contiguous slice of [`GlyphInstance`]s.
     Glyphs(Range<u32>),
 }
 
 /// Unified per-frame scene batch preserving exact painter's order across quads, waveforms, and text.
+///
+/// All geometry and [`ClipRect`] coordinates pushed into a `SceneBatch` are in logical points
+/// (top-left origin, Y-down); colors are linear RGBA.
 #[derive(Default)]
 pub struct SceneBatch {
     pub quads: Vec<QuadInstance>,
@@ -231,6 +295,7 @@ impl SceneBatch {
         self.record_quad(idx);
     }
 
+    /// Push a sharp axis-aligned rectangle in logical points; ignores non-positive dimensions.
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color, clip: ClipRect) {
         if w <= 0.0 || h <= 0.0 {
             return;
@@ -244,6 +309,8 @@ impl SceneBatch {
         });
     }
 
+    /// Push a rounded rectangle with an optional inner border (`radius` and `border_width` in
+    /// logical points); ignores non-positive dimensions.
     #[allow(clippy::too_many_arguments)]
     pub fn rounded_rect(
         &mut self,
@@ -269,6 +336,8 @@ impl SceneBatch {
         });
     }
 
+    /// Push an SDF directional triangle inscribed in `(x, y, w, h)` logical points; ignores
+    /// non-positive dimensions.
     #[allow(clippy::too_many_arguments)]
     pub fn triangle(
         &mut self,
@@ -292,6 +361,10 @@ impl SceneBatch {
         });
     }
 
+    /// Push a waveform clip quad in logical points.
+    ///
+    /// `start_sample` is in asset-native samples (clamped `>= 0.0`), `samples_per_logical_px` is
+    /// asset-native samples per logical point, and `gain` is a linear amplitude multiplier.
     #[allow(clippy::too_many_arguments)]
     pub fn waveform(
         &mut self,
@@ -337,6 +410,7 @@ impl SceneBatch {
         }
     }
 
+    /// Record a range of [`GlyphInstance`]s already appended to [`Self::glyphs`] in painter's order.
     pub fn record_glyph_range(&mut self, range: Range<u32>) {
         if range.is_empty() {
             return;
@@ -361,15 +435,19 @@ impl SceneBatch {
     }
 }
 
-/// Result of attempting to acquire and present a surface frame.
+/// Result of attempting to acquire and present a surface frame in [`GpuState::render`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderOutcome {
+    /// Frame was rendered and queued for presentation.
     Presented,
+    /// Surface is currently occluded; caller may pause display-link ticks until visible.
     Occluded,
+    /// Transient surface loss, resize mismatch, or timeout; caller should schedule another draw.
     Retry,
 }
 
-/// Shared UI rendering pipelines, glyph atlas, and scene batch used by both live and offscreen targets.
+/// Shared UI rendering pipelines, [`FontSystem`], and [`SceneBatch`] used by both live and
+/// offscreen targets.
 struct UiRenderer {
     uniform_buf: wgpu::Buffer,
     group0_bgl: wgpu::BindGroupLayout,
@@ -524,6 +602,10 @@ fn request_adapter_and_device(
     Ok((adapter, device, queue))
 }
 
+/// Live `wgpu`/Metal renderer targeting a macOS `CAMetalLayer`.
+///
+/// **Main thread only:** surface acquisition, presentation, and CoreAnimation transaction
+/// synchronization must run on the macOS main thread.
 pub struct GpuState {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -534,10 +616,15 @@ pub struct GpuState {
 }
 
 impl GpuState {
-    /// Create GPU state targeting an existing `CAMetalLayer`.
+    /// Create live GPU state targeting an existing `CAMetalLayer`.
+    ///
+    /// `phys_w` and `phys_h` are physical drawable dimensions in pixels (clamped `>= 1`), and
+    /// `scale_factor` is the display backing scale (clamped `>= 1.0`).
     ///
     /// # Safety
-    /// `layer` must be a valid pointer to a `CAMetalLayer` that remains alive for the lifetime of `GpuState`.
+    /// - `layer` must be a valid, non-null pointer to an initialized `CAMetalLayer`.
+    /// - That `CAMetalLayer` must remain alive for the entire lifetime of the returned [`GpuState`].
+    /// - Must be called on the macOS main thread.
     #[cfg(target_os = "macos")]
     pub unsafe fn from_metal_layer(
         layer: *mut c_void,
@@ -547,6 +634,8 @@ impl GpuState {
     ) -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
 
+        // SAFETY: Caller guarantees `layer` is a valid `CAMetalLayer` that outlives `GpuState`
+        // (and therefore the returned `'static` surface) on the main thread.
         let surface = unsafe {
             instance
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
@@ -590,6 +679,7 @@ impl GpuState {
         }
     }
 
+    /// Block until all submitted GPU work on this device completes (used during orderly shutdown).
     pub fn wait_idle(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
@@ -598,6 +688,7 @@ impl GpuState {
         self.scale_factor
     }
 
+    /// Current surface viewport size `(width, height)` in logical points.
     pub fn logical_size(&self) -> (f32, f32) {
         (
             self.config.width as f32 / self.scale_factor,
@@ -605,7 +696,8 @@ impl GpuState {
         )
     }
 
-    /// Reconfigure the surface if physical dimensions changed; returns `true` when reconfigured.
+    /// Reconfigure the surface if physical dimensions `(phys_w, phys_h)` changed; returns `true`
+    /// when reconfigured. Ignores zero dimensions and clamps `scale_factor >= 1.0`.
     pub fn resize(&mut self, phys_w: u32, phys_h: u32, scale_factor: f32) -> bool {
         self.scale_factor = scale_factor.max(1.0);
         if phys_w == 0 || phys_h == 0 {
@@ -620,10 +712,12 @@ impl GpuState {
         true
     }
 
+    /// Evict cached GPU waveform buffers for assets where `keep` returns `false`.
     pub fn retain_waveform_assets(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
         self.ui.retain_waveform_assets(keep);
     }
 
+    /// Upload an asset's mono PCM and precomputed [`MipPyramid`] onto the GPU ahead of rendering.
     pub fn stage_waveform_asset(
         &mut self,
         asset_id: AudioAssetId,
@@ -634,8 +728,11 @@ impl GpuState {
             .stage_waveform_asset(&self.device, asset_id, data, peaks);
     }
 
-    /// Render one UI frame. When `sync_with_transaction` is true (during live resize on macOS),
-    /// synchronizes Metal presentation with AppKit's active CoreAnimation transaction for this frame only.
+    /// Render one UI frame to the live `CAMetalLayer` surface.
+    ///
+    /// When `sync_with_transaction` is `true` (macOS live resize), temporarily enables
+    /// `CAMetalLayer.presentsWithTransaction` around acquire/present so Metal presentation commits
+    /// atomically with AppKit's active `CATransaction` without stretching or jitter.
     pub fn render<S>(
         &mut self,
         root: &mut impl Element<S>,
@@ -696,7 +793,9 @@ impl GpuState {
     }
 }
 
-/// Render a single UI frame headlessly to an offscreen `Rgba8UnormSrgb` texture and write a PNG file.
+/// Render one UI frame headlessly at `(logical_w, logical_h)` logical points times `scale`
+/// (`>= 1.0`) into an offscreen `Rgba8UnormSrgb` texture and write an RGBA PNG via
+/// [`crate::png::write_rgba_png`].
 pub fn render_offscreen_png<S>(
     root: &mut impl Element<S>,
     logical_w: u32,
@@ -798,7 +897,8 @@ pub fn render_offscreen_png<S>(
 }
 
 fn set_macos_present_with_transaction(surface: &wgpu::Surface<'_>, enabled: bool) {
-    // SAFETY: Toggled strictly on the main thread around a single resize frame's acquire/present.
+    // SAFETY: Called strictly on the macOS main thread around a single resize frame's
+    // acquire/present; the HAL surface guard is dropped before `surface` is reused or dropped.
     if let Some(hal_surface) = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() } {
         hal_surface
             .render_layer()

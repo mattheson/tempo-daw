@@ -1,3 +1,5 @@
+//! Audio clip hit-testing, drag/trim/Alt-duplicate editing, OKLab-tinted rendering, and import overlays.
+
 use std::sync::Arc;
 
 use tempo_core::{
@@ -34,6 +36,7 @@ fn clip_trim_right_id(clip_id: ClipId) -> ElementId {
     ElementId::new(("clip_trim_right", clip_id))
 }
 
+/// Strip a trailing audio file extension (case-insensitive) for compact clip labels.
 pub(crate) fn display_clip_name(name: &str) -> &str {
     let bytes = name.as_bytes();
     for ext in [".wav", ".mp3", ".flac", ".ogg", ".aif", ".aiff"] {
@@ -48,7 +51,9 @@ pub(crate) fn display_clip_name(name: &str) -> &str {
     name
 }
 
-/// Compute screen-space clip bounds if the clip overlaps the visible timeline rect.
+/// Compute logical-point bounds for `clip` if it overlaps the visible timeline `bounds`.
+///
+/// Clamps rendered width to at least `2.0` pt so heavily zoomed-out clips stay visible and selectable.
 pub(crate) fn visible_clip_rect(
     clip: &AudioClip,
     track_idx: usize,
@@ -68,7 +73,7 @@ pub(crate) fn visible_clip_rect(
     }
 }
 
-/// Register clip hitboxes and interaction handlers (body cursor placement, header move/Alt-dup, edge trims).
+/// Register clip hitboxes and handlers in paint order: body I-beam placement, header move/Alt-dup, then trim handles.
 pub(crate) fn prepaint_clip(
     cid: ClipId,
     rect: Rect,
@@ -76,6 +81,7 @@ pub(crate) fn prepaint_clip(
     track_height: f32,
     cx: &mut PrepaintCx<AppState>,
 ) {
+    // Collapse the whole clip into a draggable header when tracks are shorter than `COMPACT_TRACK_HEIGHT`.
     let header_h = if track_height >= COMPACT_TRACK_HEIGHT {
         CLIP_HEADER_H.min(rect.h)
     } else {
@@ -103,7 +109,8 @@ pub(crate) fn prepaint_clip(
         cx,
     );
     if rect.w >= 6.0 {
-        // Adaptive handle width keeps narrow clips trimmable without forcing zoom-in.
+        // Register trim handles last so reverse paint-order hit-testing gives edge trims priority;
+        // scale width down on narrow clips so the middle stays grabbable without zooming in.
         let handle_w = (rect.w * 0.25).min(MAX_TRIM_HANDLE_W).max(2.0);
         register_clip_drag_handle(
             clip_trim_left_id(cid),
@@ -262,7 +269,7 @@ fn register_clip_drag_handle(
     });
 }
 
-/// Shared read-only context passed when painting clips in a timeline frame.
+/// Shared read-only per-frame context passed when painting clips and import overlays.
 pub(crate) struct ClipPaintCx<'a> {
     pub project: &'a Project,
     pub assets: &'a AssetStore,
@@ -272,7 +279,7 @@ pub(crate) struct ClipPaintCx<'a> {
     pub outer_clip: ClipRect,
 }
 
-/// Paint one clip using the OKLab tint recipe, subtle 16px header strip, waveform, and hover trim edges.
+/// Paint one clip with OKLab-mixed track tinting, optional `16` pt header strip, waveform, and hover trim edges.
 pub(crate) fn paint_clip(
     item: &AudioClip,
     track: &Track,
@@ -284,6 +291,8 @@ pub(crate) fn paint_clip(
     let cid = item.id;
     let audible = track.is_audible(ctx.any_solo);
     let is_drag_target = ctx.active_drag_clip == Some(cid);
+    // After Alt-duplicate promotes the drag to a newly created clip, the original clip's ElementId
+    // still holds pointer capture; suppress its active highlight so only the moving clone lights up.
     let suppress_orig_active = ctx.active_drag_clip.is_some() && !is_drag_target;
     let header_hot = cx.is_hovered(clip_header_id(cid))
         || (!suppress_orig_active && cx.is_active(clip_header_id(cid)))
@@ -421,6 +430,7 @@ fn paint_clip_header(
         return;
     }
 
+    // Overshoot bottom height by 4 pt inside `header_clip_inner` so only the top two corners round.
     cx.rounded_rect_clipped(
         rect.x + 1.5,
         rect.y + 1.0,
@@ -509,10 +519,11 @@ fn paint_clip_waveform(
     );
 }
 
-/// Paint an in-flight audio import overlay:
-/// - `Loading`: thick track-colored insertion beacon + filename pill with animated progress bar
-/// - `GhostClip`: translucent real-length clip preview with live GPU waveform
-/// - `Failed`: red insertion beacon + compact error badge (fades out cleanly after drop)
+/// Paint an in-flight audio [`ImportOverlay`] onto the timeline.
+///
+/// Renders [`ImportVisual::Loading`] as a track-colored beacon and progress pill,
+/// [`ImportVisual::GhostClip`] as a translucent real-length waveform preview, and
+/// [`ImportVisual::Failed`] as a red beacon and fading error badge.
 pub(crate) fn paint_import_overlay(
     overlay: &ImportOverlay<'_>,
     bounds: Rect,
@@ -705,12 +716,13 @@ pub(crate) fn paint_import_overlay(
     }
 }
 
-/// Compute `(pill_w, text_max_w)` for the inline error badge (`19px` left chrome + `8px` right pad).
+/// Compute `(pill_w, text_max_w)` in logical points for the error badge (`19` pt left chrome + `8` pt right pad).
 fn error_badge_widths(text_w: f32) -> (f32, f32) {
     let pill_w = (text_w + 30.0).clamp(112.0, 224.0);
     (pill_w, pill_w - 27.0)
 }
 
+/// Place a beacon pill to the right of `anchor_x`, flipping left if it would clip past `bounds.right()`.
 fn place_beacon_pill_x(anchor_x: f32, pill_w: f32, bounds: Rect) -> f32 {
     let gap = 6.0;
     if anchor_x + gap + pill_w <= bounds.right() - 4.0 {

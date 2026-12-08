@@ -1,3 +1,5 @@
+//! Top beat/bar ruler canvas with playhead scrubbing, draggable loop brace, and insert-marker notch.
+
 use tempo_core::{Command, MIN_CLIP_LENGTH, Project, Tick};
 
 use crate::app::{AppState, LoopDrag, LoopDragKind, SessionKind};
@@ -30,7 +32,7 @@ fn loop_right_id() -> ElementId {
     ElementId::new("arrangement_loop_right")
 }
 
-/// Top 28px beat/bar ruler with thin top loop brace, playhead flag, and insert-marker notch.
+/// Build the interactive beat/bar ruler [`Element`] (playhead scrub, pan/zoom, loop brace, and cursor flags).
 pub(crate) fn ruler_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a {
     let project = app.project();
     let vp = &app.viewport;
@@ -161,6 +163,8 @@ fn prepaint_loop_brace(
         cx,
     );
 
+    // Register edge handles after the body so reverse paint-order hit-testing gives edge resize
+    // priority, scaling handle width down on narrow loops to keep the body draggable.
     let handle_w = (lw * 0.25).min(LOOP_HANDLE_HIT_W).max(4.0);
     register_loop_handle(
         loop_left_id(),
@@ -194,7 +198,7 @@ fn paint_ruler_grid(bounds: Rect, vp: &Viewport, cx: &mut PaintCx) {
     let (vis_start, vis_end) = vp.visible_beats(bounds.w);
     let grid = GridLevels::for_zoom(vp.px_per_beat);
 
-    // 5px beat ticks along the bottom edge (skip bar lines drawn below).
+    // Skip major bar lines so beat ticks don't alpha-stack over bar dividers.
     if let Some((beat_step, alpha)) = grid.beat_step {
         let col = Theme::line2().with_alpha(Theme::line2().a * alpha);
         for_each_grid_line(vis_start, vis_end, beat_step, Some(grid.major_step), |_, beat| {
@@ -203,7 +207,6 @@ fn paint_ruler_grid(bounds: Rect, vp: &Viewport, cx: &mut PaintCx) {
         });
     }
 
-    // Full-height bar dividers + 1-indexed mono bar numbers.
     for_each_grid_line(vis_start, vis_end, grid.major_step, None, |i, beat| {
         let x = snap_px(vp.beat_to_x(beat, bounds.x), scale);
         cx.rect(x, bounds.y, px1, bounds.h, Theme::line3());
@@ -252,7 +255,6 @@ fn paint_loop_brace(bounds: Rect, project: &Project, vp: &Viewport, cx: &mut Pai
         bar_color
     };
 
-    // Thin 4px strip flush with the top edge of the ruler + 11px end hooks.
     cx.rect(lx0, bounds.y, lw, LOOP_STRIP_H, bar_color);
     cx.fill_rounded_rect(lx0, bounds.y, LOOP_HOOK_W, LOOP_HOOK_H, 1.0, left_color);
     cx.fill_rounded_rect(
@@ -274,7 +276,6 @@ fn paint_ruler_cursors(
 ) {
     let scale = cx.scale_factor;
 
-    // Stationary insert-marker downward notch (7x5px) at the bottom of the ruler.
     if insert_marker != playhead {
         let marker_x = snap_px(vp.beat_to_x(insert_marker.to_beats(), bounds.x), scale);
         cx.triangle(
@@ -287,7 +288,7 @@ fn paint_ruler_cursors(
         );
     }
 
-    // Playhead pentagon flag (11x13px): rectangular top + downward triangular point.
+    // Overlap the rectangular cap and downward triangle by 0.5 pt to prevent seam cracks on fractional scales.
     let playhead_x = snap_px(vp.beat_to_x(playhead.to_beats(), bounds.x), scale);
     let flag_x = playhead_x - 4.75;
     let flag_top = bounds.bottom() - 13.0;

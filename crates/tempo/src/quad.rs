@@ -1,3 +1,6 @@
+//! Instanced SDF quad renderer (`shaders/quad.wgsl`) plus shared linear-RGBA [`Color`]
+//! (with OKLab perceptual mixing) and logical-point [`ClipRect`] primitives.
+
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
@@ -6,7 +9,7 @@ use crate::gpu::{InstanceBuffer, create_ui_pipeline};
 
 const QUAD_SHADER_SRC: &str = include_str!("shaders/quad.wgsl");
 
-/// RGBA color stored in linear light space (ready for `*Srgb` render targets).
+/// RGBA color stored in linear light space (nominal `[0.0, 1.0]`, ready for `*Srgb` render targets).
 #[derive(Clone, Copy, Debug)]
 pub struct Color {
     pub r: f32,
@@ -37,7 +40,7 @@ impl Color {
         a: 1.0,
     };
 
-    /// Convert standard 8-bit sRGB color + linear alpha into linear RGBA.
+    /// Convert an 8-bit sRGB color (`0..=255`) and linear alpha (`0.0..=1.0`) into linear RGBA.
     pub fn srgb(r: u8, g: u8, b: u8, a: f32) -> Self {
         Self {
             r: srgb_to_linear(r as f32 / 255.0),
@@ -51,7 +54,8 @@ impl Color {
         Self { a, ..self }
     }
 
-    /// Perceptually uniform mix between `self` (`t = 0.0`) and `other` (`t = 1.0`) in OKLab.
+    /// Perceptually uniform mix between `self` (`t = 0.0`) and `other` (`t = 1.0`) in OKLab,
+    /// with linear alpha interpolation (`t` clamped to `[0.0, 1.0]`).
     pub fn mix_oklab(self, other: Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
         let (l0, a0, b0) = linear_srgb_to_oklab(self.r, self.g, self.b);
@@ -73,6 +77,7 @@ impl Color {
     }
 }
 
+// IEC 61966-2-1 sRGB EOTF (sRGB -> linear light).
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
@@ -81,6 +86,7 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
+// Ottosson OKLab forward transform; clamp LMS cone responses >= 0 before cube root.
 fn linear_srgb_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).max(0.0).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).max(0.0).cbrt();
@@ -92,6 +98,7 @@ fn linear_srgb_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     )
 }
 
+// Inverse OKLab transform, clamping out-of-gamut excursions back into linear sRGB `[0.0, 1.0]`.
 fn oklab_to_linear_srgb(l_in: f32, a: f32, b: f32) -> (f32, f32, f32) {
     let l_ = l_in + 0.396_337_78 * a + 0.215_803_76 * b;
     let m_ = l_in - 0.105_561_346 * a - 0.063_854_17 * b;
@@ -106,7 +113,8 @@ fn oklab_to_linear_srgb(l_in: f32, a: f32, b: f32) -> (f32, f32, f32) {
     )
 }
 
-/// Axis-aligned clip rectangle in logical pixels: `(min_x, min_y, max_x, max_y)`.
+/// Axis-aligned clip rectangle in logical points (top-left origin, Y-down):
+/// `(min_x, min_y, max_x, max_y)`.
 #[derive(Clone, Copy, Debug)]
 pub struct ClipRect {
     pub min_x: f32,
@@ -116,6 +124,7 @@ pub struct ClipRect {
 }
 
 impl ClipRect {
+    /// Sentinel bounds (`±1e9` logical points) representing an unclipped region.
     pub const UNCLIPPED: Self = Self {
         min_x: -1.0e9,
         min_y: -1.0e9,
@@ -123,6 +132,7 @@ impl ClipRect {
         max_y: 1.0e9,
     };
 
+    /// Construct a clip rectangle from top-left `(x, y)` and size `(w, h)` in logical points.
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self {
             min_x: x,
@@ -150,7 +160,7 @@ impl ClipRect {
     }
 }
 
-/// Orientation for directional triangle SDF primitives (`shape_kind = 1`).
+/// Orientation for directional triangle SDF primitives (`style.z = 1.0`, encoded in `style.w`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     Right = 0,
@@ -163,13 +173,22 @@ pub enum Direction {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct QuadInstance {
+    /// `[x, y, width, height]` in logical points, top-left origin.
     pub bounds: [f32; 4],
+    /// Linear RGBA fill color.
     pub fill_color: [f32; 4],
+    /// Linear RGBA inner border color.
     pub border_color: [f32; 4],
+    /// `[min_x, min_y, max_x, max_y]` clip rectangle in logical points.
     pub clip_rect: [f32; 4],
+    /// `[corner_radius, border_width, shape_kind, shape_param]` (`corner_radius` and
+    /// `border_width` in logical points; `shape_kind = 0.0` rect, `1.0` triangle with
+    /// [`Direction`] discriminant in `shape_param`).
     pub style: [f32; 4],
 }
 
+/// Instanced SDF quad render pipeline bound to `@group(0)` ([`crate::gpu::FrameUniforms`] +
+/// [`QuadInstance`] storage buffer).
 pub struct QuadPipeline {
     pipeline: wgpu::RenderPipeline,
     instances: InstanceBuffer<QuadInstance>,

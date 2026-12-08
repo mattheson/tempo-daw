@@ -1,3 +1,5 @@
+//! Top transport bar (doubling as the unified macOS title bar) and shared stereo level meters.
+
 use tempo_core::Command;
 
 use crate::app::{AppAction, AppState, BounceStatus, MeterBallistics, SessionKind};
@@ -8,13 +10,14 @@ use crate::ui::{
     text,
 };
 
+/// Height of the top transport bar in logical points.
 pub const TRANSPORT_BAR_HEIGHT: f32 = 44.0;
 
 const METER_MIN_DB: f32 = -60.0;
 const METER_HOT_NORM: f32 = 0.84;
 const METER_RED_NORM: f32 = 0.98;
 
-/// Map a linear amplitude to `0.0..=1.0` on a `-60 dBFS .. 0 dBFS` meter scale.
+/// Map a linear amplitude to `0.0..=1.0` on a `-60 dBFS .. 0 dBFS` meter scale via [`tempo_core::linear_to_meter_norm`].
 #[inline]
 pub fn linear_to_meter_norm(linear: f32) -> f32 {
     tempo_core::linear_to_meter_norm(linear, METER_MIN_DB)
@@ -40,7 +43,7 @@ fn meter_zones(alpha: f32) -> [(f32, f32, Color); 3] {
     ]
 }
 
-/// Paint one meter fill split across monochrome (<0.84), amber (0.84..0.98), and red (>=0.98) zones.
+/// Paint one meter fill split across monochrome (`< 0.84`), amber (`0.84..0.98`), and red (`>= 0.98`) zones.
 fn paint_meter_bar(cx: &mut PaintCx, bar: Rect, vertical: bool, level: f32, alpha: f32) {
     if level <= 0.0 {
         return;
@@ -65,7 +68,7 @@ fn paint_meter_bar(cx: &mut PaintCx, bar: Rect, vertical: bool, level: f32, alph
     }
 }
 
-/// Paint a monochrome stereo meter (peak ghost + solid RMS + 1px hold line + optional clip cap).
+/// Paint a stereo meter (vertical L|R or horizontal L/R) with peak ghost, solid RMS, `1` pt hold line, and optional horizontal clip latch.
 fn paint_stereo_meter(
     cx: &mut PaintCx,
     bounds: Rect,
@@ -117,7 +120,7 @@ fn paint_stereo_meter(
     }
 }
 
-/// Paint a compact monochrome vertical stereo meter (used on track headers).
+/// Paint a compact vertical stereo meter in `bounds` (logical points) without a clip latch.
 pub fn paint_stereo_meter_vertical(cx: &mut PaintCx, bounds: Rect, meter: MeterBallistics) {
     paint_stereo_meter(cx, bounds, meter, true, false);
 }
@@ -394,7 +397,7 @@ fn build_right_zone<'a>(
         )
 }
 
-/// Top 3-zone transport bar doubling as the unified macOS title bar.
+/// Build the 3-zone top transport bar (traffic-light spacer, centered transport/LCD/loop cluster, right master meter + export) doubling as the unified macOS title bar.
 pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     let playing = app.is_playing();
     let project = app.project();

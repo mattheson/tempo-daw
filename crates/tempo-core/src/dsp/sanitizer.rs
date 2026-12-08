@@ -1,12 +1,16 @@
-/// Generous internal mixing headroom ceiling (`+60 dBFS`) preventing extreme corrupt floats
+//! Fault-hygiene sample sanitizers for `NaN`/`Inf` guarding, subnormal flushing, and headroom clamping.
+
+/// Generous internal mixing headroom ceiling (`1000.0`, `+60 dBFS`) preventing corrupt floats
 /// from overflowing `f32` into `Inf`/`NaN` during summing, panning, or RMS squaring.
 pub const INTERNAL_SAMPLE_CEILING: f32 = 1000.0;
 
-/// Subnormal flush threshold (`-480 dBFS`), inaudible and bit-transparent for all real audio.
+/// Subnormal flush threshold (`1e-24`, `-480 dBFS`), inaudible and bit-transparent for real audio.
 const SUBNORMAL_FLOOR: f32 = 1e-24;
 
-/// Replace non-finite values and subnormals with `0.0`, and clamp extreme values to
-/// `±INTERNAL_SAMPLE_CEILING` without clipping normal `> 0 dBFS` mixing headroom.
+/// Sanitize one internal mixing sample while preserving `> 0 dBFS` track headroom.
+///
+/// Replaces non-finite values and subnormals (`|s| < 1e-24`) with `0.0`, and clamps extreme
+/// magnitudes to `±`[`INTERNAL_SAMPLE_CEILING`].
 #[inline]
 pub fn sanitize_internal_sample(s: f32) -> f32 {
     if !s.is_finite() || s.abs() < SUBNORMAL_FLOOR {
@@ -18,17 +22,18 @@ pub fn sanitize_internal_sample(s: f32) -> f32 {
     }
 }
 
-/// Per-track / pre-bus fault-hygiene pass: removes `NaN`/`Inf`, flushes subnormals, and clamps
-/// extreme corrupt values at `±INTERNAL_SAMPLE_CEILING` while preserving track headroom.
+/// Per-track / pre-bus fault-hygiene pass applying [`sanitize_internal_sample`] in place.
 pub fn sanitize_track_slice(samples: &mut [f32]) {
     for s in samples.iter_mut() {
         *s = sanitize_internal_sample(*s);
     }
 }
 
-/// Master output fault-hygiene pass: NaN/Inf guard, subnormal flush, and `±1.0` safety ceiling.
-/// Stateless and bit-transparent for all finite samples within `[-1.0, 1.0]`.
-/// Returns `true` if any sample exceeded `±1.0` and was clamped.
+/// Master output fault-hygiene pass guarding `NaN`/`Inf`, flushing subnormals, and clamping to
+/// `[-1.0, 1.0]`.
+///
+/// Stateless and bit-transparent for all finite samples within `[-1.0, 1.0]` above the subnormal
+/// floor. Returns `true` if any sample exceeded `±1.0` and was clamped.
 pub fn sanitize_slice(samples: &mut [f32]) -> bool {
     let mut clipped = false;
 

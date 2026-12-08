@@ -1,3 +1,34 @@
+//! Native macOS AppKit + CoreAnimation (`CAMetalLayer`) window shell.
+//!
+//! # Responsibility & Boundaries
+//! Owns `NSApplication` startup, menu-bar wiring, the borderless-titlebar dark `NSWindow`,
+//! `CAMetalLayer` backing, `CADisplayLink` frame pacing, and Finder drag-and-drop plumbing.
+//! Translates AppKit events into [`controller::Controller`] calls and intentionally knows nothing
+//! about audio DSP or arrangement layout.
+//!
+//! # Thread Contract
+//! **Main thread only.** All AppKit (`NSApplication`, `NSWindow`, `NSView`), CoreAnimation
+//! (`CAMetalLayer`, `CADisplayLink`), and [`GpuState`] interactions run on the macOS main thread,
+//! enforced by `MainThreadMarker` and `MainThreadOnly`. Background worker completions marshal back
+//! onto the main thread via GCD (`DispatchQueue::main`) in [`controller`].
+//!
+//! # Frame & Resize Lifecycle
+//! ```text
+//! Steady playback / UI interaction:
+//!   CADisplayLink (onDisplayLink:) ─▶ Controller::render_frame(false) ─▶ async Metal present
+//!
+//! Live window resize:
+//!   NSWindow resize ─▶ TempoView::setFrameSize: ─▶ update_drawable_size (CATransaction)
+//!                   ─▶ CALayerDelegate::displayLayer: ─▶ Controller::render_frame(true)
+//!                                                       └─ presentsWithTransaction = true
+//!
+//! Finder file drop:
+//!   NSDraggingDestination (draggingEntered/Updated/performDragOperation) ─▶ Controller
+//! ```
+//!
+//! # Key Entrypoints
+//! [`run`], [`controller::Controller`], [`view::TempoView`].
+
 mod controller;
 mod view;
 
@@ -25,26 +56,31 @@ use crate::gpu::GpuState;
 use controller::{Controller, register_main_controller};
 use view::TempoView;
 
+// Initial and minimum window dimensions in AppKit logical points.
 const INITIAL_WINDOW_W: f64 = 1280.0;
 const INITIAL_WINDOW_H: f64 = 760.0;
 const MIN_WINDOW_W: f64 = 720.0;
 const MIN_WINDOW_H: f64 = 420.0;
 
+/// Create a responder-chain `NSMenuItem` targeting `action` (must be a valid 1-arg AppKit selector).
 fn menu_item(
     mtm: MainThreadMarker,
     title: &NSString,
     action: Sel,
     key: &NSString,
 ) -> Retained<NSMenuItem> {
+    // SAFETY: `mtm` proves main-thread execution; all callers pass standard single-argument
+    // AppKit responder-chain action selectors (`hide:`, `terminate:`, `performMiniaturize:`,
+    // `performZoom:`, `performClose:`).
     unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(action), key)
     }
 }
 
+/// Install the native macOS menu bar (`Tempo` and `Window`) so standard system shortcuts work.
 fn setup_menu_bar(mtm: MainThreadMarker, app: &NSApplication) {
     let menubar = NSMenu::new(mtm);
 
-    // Application menu (Quit, Hide).
     let app_menu_item = NSMenuItem::new(mtm);
     let app_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Tempo"));
     app_menu.addItem(&menu_item(
@@ -63,7 +99,6 @@ fn setup_menu_bar(mtm: MainThreadMarker, app: &NSApplication) {
     app_menu_item.setSubmenu(Some(&app_menu));
     menubar.addItem(&app_menu_item);
 
-    // Window menu (Minimize, Zoom, Close).
     let window_menu_item = NSMenuItem::new(mtm);
     let window_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Window"));
     window_menu.addItem(&menu_item(
@@ -92,6 +127,10 @@ fn setup_menu_bar(mtm: MainThreadMarker, app: &NSApplication) {
     app.setWindowsMenu(Some(&window_menu));
 }
 
+/// Initialize the macOS AppKit shell, create the Metal-backed main window, and run the event loop.
+///
+/// **Main thread only:** panics if called from a non-main thread. Blocks until the application
+/// terminates, then detaches AppKit delegates before tearing down the view and GPU state.
 pub fn run() {
     let mtm = MainThreadMarker::new().expect("macOS UI must start on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -107,6 +146,8 @@ pub fn run() {
         | NSWindowStyleMask::Miniaturizable
         | NSWindowStyleMask::Resizable
         | NSWindowStyleMask::FullSizeContentView;
+    // SAFETY: `mtm` proves main-thread execution; `setReleasedWhenClosed(false)` disables
+    // AppKit's extra release on close so Rust's `Retained<NSWindow>` owns the sole release.
     let window = unsafe {
         let win = NSWindow::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -115,7 +156,6 @@ pub fn run() {
             NSBackingStoreType::Buffered,
             false,
         );
-        // Rust owns `Retained<NSWindow>`; disable AppKit's extra release on close.
         win.setReleasedWhenClosed(false);
         win
     };
@@ -124,6 +164,8 @@ pub fn run() {
     window.setTitlebarAppearsTransparent(true);
     window.setMinSize(NSSize::new(MIN_WINDOW_W, MIN_WINDOW_H));
     window.setAcceptsMouseMovedEvents(true);
+    // SAFETY: `NSAppearanceNameDarkAqua` is an immutable AppKit extern static `NSString` valid for
+    // the lifetime of the process.
     if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
         window.setAppearance(Some(&dark));
     }
@@ -147,6 +189,8 @@ pub fn run() {
     let bg_cg = CGColor::new_srgb(11.0 / 255.0, 12.0 / 255.0, 14.0 / 255.0, 1.0);
     metal_layer.setBackgroundColor(Some(&bg_cg));
 
+    // SAFETY: Running on the main thread (`mtm`), and `metal_layer` is declared before
+    // `controller` (and also retained by `view`), so `metal_layer` strictly outlives `GpuState`.
     let gpu = unsafe {
         GpuState::from_metal_layer(
             Retained::as_ptr(&metal_layer) as *mut c_void,
@@ -166,7 +210,12 @@ pub fn run() {
     window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
     app.setDelegate(Some(ProtocolObject::from_ref(&*view)));
 
+    // SAFETY: Running on the main thread (`mtm`), `TempoView` implements `onDisplayLink:` with
+    // `CADisplayLink`'s `(id) -> void` target-action signature, and `Controller::shutdown`
+    // invalidates the link before `view` is dropped.
     let display_link = unsafe { view.displayLinkWithTarget_selector(&view, sel!(onDisplayLink:)) };
+    // SAFETY: `NSRunLoopCommonModes` is an immutable Foundation extern static constant; adding to
+    // `mainRunLoop` ensures callbacks fire on the main thread including during modal live resize.
     unsafe {
         display_link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
     }
@@ -177,7 +226,7 @@ pub fn run() {
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
 
-    // Draw the initial frame immediately before entering the run loop.
+    // Draw the initial frame immediately before entering the run loop so the window never flashes blank.
     metal_layer.setNeedsDisplay();
     app.run();
 

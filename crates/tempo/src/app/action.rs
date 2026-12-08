@@ -1,11 +1,13 @@
+//! High-level user action vocabulary ([`AppAction`]) and exhaustive modal-session gating rules.
+
 use std::path::PathBuf;
 
 use tempo_core::Command;
 
 use crate::ui::Rect;
 
-/// High-level user actions routed through `AppState::perform` so modal session gating
-/// (`allowed_during_session`) is enforced exhaustively in one place.
+/// User-facing actions routed through [`super::AppState::perform`] so modal-session gating
+/// ([`Self::allowed_during_session`]) is enforced exhaustively in one place.
 #[derive(Clone, Debug)]
 pub enum AppAction {
     // --- Transport & viewport navigation (allowed even mid-drag) ---
@@ -13,6 +15,7 @@ pub enum AppAction {
     ContinueFromPause,
     ReturnToZero,
     ClearMasterMeterClip,
+    /// Zoom around `cursor_x` (window-space logical px) relative to `timeline_x` by `factor > 0.0`.
     ZoomAt {
         cursor_x: f32,
         timeline_x: f32,
@@ -32,6 +35,8 @@ pub enum AppAction {
     StartBounce,
     ScrollTempo(f64),
     ApplyCommand(Command),
+    /// Import an audio file at `cursor` within `timeline_bounds` (window-space logical px), or on
+    /// track 0 at the playhead when `cursor` is `None`.
     ImportAudio {
         path: PathBuf,
         cursor: Option<(f32, f32)>,

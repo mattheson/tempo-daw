@@ -1,13 +1,18 @@
+//! Typed project mutation commands ([`Command`]) and [`Project::apply`] execution.
+
 use super::project::{
     AssetStore, AudioAssetId, AudioClip, ClipId, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH, Project,
     TrackId,
 };
 use super::time::Tick;
 
-/// Immutable drag-origin anchor used by left-edge trim so repeated drag frames never drift.
+/// Immutable drag-origin anchor used by [`Command::TrimClipLeft`] so repeated drag frames never
+/// accumulate rounding drift.
 #[derive(Clone, Copy, Debug)]
 pub struct TrimAnchor {
+    /// Clip start [`Tick`] when the drag began.
     pub start: Tick,
+    /// Clip `source_offset_samples` in asset native frames when the drag began.
     pub source_offset_samples: u64,
 }
 
@@ -16,17 +21,22 @@ pub struct TrimAnchor {
 pub enum Command {
     ToggleTrackMute(TrackId),
     ToggleTrackSolo(TrackId),
+    /// Set a track's linear amplitude gain (clamped to `0.0..=1.0`; non-finite values are a no-op).
     SetTrackGain {
         track_id: TrackId,
         gain: f32,
     },
+    /// Set project tempo in BPM (clamped to `20.0..=400.0`; non-finite values are a no-op).
     SetTempo(f64),
     ToggleLoop,
+    /// Set the half-open `[start, end)` loop range (`start >= Tick::ZERO`,
+    /// `end >= start + MIN_CLIP_LENGTH`); `enabled: None` preserves the current toggle state.
     SetLoopRegion {
         start: Tick,
         end: Tick,
         enabled: Option<bool>,
     },
+    /// Insert an asset-backed clip and immediately punch out overlapping clips on `track_id`.
     AddAudioClip {
         track_id: TrackId,
         name: String,
@@ -34,16 +44,23 @@ pub enum Command {
         start: Tick,
         length: Tick,
     },
+    /// Move a clip to `track_id` and `start` (clamped to `>= Tick::ZERO`).
+    ///
+    /// Does not resolve overlaps until [`Command::ResolveClipOverlaps`] is applied.
     MoveClip {
         clip_id: ClipId,
         track_id: TrackId,
         start: Tick,
     },
+    /// Move a clip's left edge to `new_start`, advancing `source_offset_samples` in asset native
+    /// frames while clamping to sample `0`, asset EOF, and minimum clip length.
     TrimClipLeft {
         clip_id: ClipId,
         new_start: Tick,
         anchor: Option<TrimAnchor>,
     },
+    /// Resize a clip's right edge to `new_length`, clamping to [`MIN_CLIP_LENGTH`] and remaining
+    /// asset frames when asset-backed.
     TrimClipRight {
         clip_id: ClipId,
         new_length: Tick,
@@ -53,6 +70,8 @@ pub enum Command {
         track_id: TrackId,
         start: Tick,
     },
+    /// Split `clip_id` at `split_at` into `[start, split_at)` (keeping `clip_id`) and
+    /// `[split_at, end)` (new [`ClipId`]); no-op if either half is shorter than [`MIN_CLIP_LENGTH`].
     SplitClip {
         clip_id: ClipId,
         split_at: Tick,
@@ -62,7 +81,8 @@ pub enum Command {
     DeleteClip(ClipId),
 }
 
-/// Optional result returned when applying a `Command`.
+/// Result returned by [`Project::apply`], allowing callers to skip redundant undo entries and
+/// audio snapshot swaps on [`CommandOutcome::NoOp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
     Applied,
@@ -76,8 +96,11 @@ fn asset_info(assets: &AssetStore, asset_id: Option<AudioAssetId>) -> Option<(u3
         .map(|a| (a.sample_rate, a.frame_count() as u64))
 }
 
-/// Advance a clip's `source_offset_samples` across `[from, to]` in its asset's native sample rate,
-/// clamping to `[0, eof]`.
+/// Advance a clip's `source_offset_samples` across `[from, to]` in its asset's native sample rate
+/// (falling back to [`DEFAULT_SAMPLE_RATE`]), clamping to `[0, eof]`.
+///
+/// Uses [`super::time::TempoMap::samples_between_ticks`] so repeated splits and trims telescope
+/// without cumulative rounding drift.
 fn shifted_source_offset(
     tempo: &super::time::TempoMap,
     assets: &AssetStore,
@@ -98,6 +121,11 @@ impl Project {
         asset_info(assets, self.clip(clip_id)?.asset_id)
     }
 
+    /// Execute a [`Command`] against the project using `assets` for native sample rate and EOF
+    /// bounds.
+    ///
+    /// Returns [`CommandOutcome::NoOp`] when the target does not exist, an input is non-finite,
+    /// or the clamped result leaves project state unchanged.
     pub fn apply(&mut self, cmd: Command, assets: &AssetStore) -> CommandOutcome {
         match cmd {
             Command::ToggleTrackMute(track_id) => {
@@ -357,9 +385,11 @@ impl Project {
         }
     }
 
-    /// Trim, split, or remove any other clips on the same track overlapping `winner_id`.
+    /// Trim, split, or remove any other clips on the same track overlapping `winner_id`'s
+    /// half-open `[start, end)` range.
+    ///
     /// Touching boundaries (`end == start`) are preserved; remainders shorter than
-    /// `MIN_CLIP_LENGTH` are dropped.
+    /// [`MIN_CLIP_LENGTH`] are dropped.
     fn resolve_clip_overlaps(&mut self, winner_id: ClipId, assets: &AssetStore) -> bool {
         let Some(winner) = self.clip(winner_id) else {
             return false;

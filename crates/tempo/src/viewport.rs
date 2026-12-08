@@ -1,15 +1,41 @@
-/// Camera mapping between musical time (beats) + track rows and timeline-local logical pixels.
+//! Timeline camera transforms, cursor-anchored zoom, and adaptive musical grid snapping.
+//!
+//! Pure geometry and grid math with no UI, AppKit, or audio dependencies.
+//!
+//! # Coordinate Spaces & Units
+//!
+//! - **Musical time**: quarter-note beats (`f64`, `>= 0.0`) and [`tempo_core::Tick`]
+//!   (`960_000` PPQN), grouped into 4/4 bars ([`Viewport::BEATS_PER_BAR`]).
+//! - **Timeline-local logical px** (`f32`, top-left origin, Y-down): `(0, 0)` is the top-left
+//!   corner of the scrollable timeline canvas (below the ruler, right of the track headers).
+//! - **Window-space logical px** (`f32`, top-left origin, Y-down): timeline-local offset by
+//!   `(timeline_origin_x, timeline_origin_y)`.
+//!
+//! # Thread Contract
+//!
+//! Main thread only.
+//!
+//! # Entrypoints
+//!
+//! - [`Viewport`]: scroll/zoom camera, hit-testing, and [`Viewport::snap_tick`].
+//! - [`GridLevels`]: adaptive bar/beat/subdivision cadence and monotonic [`GridLevels::snap_beats`].
+
+/// Camera mapping between musical time (beats) + track rows and logical pixel coordinates
+/// (top-left origin, Y-down).
 pub struct Viewport {
-    /// Leftmost visible beat at the left edge of the timeline canvas.
+    /// Leftmost visible musical beat at the left edge of the timeline canvas (`>= 0.0`).
     pub scroll_x_beats: f64,
-    /// Vertical scroll offset in logical pixels from the top of track 0.
+    /// Vertical scroll offset in logical px from the top of track 0 (`>= 0.0`).
     pub scroll_y_px: f32,
-    /// Horizontal zoom level in logical pixels per quarter-note beat.
+    /// Horizontal zoom in logical px per quarter-note beat, clamped to
+    /// `[MIN_PX_PER_BEAT, MAX_PX_PER_BEAT]`.
     pub px_per_beat: f32,
 
-    /// Layout metrics in logical pixels.
+    /// Track header column width in logical px.
     pub header_width: f32,
+    /// Top beat ruler height in logical px.
     pub ruler_height: f32,
+    /// Uniform track row height in logical px.
     pub track_height: f32,
 }
 
@@ -17,6 +43,7 @@ impl Viewport {
     pub const MIN_PX_PER_BEAT: f32 = 4.0;
     pub const MAX_PX_PER_BEAT: f32 = 480.0;
     pub const BEATS_PER_BAR: f64 = 4.0;
+    /// Extra scrollable slack below the final track row in logical px.
     const BOTTOM_OVERSCROLL_PX: f32 = 120.0;
 
     pub fn new() -> Self {
@@ -30,33 +57,34 @@ impl Viewport {
         }
     }
 
+    /// Reset scroll to `(0, 0)` and horizontal zoom to the default `48.0` logical px/beat.
     pub fn reset(&mut self) {
         self.scroll_x_beats = 0.0;
         self.scroll_y_px = 0.0;
         self.px_per_beat = 48.0;
     }
 
-    /// Horizontal offset (logical px) from the left edge of the timeline canvas.
+    /// Horizontal offset in logical px from the left edge of the timeline canvas.
     pub fn beat_to_local_x(&self, beat: f64) -> f32 {
         ((beat - self.scroll_x_beats) * self.px_per_beat as f64) as f32
     }
 
-    /// Screen-space logical X coordinate for a musical beat, given `origin_x`.
+    /// Window-space logical X coordinate for a musical beat, given `origin_x` (timeline left edge).
     pub fn beat_to_x(&self, beat: f64, origin_x: f32) -> f32 {
         origin_x + self.beat_to_local_x(beat)
     }
 
-    /// Convert a screen-space logical X coordinate into a musical beat, given `timeline_origin_x`.
+    /// Convert a window-space logical X coordinate into a musical beat, given `timeline_origin_x`.
     pub fn x_to_beat(&self, x: f32, timeline_origin_x: f32) -> f64 {
         self.scroll_x_beats + ((x - timeline_origin_x) as f64 / self.px_per_beat as f64)
     }
 
-    /// Vertical offset (logical px) of track `idx` from the top edge of the timeline canvas.
+    /// Vertical offset in logical px of track `idx` from the top edge of the timeline canvas.
     pub fn track_local_y(&self, idx: usize) -> f32 {
         idx as f32 * self.track_height - self.scroll_y_px
     }
 
-    /// Visible beat range `[start_beat, end_beat]` for a timeline of width `timeline_w`.
+    /// Visible beat range `[start_beat, end_beat]` for a timeline of logical width `timeline_w`.
     pub fn visible_beats(&self, timeline_w: f32) -> (f64, f64) {
         let start = self.scroll_x_beats.max(0.0);
         let end = start + (timeline_w.max(1.0) as f64 / self.px_per_beat as f64);
@@ -68,7 +96,7 @@ impl Viewport {
         (content_h - timeline_h.max(0.0)).max(0.0)
     }
 
-    /// Pan horizontally and vertically by deltas in logical pixels.
+    /// Pan horizontally and vertically by logical pixel deltas, ignoring non-finite inputs.
     pub fn pan(&mut self, dx_px: f32, dy_px: f32, num_tracks: usize, timeline_h: f32) {
         if dx_px.is_finite() {
             self.scroll_x_beats =
@@ -80,7 +108,7 @@ impl Viewport {
         }
     }
 
-    /// Pan horizontally without disturbing vertical scroll (used by the top beat ruler).
+    /// Pan horizontally by logical pixel delta `dx_px` without disturbing vertical scroll (ruler pan).
     pub fn pan_horizontal(&mut self, dx_px: f32) {
         if dx_px.is_finite() {
             self.scroll_x_beats =
@@ -88,14 +116,14 @@ impl Viewport {
         }
     }
 
-    /// Clamp vertical scroll after window resizes so tracks never float off-screen.
+    /// Clamp horizontal and vertical scroll after window resizes so tracks never float off-screen.
     pub fn clamp_scroll(&mut self, num_tracks: usize, timeline_h: f32) {
         let max_scroll_y = self.max_scroll_y(num_tracks, timeline_h);
         self.scroll_y_px = self.scroll_y_px.clamp(0.0, max_scroll_y);
         self.scroll_x_beats = self.scroll_x_beats.max(0.0);
     }
 
-    /// Map a timeline-space Y coordinate to a clamped track row index.
+    /// Map a window-space logical Y coordinate to a clamped track row index in `0..num_tracks`.
     pub fn track_row_at_y(&self, y: f32, timeline_origin_y: f32, num_tracks: usize) -> Option<usize> {
         if num_tracks == 0 {
             return None;
@@ -105,7 +133,8 @@ impl Viewport {
         Some(row)
     }
 
-    /// Map a timeline-space Y coordinate to a track row index only when strictly inside `[0, num_tracks)`.
+    /// Map a window-space logical Y coordinate to a track row index only when strictly inside
+    /// `[0, num_tracks)` (rejects ruler and bottom overscroll regions).
     pub fn strict_track_row_at_y(
         &self,
         y: f32,
@@ -123,7 +152,8 @@ impl Viewport {
         }
     }
 
-    /// Snap a musical beat to the active adaptive grid unless `bypass` is held.
+    /// Convert a musical beat (`>= 0.0`) to a [`tempo_core::Tick`], snapping to
+    /// [`GridLevels::snap_beats`] unless `bypass` is `true`.
     pub fn snap_tick(&self, beat: f64, bypass: bool) -> tempo_core::Tick {
         let raw = tempo_core::Tick::from_beats(beat.max(0.0));
         if bypass {
@@ -135,7 +165,8 @@ impl Viewport {
         }
     }
 
-    /// Zoom horizontally by `factor` while keeping the beat under `cursor_x` pinned.
+    /// Zoom horizontally by `factor` while keeping the beat under `cursor_x` (window-space logical
+    /// px) pinned. Ignores non-finite or non-positive factors.
     pub fn zoom_at(&mut self, cursor_x: f32, timeline_origin_x: f32, factor: f32) {
         if !factor.is_finite() || factor <= 0.0 || !cursor_x.is_finite() {
             return;
@@ -152,20 +183,22 @@ impl Viewport {
     }
 }
 
-/// Adaptive musical grid cadence chosen from the current horizontal zoom level.
+/// Adaptive musical grid cadence and fade opacities derived from horizontal zoom.
 pub struct GridLevels {
-    /// Major bar step in beats (4, 8, 16, ...).
+    /// Major bar step in beats (`4.0`, `8.0`, `16.0`, ...).
     pub major_step: f64,
-    /// Secondary beat step in beats (e.g. 1.0 = quarter note), plus smooth fade opacity [0..1].
+    /// Secondary beat (or half-major) step in beats paired with fade opacity in `[0.0, 1.0]`.
     pub beat_step: Option<(f64, f32)>,
-    /// Finest subdivision step in beats (e.g. 0.5 = 8th, 0.25 = 16th), plus smooth fade opacity [0..1].
+    /// Finest beat subdivision (`0.5`, `0.25`, or `0.125` beats) paired with fade opacity in
+    /// `[0.0, 1.0]`.
     pub sub_step: Option<(f64, f32)>,
 }
 
 impl GridLevels {
-    /// Minimum pixel spacing for a subdivision to become active for snapping (`alpha >= 0.25`).
+    /// Minimum logical px spacing for a subdivision to reach snap visibility (`alpha >= 0.25`).
     const SUB_ACTIVE_PX: f32 = 16.5;
 
+    /// Compute bar, beat, and subdivision grid levels for `px_per_beat` (clamped `>= MIN_PX_PER_BEAT`).
     pub fn for_zoom(px_per_beat: f32) -> Self {
         let px_per_beat = if px_per_beat.is_finite() {
             px_per_beat.max(Viewport::MIN_PX_PER_BEAT)
@@ -221,7 +254,7 @@ impl GridLevels {
         }
     }
 
-    /// Finest visible grid division in beats used for snapping clip moves and trims.
+    /// Finest grid division in beats with fade opacity `>= 0.25`, used for clip move/trim snapping.
     pub fn snap_beats(&self) -> f64 {
         if let Some((step, alpha)) = self.sub_step {
             if alpha >= 0.25 {
@@ -236,7 +269,7 @@ impl GridLevels {
         self.major_step
     }
 
-    /// Short musical label for the active snap resolution.
+    /// Short musical label (e.g. `"1/8"`, `"1 bar"`) for the active [`Self::snap_beats`] resolution.
     pub fn snap_label(&self) -> &'static str {
         let beats = self.snap_beats();
         if beats <= 0.13 {

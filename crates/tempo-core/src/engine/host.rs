@@ -1,3 +1,6 @@
+//! Control-thread audio host ([`AudioHost`]) owning the live [`cpal::Stream`], wait-free SPSC
+//! triple buffers, and DAC-timed playhead tracking.
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,7 +16,12 @@ use super::snapshot::ArrangementSnapshot;
 use super::telemetry::{Telemetry, TransportTelemetry};
 use super::triple_buffer::{TripleBufferRx, TripleBufferTx, triple_buffer};
 
-/// Control-thread handle owning the live `cpal::Stream` and wait-free SPSC triple buffers.
+/// Control-thread handle owning the live [`cpal::Stream`] and wait-free SPSC triple buffers.
+///
+/// # Thread Contract
+/// All methods on [`AudioHost`] run on the main / control thread. The underlying CPAL output
+/// callback runs on the CoreAudio RT thread (zero alloc / lock / drop) and exchanges state solely
+/// via wait-free SPSC triple buffers (`TripleBufferTx` / `TripleBufferRx`) and [`Telemetry`].
 pub struct AudioHost {
     // Field order matters: `_stream` drops first (stopping the audio callback and dropping
     // `AudioEngine`'s `TripleBuffer` endpoints), then the control-thread endpoints drop the rest.
@@ -29,6 +37,8 @@ pub struct AudioHost {
 }
 
 impl AudioHost {
+    /// Open the default audio output device (`F32` or `I16`), compile the initial
+    /// [`ArrangementSnapshot`], and start the realtime audio callback stream.
     pub fn start(project: &Project, assets: &AssetStore) -> Result<Self, String> {
         let host = cpal::default_host();
         let device = host
@@ -126,6 +136,7 @@ impl AudioHost {
         })
     }
 
+    /// Output device sample rate in Hz.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -138,6 +149,7 @@ impl AudioHost {
         &self.telemetry
     }
 
+    /// Start playback and bump `play_gen` so stale in-flight audible slices are ignored.
     pub fn play(&mut self) {
         if !self.transport_cmd.playing {
             self.transport_cmd.playing = true;
@@ -152,6 +164,8 @@ impl AudioHost {
         self.cmd_tx.publish(self.transport_cmd);
     }
 
+    /// Seek to musical `tick` (`960_000` PPQN), updating local playhead estimation immediately
+    /// while the RT thread crossfades asynchronously.
     pub fn seek_tick(&mut self, tick: Tick) {
         self.transport_cmd.seek_tick = tick;
         self.transport_cmd.seek_gen = self.transport_cmd.seek_gen.wrapping_add(1);
@@ -159,8 +173,8 @@ impl AudioHost {
         self.playhead.on_seek(tick);
     }
 
-    /// Latency-compensated interpolated playhead tick derived from timestamped audible audio
-    /// slices and CPAL's output presentation clock.
+    /// Compute the latency-compensated musical [`Tick`] currently audible at the DAC from
+    /// timestamped [`super::telemetry::AudibleSlice`]s and CPAL's presentation clock.
     pub fn playhead_tick(&mut self, tempo: &TempoMap) -> Tick {
         let cmd = self.transport_cmd;
         self.telemetry
@@ -171,19 +185,22 @@ impl AudioHost {
         self.playhead.estimate_tick(snap, now_ns, cmd, tempo)
     }
 
-    /// Reclaim and drop any retired `ArrangementSnapshot` once the audio thread has swapped past it.
+    /// Reclaim and drop any retired [`ArrangementSnapshot`] on the control thread once the RT
+    /// thread has swapped past it.
     pub fn reclaim_retired(&mut self) {
         self.snapshot_tx.reclaim();
     }
 
-    /// Compile a fresh `ArrangementSnapshot` from `project` and publish it to the audio thread.
-    /// Always succeeds immediately (latest-state-wins) and drops any displaced/retired snapshot here.
+    /// Compile a fresh [`ArrangementSnapshot`] from `project` and publish it to the RT thread
+    /// (latest-state-wins), immediately dropping any displaced or retired snapshot on this thread.
     pub fn sync_project(&mut self, project: &Project, assets: &AssetStore) {
         let snap = ArrangementSnapshot::from_project(project, assets, self.sample_rate);
         self.snapshot_tx.publish(snap);
     }
 }
 
+/// CoreAudio RT callback entrypoint: chunks output into [`MAX_BLOCK_SIZE`] blocks, stamps each
+/// block with clamped DAC presentation time, and latches permanent silent fail-safe on panic.
 #[allow(clippy::too_many_arguments)]
 fn run_audio_callback<T: Copy>(
     telemetry: &Telemetry,

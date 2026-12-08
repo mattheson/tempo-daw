@@ -1,3 +1,7 @@
+//! Non-blocking Finder drag-hover preloading, pinned loading beacons, waveform ghost previews,
+//! and transient inline error markers ([`ImportManager`]) — kept strictly outside
+//! [`tempo_core::Project`] and [`super::UndoHistory`].
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,10 +12,10 @@ use tempo_core::{AssetStore, AudioAssetId, AudioData, Tick, TrackId};
 use crate::jobs::JobRunner;
 use crate::waveform::MipPyramid;
 
-/// How long a dropped file's red error marker stays visible on the timeline before clearing.
+/// Duration in seconds that a dropped file's red error marker stays visible on the timeline.
 pub const IMPORT_ERROR_SECS: f32 = 2.5;
 
-/// Read-only visual state for an in-flight hover preview, dropped loading marker, or error marker.
+/// Read-only visual state for an in-flight hover preview, dropped loading beacon, or error marker.
 pub enum ImportVisual<'a> {
     Loading {
         started_at: Instant,
@@ -23,18 +27,23 @@ pub enum ImportVisual<'a> {
     Failed {
         reason: &'static str,
         elapsed_secs: f32,
+        /// `true` for dropped errors that expire after [`IMPORT_ERROR_SECS`]; `false` for active
+        /// hover errors that clear when the drag exits.
         transient: bool,
     },
 }
 
-/// Timeline overlay item rendered above clips for active hover/dropped imports.
+/// Timeline overlay item rendered above clips at `(track_id, start)` for active hover or dropped
+/// imports.
 pub struct ImportOverlay<'a> {
     pub track_id: TrackId,
+    /// Placement start in musical [`Tick`]s.
     pub start: Tick,
     pub name: &'a str,
     pub visual: ImportVisual<'a>,
 }
 
+/// Decoded import ready to be inserted into [`AssetStore`] and committed to the project.
 pub(super) struct ReadyCommit {
     pub track_id: TrackId,
     pub start: Tick,
@@ -43,6 +52,7 @@ pub(super) struct ReadyCommit {
     pub audio: Arc<AudioData>,
 }
 
+/// Immediate disposition of a Finder drop onto the timeline.
 pub(super) enum DropOutcome {
     CommitNow(ReadyCommit),
     Pending,
@@ -113,14 +123,19 @@ struct DroppedEntry {
     state: EntryState,
 }
 
-/// Manages non-blocking Finder drag-hover preloading, pinned loading beacons, live waveform ghost
-/// previews, and transient inline error markers — completely outside `Project` and `UndoHistory`.
+/// Main-thread state machine for speculative Finder drag-hover preloading, pinned loading beacons,
+/// live waveform ghost previews, and transient inline error markers.
+///
+/// Kept completely outside [`tempo_core::Project`] and [`super::UndoHistory`] so in-flight decodes
+/// and rejected drops never mutate document state. Heavy file decoding and [`MipPyramid`] builds
+/// execute off-thread on [`JobRunner`].
 #[derive(Default)]
 pub(super) struct ImportManager {
     next_job_id: u64,
     hover: Option<HoverEntry>,
     dropped: Vec<DroppedEntry>,
-    /// Worker-built CPU mipmap pyramids waiting to be staged into `GpuState` on the next frame.
+    /// Worker-built CPU mipmap pyramids waiting to be staged into [`crate::gpu::GpuState`] before
+    /// first paint.
     pending_gpu_uploads: Vec<(AudioAssetId, Arc<AudioData>, MipPyramid)>,
 }
 
@@ -130,8 +145,8 @@ impl ImportManager {
         self.next_job_id
     }
 
-    /// Update or start a speculative background decode while a Finder file drags over the timeline.
-    /// Performs zero disk I/O on the main thread. Returns `(accepted, visual_changed)`.
+    /// Update or start a speculative background decode on [`JobRunner`] while a Finder file drags
+    /// over the timeline. Performs zero main-thread disk I/O; returns `(accepted, visual_changed)`.
     pub fn on_drag_hover(
         &mut self,
         path: PathBuf,
@@ -177,7 +192,7 @@ impl ImportManager {
         (true, true)
     }
 
-    /// Clear any active Finder drag-hover preview and cooperatively cancel its decode if still running.
+    /// Clear any active Finder drag-hover preview and cooperatively cancel its decode if running.
     pub fn on_drag_exit(&mut self) -> bool {
         self.cancel_hover()
     }
@@ -194,8 +209,8 @@ impl ImportManager {
         true
     }
 
-    /// Handle a dropped file (either promoting the active hover preview or starting a fresh decode).
-    /// Performs zero disk I/O on the main thread.
+    /// Handle a dropped Finder file by promoting an active hover preview or starting a fresh
+    /// background decode on [`JobRunner`]. Performs zero main-thread disk I/O.
     pub fn on_drop(
         &mut self,
         path: PathBuf,
@@ -265,8 +280,11 @@ impl ImportManager {
         DropOutcome::Pending
     }
 
-    /// Process a completed background decode job.
-    /// Returns `(matched_active_job, optional_immediate_commit)`.
+    /// Process a completed background decode job on the main thread.
+    ///
+    /// Returns `(matched_active_job, optional_immediate_commit)`. Dropped decodes that complete
+    /// while `in_session` is `true` stay staged as `Ready` overlays until
+    /// [`Self::drain_ready_commits`] runs at session end so undo entries remain separate.
     pub fn on_job_finished(
         &mut self,
         job_id: u64,
@@ -331,7 +349,7 @@ impl ImportManager {
         }
     }
 
-    /// Drain any decoded dropped imports that waited for an interactive drag session to end.
+    /// Drain decoded dropped imports that waited for an active drag session to end.
     pub fn drain_ready_commits(&mut self) -> Vec<ReadyCommit> {
         let mut ready = Vec::new();
         let mut remaining = Vec::with_capacity(self.dropped.len());
@@ -354,7 +372,7 @@ impl ImportManager {
         ready
     }
 
-    /// Remove expired red error markers after `IMPORT_ERROR_SECS`.
+    /// Remove expired red error markers after [`IMPORT_ERROR_SECS`].
     pub fn expire_failed(&mut self, now: Instant) -> bool {
         let before = self.dropped.len();
         self.dropped.retain(|entry| match entry.state {
@@ -366,7 +384,7 @@ impl ImportManager {
         self.dropped.len() != before
     }
 
-    /// Drain worker-built CPU mipmap pyramids so `GpuState` can upload them before first paint.
+    /// Drain worker-built CPU [`MipPyramid`]s for GPU upload before first paint.
     pub fn take_pending_gpu_uploads(&mut self) -> Vec<(AudioAssetId, Arc<AudioData>, MipPyramid)> {
         std::mem::take(&mut self.pending_gpu_uploads)
     }
@@ -384,7 +402,7 @@ impl ImportManager {
         hover_loading + dropped_loading
     }
 
-    /// True while any visible loading beacon or transient error marker needs frame-driven updates.
+    /// Returns `true` while any visible loading beacon or transient error marker needs frame ticks.
     pub fn is_animating(&self) -> bool {
         let hover_loading = self.hover.as_ref().is_some_and(|h| {
             h.target.is_some() && matches!(h.state, EntryState::Loading { .. })
@@ -396,7 +414,7 @@ impl ImportManager {
                 .any(|d| matches!(d.state, EntryState::Loading { .. } | EntryState::Failed { .. }))
     }
 
-    /// True if any hover ghost or queued dropped import currently holds `asset_id`.
+    /// Returns `true` if any hover ghost or queued dropped import holds `asset_id`.
     pub fn references_asset(&self, asset_id: AudioAssetId) -> bool {
         let in_hover = self.hover.as_ref().is_some_and(|h| {
             matches!(h.state, EntryState::Ready { asset_id: id, .. } if id == asset_id)
@@ -407,7 +425,7 @@ impl ImportManager {
             })
     }
 
-    /// Collect active timeline overlays (dropped beacons/ghosts/errors + current hover preview).
+    /// Collect active [`ImportOverlay`]s (dropped beacons/ghosts/errors plus current hover preview).
     pub fn overlays(&self, now: Instant) -> Vec<ImportOverlay<'_>> {
         let mut out = Vec::with_capacity(self.dropped.len() + 1);
         for entry in &self.dropped {
@@ -431,7 +449,7 @@ impl ImportManager {
         out
     }
 
-    /// Cancel all in-flight hover/dropped imports on shutdown.
+    /// Cooperatively cancel all in-flight hover and dropped imports on shutdown.
     pub fn cancel_all(&mut self) {
         self.cancel_hover();
         for entry in self.dropped.drain(..) {

@@ -1,3 +1,6 @@
+//! Main-thread bridge between [`super::view::TempoView`], [`AppState`], [`InteractionState`],
+//! and [`GpuState`], including `CADisplayLink` pacing and coalesced GCD background-job wakeups.
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -18,7 +21,7 @@ use crate::gpu::{GpuState, RenderOutcome};
 use crate::transport::TRANSPORT_BAR_HEIGHT;
 use crate::ui::{CursorHint, InteractionState, Modifiers, PinchEvent, Rect, ScrollEvent};
 
-// macOS virtual key codes for non-printable navigation/editing keys.
+// macOS virtual key codes (Carbon/HIToolbox `kVK_*`) for non-printable navigation/editing keys.
 const KEY_RETURN: u16 = 36;
 const KEY_SPACE: u16 = 49;
 const KEY_BACKSPACE: u16 = 51;
@@ -26,6 +29,7 @@ const KEY_ESCAPE: u16 = 53;
 const KEY_KEYPAD_ENTER: u16 = 76;
 const KEY_FORWARD_DELETE: u16 = 117;
 
+/// Window-chrome action requested when a left click misses UI controls in the titlebar strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TitlebarAction {
     None,
@@ -34,6 +38,8 @@ pub(super) enum TitlebarAction {
     Minimize,
 }
 
+/// Main-thread coordinator owning [`GpuState`], [`InteractionState`], [`AppState`], and the
+/// window's `CADisplayLink`.
 pub(super) struct Controller {
     gpu: GpuState,
     pub(super) interaction: InteractionState<AppState>,
@@ -63,6 +69,7 @@ impl Controller {
         self.display_link = Some(link);
     }
 
+    /// Pause `CADisplayLink` whenever the window is occluded or completely idle.
     pub(super) fn sync_display_link(&self) {
         if let Some(link) = &self.display_link {
             let active = !self.occluded
@@ -76,6 +83,7 @@ impl Controller {
         self.sync_display_link();
     }
 
+    /// Apply the current [`CursorHint`] to `NSCursor` (skipping redundant updates unless `force`).
     pub(super) fn sync_cursor(&mut self, force: bool) {
         let hint = self.interaction.cursor_hint();
         if !force && hint == self.last_cursor {
@@ -104,6 +112,8 @@ impl Controller {
         self.state.on_resize(timeline_h);
     }
 
+    /// Convert logical points `(logical_w, logical_h)` + backing `scale` to physical pixels,
+    /// reconfigure [`GpuState`], and refresh the timeline viewport height when changed.
     pub(super) fn resize_if_needed(&mut self, logical_w: f64, logical_h: f64, scale: f64) -> bool {
         let scale_f32 = (scale as f32).max(1.0);
         let phys_w = (logical_w * scale).round().max(1.0) as u32;
@@ -115,6 +125,7 @@ impl Controller {
         resized
     }
 
+    /// Drain completed background jobs and request a redraw if state changed.
     pub(super) fn on_background_events(&mut self) {
         if self.state.poll_jobs() {
             self.state.flush_audio_sync();
@@ -122,6 +133,8 @@ impl Controller {
         }
     }
 
+    /// Drain jobs, sync audio telemetry, stage GPU waveform uploads, build the arrangement UI,
+    /// and present one frame (synchronizing with `CATransaction` when `sync_with_transaction`).
     pub(super) fn render_frame(&mut self, sync_with_transaction: bool) {
         self.needs_redraw = false;
         let _ = self.state.poll_jobs();
@@ -152,6 +165,8 @@ impl Controller {
         self.sync_display_link();
     }
 
+    /// Dispatch a left mouse press at top-left logical point `pos`, returning a
+    /// [`TitlebarAction`] if the click missed all interactive controls inside the titlebar strip.
     pub(super) fn on_left_press(
         &mut self,
         pos: (f32, f32),
@@ -208,6 +223,7 @@ impl Controller {
         self.request_redraw();
     }
 
+    /// Dispatch scroll deltas `(dx, dy)` in logical points at `pos` (`Cmd` or `Option` engages zoom).
     pub(super) fn on_scroll(&mut self, pos: (f32, f32), dx: f32, dy: f32, mods: Modifiers) {
         let zoom_mod = mods.command() || mods.alt;
         self.interaction.on_scroll(
@@ -225,6 +241,7 @@ impl Controller {
         self.request_redraw();
     }
 
+    /// Dispatch a trackpad magnification `delta` centered at logical point `pos`.
     pub(super) fn on_pinch(&mut self, pos: (f32, f32), delta: f32) {
         self.interaction.on_pinch(
             PinchEvent {
@@ -238,6 +255,7 @@ impl Controller {
         self.request_redraw();
     }
 
+    /// Dispatch a macOS virtual key code or character shortcut, returning `true` if handled.
     pub(super) fn handle_key(&mut self, key_code: u16, chars: Option<&str>, mods: Modifiers) -> bool {
         let (logical_w, _) = self.gpu.logical_size();
         let timeline_bounds = self.interaction.bounds_of(timeline_id());
@@ -314,6 +332,8 @@ impl Controller {
         accepted
     }
 
+    /// Tear down main-thread wake hooks, `CADisplayLink`, background workers, CoreAudio, and GPU
+    /// work cleanly before AppKit terminates the process.
     pub(super) fn shutdown(&mut self) {
         clear_main_controller();
         if let Some(link) = self.display_link.take() {
@@ -346,6 +366,8 @@ fn clear_main_controller() {
     });
 }
 
+/// Coalesced thread-safe wake callback invoked from background job workers to schedule
+/// [`Controller::on_background_events`] on `DispatchQueue::main`.
 fn schedule_main_thread_wake() {
     if !WAKE_PENDING.swap(true, Ordering::AcqRel) {
         DispatchQueue::main().exec_async(|| {
@@ -356,6 +378,8 @@ fn schedule_main_thread_wake() {
                 if let Ok(mut ctrl) = ctrl.try_borrow_mut() {
                     ctrl.on_background_events();
                 } else {
+                    // Re-schedule if `Controller` is currently mutably borrowed on the main thread
+                    // (e.g. inside a synchronous resize or input callback).
                     schedule_main_thread_wake();
                 }
             }
@@ -376,6 +400,7 @@ pub(super) fn modifiers_from_flags(flags: NSEventModifierFlags) -> Modifiers {
     }
 }
 
+/// Read macOS's `AppleActionOnDoubleClick` user default for titlebar double-clicks.
 fn titlebar_double_click_action() -> TitlebarAction {
     let defaults = NSUserDefaults::standardUserDefaults();
     let pref = defaults

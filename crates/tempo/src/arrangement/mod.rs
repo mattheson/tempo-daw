@@ -1,3 +1,28 @@
+//! Arrangement workspace view: transport bar, beat ruler, track headers, timeline, clips, and theme.
+//!
+//! # Responsibilities & Boundaries
+//! Assembles the declarative [`Div`] tree for Tempo's main Arrangement window and hosts the
+//! procedural [`canvas`](crate::ui::canvas) renderers for the beat ruler, timeline grid, audio
+//! clips, and import overlays. Reads [`AppState`] snapshots immutably during tree construction and
+//! mutates application state exclusively via [`AppAction`](crate::app::AppAction) or continuous
+//! drag sessions (`begin_session` / `apply_session_command`).
+//!
+//! # Thread Contract
+//! **Main thread only.**
+//!
+//! # Coordinate Spaces
+//! Musical time ([`Tick`](tempo_core::Tick), `960_000` PPQN) maps to **logical points** (`f32`,
+//! top-left origin) through [`Viewport`]. Physical-pixel hairlines (`1.0 / scale`) are snapped
+//! with [`snap_px`].
+//!
+//! # Submodules
+//! - [`theme`]: centralized graphite chrome ramp, semantic accents, and OKLab tint helpers
+//! - [`ruler`]: top beat/bar ruler, playhead scrubbing, and draggable loop brace
+//! - [`track_headers`]: scrollable track header column with mute/solo, gain rail, and stereo meters
+//! - [`timeline`]: track lanes, adaptive beat grid, clip z-ordering, loop tint, and cursors
+//! - [`clip`]: audio clip hit-testing, move/trim/Alt-duplicate editing, waveform painting, and
+//!   in-flight import overlays
+
 mod clip;
 mod ruler;
 mod theme;
@@ -17,14 +42,17 @@ pub(crate) use theme::Theme;
 use timeline::timeline_canvas;
 use track_headers::track_header_column;
 
+/// Height of the bottom status bar in logical points.
 pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+/// Track height threshold in logical points below which clip headers and track gain sliders collapse.
 pub(crate) const COMPACT_TRACK_HEIGHT: f32 = 40.0;
 
+/// Stable [`ElementId`] for the arrangement timeline background hitbox.
 pub fn timeline_id() -> ElementId {
     ElementId::new("arrangement_timeline")
 }
 
-/// Compute the arrangement timeline height for a window of height `logical_h` before first layout.
+/// Estimate the timeline height in logical points from window height `logical_h` before first layout.
 pub fn fallback_timeline_height(logical_h: f32, ruler_height: f32, scale: f32) -> f32 {
     (logical_h
         - crate::transport::TRANSPORT_BAR_HEIGHT
@@ -34,12 +62,12 @@ pub fn fallback_timeline_height(logical_h: f32, ruler_height: f32, scale: f32) -
     .max(0.0)
 }
 
-/// Snap a logical coordinate to the nearest physical pixel edge so 1px hairlines stay crisp.
+/// Floor a logical-point coordinate to a physical pixel boundary so `1 / scale` hairlines stay crisp.
 pub(crate) fn snap_px(val_logical: f32, scale: f32) -> f32 {
     (val_logical * scale).floor() / scale
 }
 
-/// Iterate visible beat-grid positions at `step`, optionally skipping multiples of `skip_step`.
+/// Iterate visible beat-grid positions at `step` beats over `[vis_start, vis_end]`, optionally skipping multiples of `skip_step`.
 pub(crate) fn for_each_grid_line(
     vis_start: f64,
     vis_end: f64,
@@ -58,11 +86,13 @@ pub(crate) fn for_each_grid_line(
     }
 }
 
+/// Zoom `vp` horizontally around cursor `x` (logical points) from a scroll delta `dy`.
 pub(crate) fn zoom_from_scroll(vp: &mut Viewport, x: f32, origin_x: f32, dy: f32) {
     let factor = (1.0 + dy * 0.004).clamp(0.75, 1.35);
     vp.zoom_at(x, origin_x, factor);
 }
 
+/// Zoom `vp` horizontally around cursor `x` (logical points) from a trackpad pinch `delta`.
 pub(crate) fn zoom_from_pinch(vp: &mut Viewport, x: f32, origin_x: f32, delta: f32) {
     let factor = (1.0 + delta * 1.4).clamp(0.7, 1.4);
     vp.zoom_at(x, origin_x, factor);
@@ -160,7 +190,7 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     )
 }
 
-/// Declarative root view for the Arrangement window.
+/// Build the declarative root [`Div`] for the Arrangement window at display `scale`.
 pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppState> {
     let px1 = 1.0 / scale;
     let project = app.project();
@@ -170,10 +200,9 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
     div()
         .col()
         .fill()
-        // Global top transport bar (unified title bar on macOS).
+        // Unified macOS title bar / global transport bar.
         .child(build_transport_bar(app))
         .child(div().h(px1).fill_w().bg(divider))
-        // Ruler row: track-list header corner + divider + interactive beat ruler.
         .child(
             div()
                 .row()
@@ -204,9 +233,7 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                 .child(div().w(px1).fill_h().bg(divider))
                 .child(ruler_canvas(app)),
         )
-        // Horizontal separator below the ruler.
         .child(div().h(px1).fill_w().bg(divider))
-        // Main body: scrollable track header column + divider + timeline canvas.
         .child(
             div()
                 .row()
@@ -215,7 +242,6 @@ pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppSta
                 .child(div().w(px1).fill_h().bg(divider))
                 .child(timeline_canvas(app)),
         )
-        // Compact bottom status bar.
         .child(div().h(px1).fill_w().bg(divider))
         .child(build_status_bar(app))
 }

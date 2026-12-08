@@ -1,3 +1,5 @@
+//! Flex-style container ([`Div`]) and procedural draw surface ([`Canvas`]) UI elements.
+
 use std::hash::Hash;
 use std::marker::PhantomData;
 
@@ -7,7 +9,7 @@ use crate::ui::element::{
 };
 use crate::ui::layout::{Align, Axis, Edges, Justify, LayoutStyle, Rect, Size, arrange_children};
 
-/// Flex container and styled rounded-rectangle element.
+/// Flex container and styled rounded-rectangle [`Element`] with optional clipping and pointer handlers.
 pub struct Div<'a, S> {
     style: LayoutStyle,
     bg: Option<Color>,
@@ -23,11 +25,12 @@ pub struct Div<'a, S> {
     on_middle_drag: Option<Box<dyn FnMut(PointerEvent, &mut S)>>,
     children: Vec<AnyElement<'a, S>>,
 
-    // Populated during the layout phase.
+    // Populated during `measure` and `arrange`.
     child_measured: Vec<(f32, f32)>,
     bounds: Rect,
 }
 
+/// Construct an empty [`Div`] (row axis, [`Size::Auto`], transparent, unclipped).
 pub fn div<'a, S>() -> Div<'a, S> {
     Div {
         style: LayoutStyle::default(),
@@ -80,11 +83,13 @@ impl<'a, S> Div<'a, S> {
         self
     }
 
+    /// Set a non-negative minimum width in logical points (clamped at `0.0`).
     pub fn min_w(mut self, px: f32) -> Self {
         self.style.min_width = px.max(0.0);
         self
     }
 
+    /// Opt in to flex shrinking (`shrink = 1.0`) along the parent's main axis on overflow.
     pub fn shrink(mut self) -> Self {
         self.style.shrink = 1.0;
         self
@@ -137,6 +142,7 @@ impl<'a, S> Div<'a, S> {
         self
     }
 
+    /// Shift laid-out children upward by `offset_px` logical points (pair with [`Div::clip`]).
     pub fn scroll_y(mut self, offset_px: f32) -> Self {
         self.style.scroll_y = offset_px;
         self
@@ -168,11 +174,13 @@ impl<'a, S> Div<'a, S> {
         self
     }
 
+    /// Assign a stable [`ElementId`] (required before attaching hover/active fills or event handlers).
     pub fn id(mut self, key: impl Hash) -> Self {
         self.id = Some(ElementId::new(key));
         self
     }
 
+    /// Attach a left-click handler (also sets [`CursorHint::Pointer`](super::CursorHint::Pointer)).
     pub fn on_click(mut self, f: impl FnMut(&mut S) + 'static) -> Self {
         self.on_click = Some(Box::new(f));
         self
@@ -340,7 +348,7 @@ impl<S> Element<S> for Div<'_, S> {
     }
 }
 
-/// Layout-participating element with custom `prepaint` and `paint` callbacks (clipped to bounds).
+/// Layout-participating [`Element`] that fills its parent and delegates `prepaint`/`paint` to clipped closures.
 pub struct Canvas<S, Prepaint, Paint> {
     style: LayoutStyle,
     bounds: Rect,
@@ -349,6 +357,7 @@ pub struct Canvas<S, Prepaint, Paint> {
     _state: PhantomData<fn(&mut S)>,
 }
 
+/// Construct a fill-sized [`Canvas`] whose `prepaint_fn` and `paint_fn` run clipped to its arranged [`Rect`].
 pub fn canvas<S, Prepaint, Paint>(
     prepaint_fn: Prepaint,
     paint_fn: Paint,
@@ -370,7 +379,7 @@ where
     }
 }
 
-/// Shorthand for a `Canvas` that only paints and registers no hitboxes or handlers.
+/// Shorthand for a [`Canvas`] that only paints and registers no hitboxes or handlers.
 pub fn paint_canvas<S, Paint>(
     paint_fn: Paint,
 ) -> Canvas<S, fn(Rect, &mut PrepaintCx<S>), Paint>

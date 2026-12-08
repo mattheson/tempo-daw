@@ -1,3 +1,6 @@
+//! Core arrangement document types ([`Project`], [`Track`], [`AudioClip`], [`LoopRegion`]) and
+//! the separate [`AssetStore`] media pool.
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -5,23 +8,28 @@ use std::sync::Arc;
 use super::audio::AudioData;
 use super::time::{TempoMap, Tick};
 
-/// Minimum allowed clip length (1/32nd note).
+/// Minimum allowed clip and loop-region length (1/32nd note, `PPQN / 8` ticks).
 pub const MIN_CLIP_LENGTH: Tick = Tick(super::time::PPQN / 8);
 
-/// Nominal sample rate used when converting left-edge trims into `source_offset_samples`.
+/// Fallback sample rate (`48_000` Hz) used when converting tick deltas into
+/// [`AudioClip::source_offset_samples`] for clips without an attached [`AudioData`] asset.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
+/// Opaque monotonic identifier for a [`Track`] within a [`Project`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TrackId(pub u64);
 
+/// Opaque monotonic identifier for an [`AudioClip`] within a [`Project`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClipId(pub u64);
 
+/// Opaque monotonic identifier for a decoded [`AudioData`] entry in [`AssetStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AudioAssetId(pub u64);
 
-/// Non-undoable media pool mapping monotonic `AudioAssetId`s to decoded audio.
-/// Kept separate from `Project` so undo/redo snapshots stay pure document state and asset IDs
+/// Non-undoable media pool mapping monotonic [`AudioAssetId`]s to decoded [`AudioData`].
+///
+/// Kept separate from [`Project`] so undo/redo snapshots stay pure document state and asset IDs
 /// never rewind or collide across history operations.
 #[derive(Debug)]
 pub struct AssetStore {
@@ -63,7 +71,8 @@ impl AssetStore {
         self.entries.get(&id)
     }
 
-    /// Drop any assets not satisfying `keep` (e.g. unreferenced by both live project and undo history).
+    /// Drop any assets not satisfying `keep` (e.g. unreferenced by both the live [`Project`] and
+    /// undo history).
     pub fn retain(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
         self.entries.retain(|&id, _| keep(id));
     }
@@ -82,7 +91,7 @@ impl ColorRgb {
         Self { r, g, b }
     }
 
-    /// Convert an OKLCH color (`l` in 0..=1, `c` >= 0, `h_deg` in degrees) to clamped 8-bit sRGB.
+    /// Convert an OKLCH color (`l` in `0.0..=1.0`, `c >= 0.0`, `h_deg` in degrees) to clamped 8-bit sRGB.
     pub fn from_oklch(l: f32, c: f32, h_deg: f32) -> Self {
         let h = h_deg.to_radians();
         let a = c * h.cos();
@@ -103,7 +112,7 @@ impl ColorRgb {
         }
     }
 
-    /// Uniform-lightness track hue from the 12-step OKLCH palette (L = 0.75, C = 0.13).
+    /// Uniform-lightness track hue from the 12-step OKLCH palette (`L = 0.75`, `C = 0.13`).
     pub fn track_hue(h_deg: f32) -> Self {
         Self::from_oklch(0.75, 0.13, h_deg)
     }
@@ -119,18 +128,24 @@ fn linear_to_srgb_u8(v: f32) -> u8 {
     (s * 255.0).round() as u8
 }
 
+/// Single mixer lane owning [`AudioClip`]s on the arrangement timeline.
 #[derive(Clone, Debug)]
 pub struct Track {
     pub id: TrackId,
     pub name: String,
     pub color: ColorRgb,
+    /// Linear amplitude multiplier in `0.0..=1.0`.
     pub gain: f32,
+    /// Stereo pan position in `-1.0..=1.0` (`-1.0` hard left, `0.0` center, `1.0` hard right).
     pub pan: f32,
     pub muted: bool,
     pub soloed: bool,
 }
 
 impl Track {
+    /// Return whether this track is audible given the project-wide `any_solo` flag.
+    ///
+    /// When any track in the project is soloed, solo takes precedence over `muted`.
     #[inline]
     pub fn is_audible(&self, any_solo: bool) -> bool {
         if any_solo {
@@ -141,24 +156,33 @@ impl Track {
     }
 }
 
+/// Arrangement timeline region referencing an optional [`AudioAssetId`] on a [`Track`].
 #[derive(Clone, Debug)]
 pub struct AudioClip {
     pub id: ClipId,
     pub track_id: TrackId,
+    /// Backing decoded audio in [`AssetStore`], or `None` for unbacked placeholder clips.
     pub asset_id: Option<AudioAssetId>,
     pub name: String,
+    /// Inclusive timeline start of this clip's half-open `[start, end)` span.
     pub start: Tick,
+    /// Duration of this clip in [`Tick`]s (at least [`MIN_CLIP_LENGTH`] when created normally).
     pub length: Tick,
+    /// Playback start offset into the referenced [`AudioData`] in frames at the **asset's native
+    /// sample rate** (falling back to [`DEFAULT_SAMPLE_RATE`] for unbacked clips).
     pub source_offset_samples: u64,
+    /// Per-clip linear amplitude multiplier (`1.0` = unity).
     pub gain: f32,
 }
 
 impl AudioClip {
+    /// Exclusive end position (`start + length`) of this clip's half-open `[start, end)` span.
     pub fn end(&self) -> Tick {
         self.start + self.length
     }
 }
 
+/// Half-open `[start, end)` musical loop cycle in [`Tick`]s.
 #[derive(Clone, Debug)]
 pub struct LoopRegion {
     pub start: Tick,
@@ -166,6 +190,10 @@ pub struct LoopRegion {
     pub enabled: bool,
 }
 
+/// Pure, cloneable arrangement document state suitable for snapshot-based undo/redo.
+///
+/// Mutate via [`Project::apply`] for command-level invariants and overlap resolution; decoded PCM
+/// buffers live outside `Project` in [`AssetStore`].
 #[derive(Clone, Debug)]
 pub struct Project {
     pub tempo: TempoMap,
@@ -176,6 +204,8 @@ pub struct Project {
 }
 
 impl Project {
+    /// Create an empty project at `bpm` (clamped via [`TempoMap::constant`]) with a disabled
+    /// 4-bar (`[0, 16)` beats) default [`LoopRegion`].
     pub fn empty(bpm: f64) -> Self {
         Self {
             tempo: TempoMap::constant(bpm),
@@ -190,6 +220,7 @@ impl Project {
         }
     }
 
+    /// Build a populated 10-track demo arrangement, loading workspace `808.wav` if present on disk.
     pub fn demo() -> (Self, AssetStore) {
         let mut p = Self::empty(120.0);
         let mut assets = AssetStore::new();
@@ -283,6 +314,8 @@ impl Project {
         self.clips.iter().any(|c| c.asset_id == Some(id))
     }
 
+    /// Append a track with `gain` clamped to `0.0..=1.0` (non-finite falls back to `0.0`) and
+    /// centered pan (`0.0`).
     pub fn add_track(&mut self, name: impl Into<String>, color: ColorRgb, gain: f32, muted: bool) -> TrackId {
         let id = TrackId(self.alloc_id());
         let gain = if gain.is_finite() {
@@ -324,6 +357,9 @@ impl Project {
         id
     }
 
+    /// Insert an unbacked clip clamped to `start >= Tick::ZERO` and `length >= MIN_CLIP_LENGTH`.
+    ///
+    /// Does not resolve overlaps with existing clips on `track_id`.
     pub fn add_clip(
         &mut self,
         track_id: TrackId,
@@ -334,6 +370,9 @@ impl Project {
         self.insert_clip(track_id, name, None, start, length)
     }
 
+    /// Insert an asset-backed clip clamped to `start >= Tick::ZERO` and `length >= MIN_CLIP_LENGTH`.
+    ///
+    /// Does not resolve overlaps; apply [`super::Command::AddAudioClip`] to punch out overlaps.
     pub fn add_audio_clip(
         &mut self,
         track_id: TrackId,

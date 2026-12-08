@@ -1,6 +1,8 @@
+//! Single-axis flex layout solver and logical-point geometry primitives ([`Rect`], [`Edges`], [`LayoutStyle`]).
+
 use crate::quad::ClipRect;
 
-/// Axis-aligned rectangle in logical pixels (top-left origin).
+/// Axis-aligned rectangle in logical points (top-left origin, half-open containment `[x, right) × [y, bottom)`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rect {
     pub x: f32,
@@ -10,6 +12,7 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// Construct a rectangle in logical points, clamping negative `w`/`h` to `0.0`.
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self {
             x,
@@ -27,6 +30,7 @@ impl Rect {
         self.y + self.h
     }
 
+    /// Half-open point test in logical points: `x <= px < right()` and `y <= py < bottom()`.
     pub fn contains(self, px: f32, py: f32) -> bool {
         px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
     }
@@ -45,7 +49,7 @@ impl Rect {
     }
 }
 
-/// Padding or margin insets in logical pixels.
+/// Edge insets (padding) in logical points.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Edges {
     pub top: f32,
@@ -92,7 +96,7 @@ pub enum Align {
     End,
 }
 
-/// Main-axis distribution of children when there are no `Grow` items.
+/// Main-axis distribution of children when no child uses [`Size::Grow`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Justify {
@@ -102,15 +106,15 @@ pub enum Justify {
     End,
 }
 
-/// Sizing rule along a single axis.
+/// Sizing rule along a single layout axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Size {
-    /// Size to fit children (intrinsic size).
+    /// Size to fit intrinsic content.
     #[default]
     Auto,
-    /// Fixed logical pixel size.
+    /// Fixed size in logical points.
     Px(f32),
-    /// Take a proportional share of remaining parent space (or fill cross-axis).
+    /// Take a proportional share of remaining parent space (or fill the cross-axis).
     Grow(f32),
 }
 
@@ -118,7 +122,7 @@ impl Size {
     pub const FILL: Self = Self::Grow(1.0);
 }
 
-/// Layout properties declared by every `Element`.
+/// Layout properties declared by every [`Element`](super::Element) (lengths in logical points).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LayoutStyle {
     pub axis: Axis,
@@ -126,11 +130,13 @@ pub struct LayoutStyle {
     pub justify: Justify,
     pub width: Size,
     pub height: Size,
+    /// Minimum width along [`Axis::Row`] in logical points.
     pub min_width: f32,
-    /// Relative flex-shrink weight along the parent's main axis when children overflow.
+    /// Relative flex-shrink weight along the parent's main axis on overflow (`0.0` disables shrinking).
     pub shrink: f32,
     pub padding: Edges,
     pub gap: f32,
+    /// Vertical scroll offset in logical points subtracted from children's `y` positions.
     pub scroll_y: f32,
 }
 
@@ -139,7 +145,11 @@ fn positive_finite(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
-/// Distribute `container_bounds` across children using each child's style and measured intrinsic size.
+/// Distribute `container_bounds` across children in logical points using each child's style and measured size.
+///
+/// Resolves fixed/auto bases, proportionally shrinks `shrink > 0` items on overflow down to
+/// `min_width`, distributes remaining space across [`Size::Grow`] children, and places children
+/// sequentially with `justify`, `align`, and `scroll_y`.
 pub fn arrange_children(
     container_bounds: Rect,
     style: LayoutStyle,

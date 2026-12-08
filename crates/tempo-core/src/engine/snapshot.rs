@@ -1,42 +1,72 @@
+//! Immutable, pre-resolved arrangement snapshots compiled on the control thread for lock-free
+//! realtime rendering and offline bounce.
+
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::model::{AssetStore, AudioData, Project, TrackId};
 
-/// Pre-resolved track mix parameters for the audio thread, with a contiguous slice into `clips`.
+/// Pre-resolved track mix parameters for the audio thread, referencing a contiguous slice of
+/// [`ArrangementSnapshot::clips`].
 #[derive(Clone, Debug)]
 pub struct SnapshotTrack {
     pub id: TrackId,
+    /// Linear amplitude in `[0.0, 1.0]`, already resolved against mute/solo (`0.0` when muted or
+    /// solo-suppressed).
     pub effective_gain: f32,
+    /// Stereo pan in `[-1.0, 1.0]` (`-1.0` full left, `0.0` center, `+1.0` full right).
     pub pan: f32,
+    /// Half-open index range `[start, end)` into [`ArrangementSnapshot::clips`].
     pub clip_range: Range<usize>,
 }
 
-/// Pre-resolved audio clip positioned in output device samples for lock-free playback.
+/// Pre-resolved audio clip positioned in output-device sample frames for lock-free playback.
 #[derive(Clone, Debug)]
 pub struct SnapshotClip {
+    /// Shared PCM asset; control thread retains [`AssetStore`] references and reclaims retired
+    /// snapshots so the RT thread never drops the last [`Arc`].
     pub asset: Arc<AudioData>,
+    /// Inclusive timeline start in output-device sample frames.
     pub start_sample: u64,
+    /// Exclusive timeline end in output-device sample frames, capped at asset EOF.
     pub end_sample: u64,
+    /// Starting offset inside `asset` in asset-native sample frames.
     pub source_offset_samples: f64,
+    /// Resampling ratio `asset.sample_rate / engine_sample_rate` (source frames per output frame).
     pub sample_rate_ratio: f64,
+    /// Non-negative linear clip amplitude (defaults to `1.0` if the source gain was non-finite).
     pub gain: f32,
 }
 
-/// Immutable, RT-safe snapshot of a `Project` compiled on the control thread and swapped onto the audio thread.
+/// Immutable, RT-safe snapshot of a [`Project`] compiled on the control thread.
+///
+/// Published across the control-to-RT boundary via [`super::AudioHost::sync_project`] and
+/// read immutably on the CoreAudio RT thread or offline bounce worker.
 #[derive(Clone, Debug)]
 pub struct ArrangementSnapshot {
+    /// Output device sample rate in Hz used to precompute all timeline sample positions.
     pub sample_rate: u32,
+    /// Project tempo in beats per minute at snapshot compile time.
     pub bpm: f64,
+    /// Inclusive loop start in output-device sample frames.
     pub loop_start_sample: u64,
+    /// Exclusive loop end in output-device sample frames.
     pub loop_end_sample: u64,
+    /// `true` only when looping is enabled and `loop_end_sample > loop_start_sample`.
     pub loop_enabled: bool,
     pub tracks: Vec<SnapshotTrack>,
-    /// Clips grouped contiguously by track index so each track slices `clips[track.clip_range]`.
+    /// Clips grouped contiguously by track index so each [`SnapshotTrack`] slices
+    /// `clips[track.clip_range]`.
     pub clips: Vec<SnapshotClip>,
 }
 
 impl ArrangementSnapshot {
+    /// Compile an immutable [`ArrangementSnapshot`] from `project` and `assets` at
+    /// `engine_sample_rate` Hz.
+    ///
+    /// Runs on the control thread. Resolves mute/solo audibility, clamps non-finite gains and
+    /// pans, converts musical [`crate::model::Tick`] spans into half-open output-frame intervals
+    /// `[start_sample, end_sample)`, and caps clip ends at asset EOF.
     pub fn from_project(project: &Project, assets: &AssetStore, engine_sample_rate: u32) -> Self {
         let any_solo = project.any_solo();
         let track_count = project.tracks.len();

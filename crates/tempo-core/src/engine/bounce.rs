@@ -1,3 +1,7 @@
+//! Offline 24-bit stereo WAV export ([`bounce_snapshot_to_wav`]) reusing the internal
+//! `AudioRenderer` on a background worker thread with atomic temp-file staging and cooperative
+//! cancellation.
+
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
@@ -14,8 +18,11 @@ use super::snapshot::ArrangementSnapshot;
 #[derive(Clone, Debug)]
 pub struct BounceReport {
     pub path: PathBuf,
+    /// Output WAV sample rate in Hz.
     pub sample_rate: u32,
+    /// Total stereo sample frames written to disk.
     pub frames: u64,
+    /// Maximum post-clamp linear sample amplitude in `[0.0, 1.0]` (not dBFS).
     pub peak_linear: f32,
 }
 
@@ -25,8 +32,9 @@ impl BounceReport {
     }
 }
 
-/// Choose the default musical range to bounce: active loop region if enabled,
-/// otherwise `0` through the latest audio clip end.
+/// Choose the default half-open musical bounce range `[start, end)` in [`Tick`]s: the active
+/// [`crate::model::LoopRegion`] if enabled and non-empty, otherwise `[Tick::ZERO, latest_end)`
+/// preferring audio clips.
 pub fn default_bounce_range(project: &Project) -> Option<(Tick, Tick)> {
     if project.loop_region.enabled && project.loop_region.end > project.loop_region.start {
         return Some((project.loop_region.start, project.loop_region.end));
@@ -46,9 +54,14 @@ pub fn default_bounce_range(project: &Project) -> Option<(Tick, Tick)> {
     }
 }
 
-/// Render `[start_sample, end_sample)` from a pre-compiled `ArrangementSnapshot` to a 24-bit stereo WAV file.
-/// Uses the exact same `AudioRenderer::render_block` loop as realtime playback, cooperatively
-/// aborting and removing the staged `.tmp` file if `cancel` is provided and becomes `true`.
+/// Render the half-open output-frame interval `[start_sample, end_sample)` from a pre-compiled
+/// [`ArrangementSnapshot`] to a 24-bit little-endian stereo PCM WAV file at `path`.
+///
+/// # Thread Contract
+/// Runs on a background worker thread (performs blocking file I/O and allocation; never call on
+/// the RT audio thread). Reuses `AudioRenderer::render_block` so offline output matches realtime
+/// playback, cooperatively checks `cancel` (`Ordering::Acquire`) each block, stages into a unique
+/// sibling temp file removed on error/cancellation, and enforces the 4 GiB RIFF WAV limit.
 pub fn bounce_snapshot_to_wav(
     snapshot: &ArrangementSnapshot,
     start_sample: u64,
@@ -154,7 +167,8 @@ pub fn bounce_snapshot_to_wav(
     })
 }
 
-/// Removes the staged temporary file on drop unless `disarm()` was called after `rename`.
+/// RAII guard that removes the staged sibling temporary file on drop unless
+/// [`TempFileGuard::disarm`] was called after atomic `rename`.
 struct TempFileGuard {
     path: Option<PathBuf>,
 }
@@ -217,12 +231,14 @@ fn create_unique_temp_file(dest: &Path) -> Result<(File, TempFileGuard), String>
     ))
 }
 
+/// Quantize a linear sample in `[-1.0, 1.0]` to symmetric signed 24-bit PCM (`[-(2^23 - 1), 2^23 - 1]`).
 #[inline]
 fn float_to_i24(sample: f32) -> i32 {
     const MAX_I24: f32 = 8_388_607.0; // 2^23 - 1
     (sample.clamp(-1.0, 1.0) * MAX_I24).round() as i32
 }
 
+/// Write a standard 44-byte RIFF/WAVE uncompressed PCM header (`fmt ` size 16, format tag `1`).
 fn write_wav_header<W: Write>(
     w: &mut W,
     sample_rate: u32,

@@ -1,3 +1,36 @@
+//! Main-thread application state, action dispatch, modal drag sessions, and background job
+//! coordination for Tempo.
+//!
+//! [`AppState`] is the single mutable model passed into UI event handlers and display-tick hooks.
+//! It owns the pure document ([`Project`]), non-undoable audio media pool ([`AssetStore`]),
+//! [`Viewport`], [`UndoHistory`], [`MeterBank`], [`BounceJob`], [`ImportManager`], [`JobRunner`],
+//! and optional [`AudioHost`].
+//!
+//! # Architectural Boundaries
+//!
+//! - All document mutations flow through [`Command`] via [`AppState::perform`] (idle actions) or
+//!   [`AppState::apply_session_command`] (modal pointer drags), centralizing undo capture,
+//!   selection cleanup, asset pruning, and audio-sync dirty flagging.
+//! - [`ImportManager`] deliberately stays outside [`Project`] and [`UndoHistory`] so Finder hover
+//!   preloading, pinned loading beacons, and transient error markers never pollute the document or
+//!   undo stack until an import actually commits.
+//! - [`InteractiveSession`] pairs modal drag parameters with one lazily captured `pre_edit`
+//!   rollback snapshot so drag state and undo transactions can never drift apart.
+//!
+//! # Thread Contract
+//!
+//! **Main thread only.** Cross-thread handoffs occur strictly at three boundaries:
+//! 1. Publishing arrangement snapshots to [`AudioHost`] via [`AppState::flush_audio_sync`].
+//! 2. Pulling interpolated playhead and atomic [`tempo_core::Telemetry`] via
+//!    [`AppState::sync_from_audio`].
+//! 3. Draining [`JobRunner`] completions via [`AppState::poll_jobs`].
+//!
+//! # Entrypoints
+//!
+//! - State & dispatch: [`AppState`], [`AppAction`], [`InteractiveSession`]
+//! - Subsystems: [`UndoHistory`], [`ImportManager`], [`BounceJob`], [`BounceStatus`],
+//!   [`MeterBank`], [`MeterBallistics`], [`ImportOverlay`], [`ImportVisual`]
+
 mod action;
 mod bounce;
 mod import;
@@ -30,20 +63,25 @@ use undo::{UndoEntry, UndoHistory};
 /// Window within which consecutive BPM scroll ticks coalesce into one undo entry.
 const SCROLL_UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(600);
 
+/// Main-thread transport positions in musical [`Tick`]s.
 #[derive(Clone, Copy, Debug, Default)]
 struct SessionCursor {
     playhead: Tick,
+    /// Spacebar start/return point; independent of live playback position while playing.
     insert_marker: Tick,
+    /// Playhead position captured on pause for Shift+Space resume.
     paused_playhead: Tick,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DragKind {
     Move { alt_duplicate_pending: bool },
+    /// Left-edge trim; `orig_source_offset` is in asset-native sample frames (`u64`).
     TrimLeft { orig_source_offset: u64 },
     TrimRight { orig_length: Tick },
 }
 
+/// Active clip move/trim drag parameters (`grab_beat` in quarter-note beats, `orig_start` in [`Tick`]s).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClipDrag {
     pub(crate) clip_id: ClipId,
@@ -59,6 +97,7 @@ pub(crate) enum LoopDragKind {
     ResizeRight,
 }
 
+/// Active loop-region drag parameters (`grab_beat` in quarter-note beats, bounds in [`Tick`]s).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoopDrag {
     pub(crate) grab_beat: f64,
@@ -75,14 +114,17 @@ pub(crate) enum SessionKind {
     Tempo,
 }
 
-/// Single source of truth for an active modal pointer-drag session (drag parameters + pre-edit
-/// rollback snapshot), preventing drag state and undo transactions from ever drifting apart.
+/// Single source of truth for an active modal pointer-drag session (drag parameters + lazily
+/// captured pre-edit rollback snapshot), preventing drag state and undo transactions from ever
+/// drifting apart.
 struct InteractiveSession {
     kind: SessionKind,
     pre_edit: Option<UndoEntry>,
 }
 
-/// Application state passed mutably into element event handlers.
+/// Main-thread application state passed mutably into UI event handlers and frame sync hooks.
+///
+/// Owns [`Project`], [`AssetStore`], [`Viewport`], optional [`AudioHost`], and [`JobRunner`].
 pub struct AppState {
     project: Project,
     assets: AssetStore,
@@ -100,10 +142,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Build the demo arrangement with live CoreAudio output (falling back to silent if unavailable).
     pub fn demo() -> Self {
         Self::demo_with_audio(true)
     }
 
+    /// Build the demo arrangement without opening audio hardware (used by `--screenshot` and tests).
     pub fn demo_offline() -> Self {
         Self::demo_with_audio(false)
     }
@@ -139,12 +183,13 @@ impl AppState {
         }
     }
 
-    /// Attach the platform UI wake callback for background worker completions.
+    /// Attach the platform UI wake callback ([`WakeFn`]) invoked from worker threads on completion.
     pub fn configure_background_jobs(&mut self, waker: WakeFn) {
         self.jobs.configure(waker);
     }
 
-    /// Cancel and join background workers and stop the audio stream cleanly before process exit.
+    /// Cooperatively cancel and join background workers and stop [`AudioHost`] before process exit.
+    ///
     /// Idempotent so AppKit's window-close and app-terminate hooks can both invoke it safely.
     pub fn shutdown(&mut self) {
         self.imports.cancel_all();
@@ -156,32 +201,34 @@ impl AppState {
         self.imports.pending_loading_count()
     }
 
-    /// Active timeline overlays for hover previews, pinned loading beacons, and error markers.
+    /// Active timeline [`ImportOverlay`]s for hover previews, pinned loading beacons, and errors.
     pub fn import_overlays(&self) -> Vec<ImportOverlay<'_>> {
         self.imports.overlays(Instant::now())
     }
 
-    /// Drain worker-built CPU mipmap pyramids to upload to the GPU before first paint.
+    /// Drain worker-built CPU [`MipPyramid`]s to upload to the GPU before first paint.
     pub fn take_pending_gpu_uploads(&mut self) -> Vec<(AudioAssetId, Arc<AudioData>, MipPyramid)> {
         self.imports.take_pending_gpu_uploads()
     }
 
-    /// True if `asset_id` is referenced by `AssetStore` or any active hover/queued import preview.
+    /// Returns `true` if `asset_id` is referenced by [`AssetStore`] or any active hover/queued
+    /// import preview (prevents premature GPU waveform cache eviction).
     pub fn retains_waveform_asset(&self, asset_id: AudioAssetId) -> bool {
         self.assets.get(asset_id).is_some() || self.imports.references_asset(asset_id)
     }
 
-    /// Read-only view of the pure document state; all mutations flow through `apply(Command)`.
+    /// Read-only view of the pure document; all mutations flow through [`Command`] application.
     pub fn project(&self) -> &Project {
         &self.project
     }
 
-    /// Read-only view of the non-undoable audio media pool.
+    /// Read-only view of the non-undoable audio media pool ([`AssetStore`]).
     pub fn assets(&self) -> &AssetStore {
         &self.assets
     }
 
-    /// Drop any media assets no longer referenced by the live project, active session, or history.
+    /// Drop assets from [`AssetStore`] no longer referenced by [`Project`], [`UndoHistory`], or
+    /// the active session's rollback snapshot.
     fn prune_unreferenced_assets(&mut self) {
         let project = &self.project;
         let undo = &self.undo;
@@ -205,12 +252,13 @@ impl AppState {
         self.bounce.status()
     }
 
-    /// True while a modal interactive pointer-drag session (clip, loop, gain, BPM) is active.
+    /// Returns `true` while a modal interactive pointer-drag session (clip, loop, gain, or BPM) is active.
     pub fn is_in_session(&self) -> bool {
         self.session.is_some()
     }
 
-    /// Central dispatch for all user-facing actions, gating session-incompatible edits in one place.
+    /// Central dispatch for user-facing [`AppAction`]s, enforcing
+    /// [`AppAction::allowed_during_session`] in one place. Returns `true` if state changed.
     pub fn perform(&mut self, action: AppAction) -> bool {
         if self.is_in_session() && !action.allowed_during_session() {
             return false;
@@ -267,7 +315,7 @@ impl AppState {
         }
     }
 
-    /// Open a modal interactive drag session (committing any prior session and closing scroll coalescing).
+    /// Open a modal interactive drag session, committing any prior session and ending scroll coalescing.
     pub(crate) fn begin_session(&mut self, kind: SessionKind) {
         self.commit_session();
         self.undo.break_scroll_coalesce();
@@ -277,8 +325,9 @@ impl AppState {
         });
     }
 
-    /// Apply a command within an open interactive drag session, coalescing into its `pre_edit`.
-    /// Returns `NoOp` if no session is active (e.g. after `Esc` cancel).
+    /// Apply a [`Command`] within an active drag session, lazily capturing one `pre_edit` snapshot
+    /// on the first non-`NoOp` mutation. Returns [`CommandOutcome::NoOp`] if no session is active
+    /// (e.g. after `Esc` cancel).
     pub(crate) fn apply_session_command(&mut self, cmd: Command) -> CommandOutcome {
         let Some(session) = &self.session else {
             return CommandOutcome::NoOp;
@@ -315,13 +364,14 @@ impl AppState {
         self.audio_dirty = true;
     }
 
-    /// Apply a standalone (non-session) `Command` and schedule audio engine synchronization.
+    /// Apply a standalone (non-session) [`Command`] and mark audio sync dirty on change.
     fn apply_command(&mut self, cmd: Command) -> CommandOutcome {
         self.undo.break_scroll_coalesce();
         self.apply_non_session(cmd, true)
     }
 
-    /// Apply a tempo scroll increment while coalescing rapid trackpad scroll events into one undo entry.
+    /// Apply a tempo scroll tick while coalescing rapid trackpad ticks within
+    /// [`SCROLL_UNDO_COALESCE_WINDOW`] into one undo entry.
     fn apply_tempo_scroll(&mut self, next_bpm: f64) -> CommandOutcome {
         let now = Instant::now();
         let capture = !self
@@ -403,7 +453,9 @@ impl AppState {
         bounce.start(project, assets, sample_rate, jobs)
     }
 
-    /// Drain all completed background jobs (bounces and asset decodes).
+    /// Drain completed background [`JobEvent`]s on the main thread (bounces and asset decodes).
+    ///
+    /// Decoded drops commit immediately when idle or remain staged until the active drag session ends.
     pub fn poll_jobs(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
@@ -468,6 +520,7 @@ impl AppState {
         self.audio.as_ref().is_some_and(|a| a.is_playing())
     }
 
+    /// Output device sample rate in Hz, falling back to [`DEFAULT_SAMPLE_RATE`] when offline.
     pub fn sample_rate(&self) -> u32 {
         self.audio
             .as_ref()
@@ -475,6 +528,8 @@ impl AppState {
             .unwrap_or(DEFAULT_SAMPLE_RATE)
     }
 
+    /// Returns `true` while decaying meters, transient bounce toasts, or active import overlays
+    /// require continuous display-link frames.
     pub fn is_animating(&self) -> bool {
         self.meters.is_active()
             || self.bounce.has_transient_feedback()
@@ -522,7 +577,8 @@ impl AppState {
         }
     }
 
-    /// Finalize an active interactive session (resolving clip overlaps and pushing one undo step).
+    /// Finalize an active drag session: resolves clip overlaps for clip drags, pushes one
+    /// coalesced undo step, prunes unreachable assets, and flushes deferred ready imports.
     pub fn commit_session(&mut self) {
         if let Some(drag) = self.clip_drag() {
             self.apply_session_command(Command::ResolveClipOverlaps(drag.clip_id));
@@ -537,8 +593,8 @@ impl AppState {
         self.flush_ready_imports();
     }
 
-    /// Abort an in-flight interactive drag session (e.g. on `Esc`), rolling back to its
-    /// pre-drag snapshot without polluting undo or redo history.
+    /// Abort an in-flight drag session (e.g. on `Esc`), rolling back to its `pre_edit` snapshot
+    /// without polluting undo or redo history, then flushing deferred ready imports.
     pub fn cancel_session(&mut self) -> bool {
         let Some(session) = self.session.take() else {
             return false;
@@ -551,7 +607,7 @@ impl AppState {
         true
     }
 
-    /// Loop the selected clip if one is selected (and not already looped); otherwise toggle loop.
+    /// Loop the selected clip if one is selected and not already looped; otherwise toggle loop.
     fn toggle_or_loop_selection(&mut self) -> bool {
         if let Some(clip) = self.selected_clip.and_then(|id| self.project.clip(id)) {
             let start = clip.start;
@@ -570,8 +626,9 @@ impl AppState {
         self.apply_command(Command::ToggleLoop) != CommandOutcome::NoOp
     }
 
-    /// Place the insert marker without interrupting active playback.
-    /// When stopped, also moves the playhead and pause position so Space/clock stay in sync.
+    /// Move `insert_marker` (clamped `>= Tick::ZERO`) without interrupting active playback.
+    ///
+    /// When stopped, also aligns `playhead` and `paused_playhead` so Space and the clock stay in sync.
     pub fn place_insert_marker(&mut self, tick: Tick) {
         let clamped = tick.max(Tick::ZERO);
         self.cursor.insert_marker = clamped;
@@ -581,7 +638,8 @@ impl AppState {
         }
     }
 
-    /// Seek directly from the ruler (updates both live playhead and insert marker without auto-playing).
+    /// Seek directly from the beat ruler (clamped `>= Tick::ZERO`), updating live playhead, pause
+    /// position, and insert marker without auto-playing.
     pub fn seek_ruler(&mut self, tick: Tick) {
         let clamped = tick.max(Tick::ZERO);
         self.cursor.paused_playhead = clamped;
@@ -616,7 +674,7 @@ impl AppState {
         self.cursor.playhead = self.cursor.insert_marker;
     }
 
-    /// Push pending project edits to the audio thread and reclaim any retired snapshot.
+    /// Publish pending project edits to [`AudioHost`] via triple buffer, or reclaim a retired snapshot.
     pub fn flush_audio_sync(&mut self) {
         let Some(audio) = self.audio.as_mut() else {
             self.audio_dirty = false;
@@ -630,7 +688,8 @@ impl AppState {
         }
     }
 
-    /// Pull 120 Hz interpolated playhead, atomic meters, and background bounce status.
+    /// Pull interpolated playhead and atomic [`tempo_core::Telemetry`] meters on the display tick,
+    /// and expire transient bounce/import feedback.
     pub fn sync_from_audio(&mut self) {
         let now = Instant::now();
         let dt_sec = self.meters.dt_since(now);
@@ -652,6 +711,7 @@ impl AppState {
             .update_from_telemetry(telemetry, track_count, dt_sec);
     }
 
+    /// Clamp vertical viewport scroll after window resizes (`timeline_h` in logical px).
     pub fn on_resize(&mut self, timeline_h: f32) {
         self.viewport
             .clamp_scroll(self.project.tracks.len(), timeline_h.max(0.0));
@@ -675,6 +735,7 @@ impl AppState {
         };
         let track_id = clip.track_id;
         let next_start = clip.end();
+        // Apply duplicate + overlap punch under one pre-edit snapshot so Cmd+D undoes in one step.
         let pre_edit = self.capture_undo_entry();
         let CommandOutcome::CreatedClip(new_id) = self.project.apply(
             Command::DuplicateClip {
@@ -716,8 +777,10 @@ impl AppState {
         had
     }
 
-    /// Update speculative background decode and live timeline preview while dragging a Finder file.
-    /// Performs zero disk I/O on the main thread; returns `(accepted, visual_changed)`.
+    /// Update speculative background decode and live timeline preview while dragging a Finder file
+    /// (`pos` and `timeline_bounds` in window-space logical px).
+    ///
+    /// Performs zero main-thread disk I/O; returns `(accepted, visual_changed)`.
     pub fn on_drag_hover(
         &mut self,
         path: PathBuf,
@@ -732,13 +795,13 @@ impl AppState {
             .on_drag_hover(path, target, &mut self.jobs, Instant::now())
     }
 
-    /// Clear any active Finder drag-hover preview and cancel its in-flight decode if not dropped.
+    /// Clear any active Finder drag-hover preview and cooperatively cancel its decode if not dropped.
     pub fn on_drag_exit(&mut self) -> bool {
         self.imports.on_drag_exit()
     }
 
     /// Commit an already-preloaded Finder file immediately, or pin a loading beacon while decoding
-    /// on the worker pool (zero main-thread disk I/O).
+    /// on [`JobRunner`] (zero main-thread disk I/O).
     fn queue_audio_import(
         &mut self,
         path: PathBuf,
@@ -824,6 +887,8 @@ impl AppState {
         }
     }
 
+    /// Dispatch a character keyboard shortcut via [`Self::perform`]; `cursor`, `timeline_bounds`,
+    /// and `logical_w` are in window-space logical px.
     pub fn handle_char_key(
         &mut self,
         key: &str,
@@ -943,8 +1008,8 @@ mod tests {
         assert!(app.assets().get(asset_id).is_none());
         assert!(!app.perform(AppAction::Redo));
 
-        // Second scenario: an imported clip is deleted and pushed to the oldest slot of undo history,
-        // then evicted when a coalesced BPM scroll commits via `commit_session` (idle path).
+        // Second scenario: an imported clip is deleted and pushed to the oldest slot of undo
+        // history, then evicted when a BPM scroll tick pushes a new undo entry.
         app.commit_session();
         assert!(app.insert_decoded_audio("evict.wav".to_string(), audio, None, None));
         let clip2 = app.selected_clip.unwrap();

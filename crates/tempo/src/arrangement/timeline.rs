@@ -1,3 +1,5 @@
+//! Arrangement timeline canvas: track lanes, adaptive beat grid, clip layering, and cursors.
+
 use tempo_core::{AudioClip, ClipId, Project, Tick};
 
 use crate::app::AppState;
@@ -9,7 +11,7 @@ use crate::arrangement::{for_each_grid_line, snap_px, timeline_id, zoom_from_pin
 use crate::ui::{CursorHint, Element, PaintCx, PrepaintCx, Rect, canvas};
 use crate::viewport::{GridLevels, Viewport};
 
-/// Yield `(clip, track_index, is_selected)` with the selected clip last so it wins hit-testing and z-order.
+/// Yield `(clip, track_index, is_selected)` with the selected clip last so it paints on top and wins reverse-order hit-testing.
 fn clips_selected_last<'a>(
     project: &'a Project,
     selected_clip: Option<ClipId>,
@@ -26,7 +28,7 @@ fn clips_selected_last<'a>(
     unselected.chain(selected)
 }
 
-/// Timeline canvas: track lanes, adaptive beat grid, interactive clip editing, and pan/zoom.
+/// Build the timeline [`Element`]: track lanes, adaptive grid, interactive clips, import overlays, and pan/zoom.
 pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a {
     let project = app.project();
     let assets = app.assets();
@@ -98,6 +100,7 @@ fn prepaint_background(bounds: Rect, cx: &mut PrepaintCx<AppState>) {
         if ev.zoom_mod {
             zoom_from_scroll(&mut app.viewport, ev.x, ev.bounds.x, ev.dy);
         } else if ev.shift && ev.dx.abs() < 0.01 {
+            // Map Shift + vertical mouse wheel to horizontal pan when no native dx is reported.
             let count = app.project().tracks.len();
             app.viewport.pan(ev.dy, 0.0, count, ev.bounds.h);
         } else {

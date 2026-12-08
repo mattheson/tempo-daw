@@ -1,3 +1,7 @@
+//! Instanced GPU waveform renderer (`shaders/waveform.wgsl`) combining raw mono PCM (zoomed in)
+//! with a CPU-built 5-level `(min, max, mean_sq, count)` [`MipPyramid`] (zoomed out) for
+//! alias-free Peak+RMS rendering across all zoom levels.
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -9,22 +13,34 @@ use crate::gpu::{InstanceBuffer, create_ui_pipeline};
 use crate::quad::{ClipRect, Color};
 
 const WAVEFORM_SHADER_SRC: &str = include_str!("shaders/waveform.wgsl");
+// Samples per mip bucket for levels 0..5. The fragment shader picks a level with
+// `stride <= spp_phys / 2` so every physical pixel column integrates at least two buckets.
 const MIP_STRIDES: [u32; 5] = [16, 64, 256, 1024, 4096];
 
-/// GPU waveform instance matching `WaveformInstance` in `shaders/waveform.wgsl` (64 bytes).
+/// GPU waveform instance matching `WaveformInstance` in `shaders/waveform.wgsl` (64 bytes,
+/// 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct WaveformInstance {
+    /// `[x, y, width, height]` in logical points, top-left origin.
     pub bounds: [f32; 4],
+    /// Linear RGBA waveform tint color.
     pub color: [f32; 4],
+    /// `[min_x, min_y, max_x, max_y]` clip rectangle in logical points.
     pub clip_rect: [f32; 4],
+    /// Integer part of the left-edge sample origin in asset-native samples (split from
+    /// [`Self::start_sample_frac`] to avoid `f32` precision loss on long recordings).
     pub start_sample_int: u32,
+    /// Sub-sample fractional offset in `[0.0, 1.0)` at the left edge.
     pub start_sample_frac: f32,
+    /// Asset-native samples spanned by one logical point (divided by `scale_factor` in-shader).
     pub samples_per_logical_px: f32,
+    /// Linear amplitude gain applied before clamping to `±0.95` of half-height.
     pub gain: f32,
 }
 
-/// CPU-side list of waveform instances collected in painter's order.
+/// CPU-side list of [`WaveformInstance`]s collected in painter's order alongside the deduplicated
+/// [`AudioAssetId`]s referenced in the current frame.
 #[derive(Default)]
 pub struct WaveformBatch {
     instances: Vec<WaveformInstance>,
@@ -37,6 +53,11 @@ impl WaveformBatch {
         self.assets.clear();
     }
 
+    /// Append one waveform quad in logical points, returning its instance index or `None` if
+    /// `w <= 0.0` or `h <= 0.0`.
+    ///
+    /// `start_sample` (asset-native samples, clamped `>= 0.0`) is split into integer and
+    /// fractional parts to preserve sub-sample accuracy on long files.
     #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
@@ -84,14 +105,17 @@ impl WaveformBatch {
     }
 }
 
+/// Uniform metadata at `@group(1) @binding(0)` matching `AssetMeta` in `shaders/waveform.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct AssetMeta {
+    /// `[pcm_len, 0, 0, 0]`.
     info: [u32; 4],
+    /// Per-level `[offset, len, stride, 0]` descriptors for strides `[16, 64, 256, 1024, 4096]`.
     levels: [[u32; 4]; 5],
 }
 
-/// Ready-to-bind GPU waveform buffers (PCM, 5-level mip pyramid, metadata, and bind group).
+/// Ready-to-bind GPU waveform buffers (raw mono PCM, 5-level mip pyramid, metadata, and bind group).
 struct GpuWaveformAsset {
     data_ptr: usize,
     _pcm_buf: wgpu::Buffer,
@@ -101,14 +125,22 @@ struct GpuWaveformAsset {
 }
 
 /// Precomputed 5-level `(min, max, mean_sq, count)` CPU waveform mipmap pyramid.
+///
+/// Pure CPU data built off the main thread via [`build_mip_pyramid`] and staged onto the GPU
+/// through [`WaveformPipeline::upload_asset`].
 pub struct MipPyramid {
+    /// Number of mono PCM samples covered (`>= 1`; empty inputs become a single `0.0` sample).
     pub pcm_len: usize,
+    /// Flattened `(min_peak, max_peak, mean_sq, sample_count)` buckets across all 5 levels.
     pub entries: Vec<[f32; 4]>,
+    /// Per-level `[offset, len, stride, 0]` table matching `AssetMeta.levels` in `waveform.wgsl`.
     pub levels: [[u32; 4]; 5],
 }
 
 /// Build the 5-level `(min, max, mean_sq, count)` waveform mipmap pyramid on the CPU at strides
 /// `[16, 64, 256, 1024, 4096]`, matching the layout read by `shaders/waveform.wgsl`.
+///
+/// Empty slices substitute a single `0.0` sample so downstream GPU storage bindings remain non-empty.
 pub fn build_mip_pyramid(pcm: &[f32]) -> MipPyramid {
     let fallback_zero = [0.0f32];
     let pcm = if pcm.is_empty() { &fallback_zero[..] } else { pcm };
@@ -124,7 +156,7 @@ pub fn build_mip_pyramid(pcm: &[f32]) -> MipPyramid {
 
     let mut entries = Vec::with_capacity(total_entries as usize);
 
-    // Level 0: reduce 16 raw mono PCM samples into one (min, max, mean_sq, count) entry.
+    // Level 0: reduce 16 raw mono PCM samples into one `(min, max, mean_sq, count)` bucket.
     for chunk in pcm.chunks(16) {
         let mut lo = chunk[0];
         let mut hi = lo;
@@ -138,7 +170,7 @@ pub fn build_mip_pyramid(pcm: &[f32]) -> MipPyramid {
         entries.push([lo, hi, sum_sq / count.max(1.0), count]);
     }
 
-    // Levels 1..5: reduce 4 entries from the previous mip level into 1 coarser entry.
+    // Levels 1..5: weight each child's `mean_sq` by its `count` so partial tail chunks keep exact RMS.
     for k in 1..5 {
         let prev_start = levels[k - 1][0] as usize;
         let prev_len = levels[k - 1][1] as usize;
@@ -189,6 +221,8 @@ fn create_initialized_buffer(
     buf
 }
 
+/// Instanced waveform renderer caching per-asset GPU buffers (`pcm`, `mip`, `meta`) at
+/// `@group(1)` keyed by [`AudioAssetId`].
 pub struct WaveformPipeline {
     render_pipeline: wgpu::RenderPipeline,
     asset_bgl: wgpu::BindGroupLayout,
@@ -266,13 +300,16 @@ impl WaveformPipeline {
         }
     }
 
-    /// Evict GPU buffers for assets no longer present in `AssetStore`.
+    /// Evict GPU buffers for assets no longer retained by `keep`.
     pub fn retain_assets(&mut self, keep: impl Fn(AudioAssetId) -> bool) {
         self.assets.retain(|&id, _| keep(id));
     }
 
-    /// Upload Level-0 mono PCM and its 5-level mipmap pyramid (reusing `prebuilt` when available
-    /// so decoded assets never run CPU peak reduction on the main thread).
+    /// Upload Level-0 mono PCM and its 5-level [`MipPyramid`] for `asset_id`.
+    ///
+    /// Reuses `prebuilt` when its [`MipPyramid::pcm_len`] matches so decoded assets avoid
+    /// main-thread CPU peak reduction, skips re-upload when the cached `Arc<AudioData>` address is
+    /// unchanged, and clamps samples to the device's storage-buffer binding limit.
     // TODO: For multi-hour stems exceeding `max_storage_buffer_binding_size`, stream only the
     // visible raw-PCM window when zoomed in below 32 spp while keeping the compact mip pyramid resident.
     pub fn upload_asset(

@@ -1,3 +1,8 @@
+//! Wait-free SPSC three-slot triple buffer for control-to-RT snapshot handoff.
+//!
+//! Transfers owned `T: Send` values where the reader ([`TripleBufferRx`]) never allocates, locks,
+//! or executes `Drop` on `T`, and the writer ([`TripleBufferTx`]) reclaims retired values promptly.
+
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -6,24 +11,30 @@ use std::sync::atomic::{AtomicU8, Ordering};
 const DIRTY_BIT: u8 = 0b100;
 const SLOT_MASK: u8 = 0b011;
 
-/// Wait-free SPSC 3-slot triple buffer for transferring owned `T: Send` values where the reader
-/// never allocates, locks, or runs `Drop` on `T`.
+/// Shared 3-slot storage backing a [`TripleBufferTx`] / [`TripleBufferRx`] pair.
+///
+/// The reader never allocates, locks, or drops `T`; retired values are swapped back into the
+/// handoff slot so the writer can reclaim them via [`TripleBufferTx::reclaim`].
 struct TripleBuffer<T> {
     slots: [UnsafeCell<Option<T>>; 3],
     /// Low 2 bits hold the handoff slot index (`0..3`); `DIRTY_BIT` is set when `published`
-    /// contains a fresh `Some(T)` not yet taken by the reader.
+    /// contains a fresh `Some(T)` not yet pulled by the reader.
     published: AtomicU8,
 }
 
-// SAFETY: Accessed strictly through the `!Clone` SPSC `(TripleBufferTx, TripleBufferRx)` pair.
-// At every instant `{writer_slot, published & SLOT_MASK, reader_slot}` is a permutation of
-// `{0, 1, 2}`: the writer exclusively touches `slots[writer_slot]` (and `slots[published]` only
-// after swapping it into `writer_slot`), while the reader exclusively touches `slots[reader_slot]`.
-// Ownership transfers across threads via `AcqRel` atomic swaps on `published`.
+// SAFETY: Accessed strictly through the `!Clone`, `!Sync` SPSC `(TripleBufferTx, TripleBufferRx)`
+// pair. At every instant `{writer_slot, published & SLOT_MASK, reader_slot}` is a permutation of
+// `{0, 1, 2}`: the writer exclusively touches `slots[writer_slot]` (and touches the previous
+// `published` slot only after swapping it into `writer_slot`), while the reader exclusively
+// touches `slots[reader_slot]`. Ownership transfers across threads via `Ordering::AcqRel` swaps
+// on `published`.
 unsafe impl<T: Send> Sync for TripleBuffer<T> {}
 
-/// Write half of a wait-free SPSC triple buffer.
-/// `!Clone` + `!Sync` + `&mut self` methods statically enforce single-producer access.
+/// Write half of a wait-free SPSC triple buffer (control / producer thread).
+///
+/// `!Clone` + `!Sync` + `&mut self` methods statically enforce single-producer access. Calling
+/// [`TripleBufferTx::publish`] or [`TripleBufferTx::reclaim`] drops displaced or retired `T`
+/// values on the producer thread so the consumer thread never frees memory.
 pub struct TripleBufferTx<T> {
     shared: Arc<TripleBuffer<T>>,
     writer_slot: u8,
@@ -32,9 +43,11 @@ pub struct TripleBufferTx<T> {
     _not_sync: PhantomData<Cell<()>>,
 }
 
-/// Read half of a wait-free SPSC triple buffer.
-/// `!Clone` + `!Sync` + `&mut self` methods statically enforce single-consumer access, and none of
-/// its runtime methods allocate, lock, or run `Drop` on `T`.
+/// Read half of a wait-free SPSC triple buffer (CoreAudio RT / consumer thread).
+///
+/// `!Clone` + `!Sync` + `&mut self` methods statically enforce single-consumer access. Neither
+/// [`TripleBufferRx::pull`] nor [`TripleBufferRx::get`] ever allocates, locks, or runs `Drop` on
+/// `T`.
 pub struct TripleBufferRx<T> {
     shared: Arc<TripleBuffer<T>>,
     reader_slot: u8,
@@ -42,7 +55,8 @@ pub struct TripleBufferRx<T> {
     _not_sync: PhantomData<Cell<()>>,
 }
 
-/// Create a linked wait-free SPSC `(TripleBufferTx, TripleBufferRx)` pair seeded with `initial`.
+/// Create a linked wait-free SPSC `(`[`TripleBufferTx`]`, `[`TripleBufferRx`]`)` pair seeded with
+/// `initial`.
 pub fn triple_buffer<T: Send>(initial: T) -> (TripleBufferTx<T>, TripleBufferRx<T>) {
     let shared = Arc::new(TripleBuffer {
         slots: [
@@ -68,7 +82,9 @@ pub fn triple_buffer<T: Send>(initial: T) -> (TripleBufferTx<T>, TripleBufferRx<
 
 impl<T: Send> TripleBufferTx<T> {
     /// Publish `value` (latest-state-wins) and immediately drop any displaced or previously
-    /// retired value on this thread.
+    /// retired value on the producer thread.
+    ///
+    /// Synchronizes with the reader via an [`Ordering::AcqRel`] swap on the handoff slot.
     pub fn publish(&mut self, value: T) {
         // SAFETY: `self.writer_slot` is exclusively owned by this `!Clone` `&mut self` writer.
         unsafe {
@@ -81,7 +97,8 @@ impl<T: Send> TripleBufferTx<T> {
         self.writer_slot = prev & SLOT_MASK;
         self.pending_reclaim = true;
 
-        // Drop whatever retired or unconsumed value was parked in `prev` immediately on the writer thread.
+        // Drop whatever retired or unconsumed value was parked in `prev` on this thread so the
+        // reader never frees heap memory (e.g. `ArrangementSnapshot` vectors or `Arc<AudioData>`).
         // SAFETY: `self.writer_slot` is now exclusively owned by this writer after the `AcqRel` swap.
         unsafe {
             (*self.shared.slots[self.writer_slot as usize].get()).take();
@@ -89,7 +106,10 @@ impl<T: Send> TripleBufferTx<T> {
     }
 
     /// Reclaim and drop the previous value retired by the reader once it has swapped onto the
-    /// latest published value. Returns `true` if a retired value was freed.
+    /// latest published value.
+    ///
+    /// Returns `true` if a retired value was freed on this thread. Safe to poll periodically from
+    /// the control thread even when no new [`TripleBufferTx::publish`] calls occur.
     pub fn reclaim(&mut self) -> bool {
         if !self.pending_reclaim {
             return false;
@@ -117,8 +137,11 @@ impl<T: Send> TripleBufferTx<T> {
 }
 
 impl<T: Send> TripleBufferRx<T> {
-    /// Swap in the latest published value if one is pending (wait-free, zero allocations or drops).
-    /// Returns `true` if a new value became active.
+    /// Swap in the latest published value if one is pending (RT-safe: wait-free, zero allocations,
+    /// zero drops).
+    ///
+    /// Returns `true` if a new value became active. The retired value is parked in the handoff
+    /// slot for [`TripleBufferTx::reclaim`] to drop on the producer thread.
     pub fn pull(&mut self) -> bool {
         if (self.shared.published.load(Ordering::Acquire) & DIRTY_BIT) != 0 {
             let prev = self
@@ -132,7 +155,7 @@ impl<T: Send> TripleBufferRx<T> {
         }
     }
 
-    /// Borrow the currently active value on the reader thread.
+    /// Borrow the currently active value on the consumer thread (RT-safe, wait-free).
     pub fn get(&self) -> &T {
         // SAFETY: `self.reader_slot` is exclusively owned by this `!Clone` reader and always
         // holds `Some(T)` (seeded in `triple_buffer`, and `pull()` only swaps in dirty slots

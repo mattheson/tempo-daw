@@ -1,3 +1,5 @@
+//! Decoded PCM audio storage ([`AudioData`]) and cooperative Symphonia file decoding.
+
 use std::fs::File;
 use std::path::Path;
 
@@ -11,13 +13,18 @@ use symphonia::core::probe::Hint;
 
 use crate::dsp::sanitize_internal_sample;
 
-/// Immutable decoded PCM audio shared zero-copy between GPU waveform rendering and audio playback.
+/// Immutable decoded PCM audio shared zero-copy across playback, bounce, and GPU waveforms.
+///
+/// Decoded on background worker threads and shared via `Arc`; never mutated after construction so
+/// the CoreAudio RT thread can read sample slices lock-free.
 #[derive(Debug)]
 pub struct AudioData {
+    /// Asset native sample rate in Hz (falls back to `48_000` Hz if container metadata omits it).
     pub sample_rate: u32,
-    /// Planar channels (`channels[ch][frame]`), all of length `frame_count()`.
+    /// Planar `f32` channels (`channels[ch][frame]`), capped at 2 channels and pre-sanitized via
+    /// [`sanitize_internal_sample`], each of length [`AudioData::frame_count`].
     pub channels: Vec<Vec<f32>>,
-    /// Mono mixdown used for GPU waveform mipmap generation.
+    /// Mono `f32` mixdown (`0.5 * (L + R)` for stereo) used for GPU waveform mipmap generation.
     pub mono_mix: Vec<f32>,
 }
 
@@ -30,16 +37,22 @@ impl AudioData {
         self.channels.len()
     }
 
+    /// Total duration in seconds at this asset's native [`AudioData::sample_rate`].
     pub fn duration_seconds(&self) -> f64 {
         self.frame_count() as f64 / self.sample_rate.max(1) as f64
     }
 
     /// Decode a WAV, MP3, FLAC, or OGG file into planar `f32` channels and a mono mixdown.
+    ///
+    /// Enables gapless trimming and sanitizes every sample via [`sanitize_internal_sample`].
     pub fn decode_file(path: &Path) -> Result<Self, String> {
         Self::decode_file_cancellable(path, || false)
     }
 
-    /// Decode a WAV, MP3, FLAC, or OGG file, cooperatively aborting whenever `is_cancelled()` becomes `true`.
+    /// Decode a WAV, MP3, FLAC, or OGG file, cooperatively aborting when `is_cancelled()` is `true`.
+    ///
+    /// Cancellation is polled before opening the file and before each packet read. All decoded
+    /// samples are passed through [`sanitize_internal_sample`] and capped to mono or stereo.
     pub fn decode_file_cancellable(
         path: &Path,
         mut is_cancelled: impl FnMut() -> bool,

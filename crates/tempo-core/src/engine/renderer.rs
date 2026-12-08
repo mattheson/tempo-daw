@@ -1,3 +1,6 @@
+//! Pure, zero-allocation stereo audio renderer ([`AudioRenderer`]) shared by realtime playback,
+//! offline WAV bounce, and unit tests.
+
 use crate::dsp::{
     MAX_BLOCK_SIZE, Smoother, StereoBuffer, clip_edge_fade, sanitize_slice, sanitize_track_slice,
 };
@@ -6,7 +9,8 @@ use crate::model::TrackId;
 use super::snapshot::{ArrangementSnapshot, SnapshotClip};
 use super::telemetry::{AudibleSlice, MAX_METER_TRACKS, Telemetry, measure_stereo_block};
 
-/// One monotonic time range inside a rendered audio block (loop-wrap safe).
+/// One monotonic half-open interval `[start_sample, start_sample + frames)` in output-device
+/// sample frames that never crosses a loop boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TransportSlice {
     start_sample: u64,
@@ -14,11 +18,13 @@ struct TransportSlice {
     wrapped_loop: bool,
 }
 
-/// Pure transport clock with loop-boundary monotonic slicing.
+/// Pure sample-domain transport clock with loop-boundary monotonic slicing.
 #[derive(Clone, Copy, Debug, Default)]
 struct Transport {
+    /// Authoritative playhead position in output-device sample frames.
     playhead_samples: u64,
-    /// Render cursor that advances through pause fade-out tails while `playhead_samples` stays parked.
+    /// Render cursor (output-device frames) that keeps advancing through pause fade-out tails
+    /// while `playhead_samples` stays parked.
     render_pos: u64,
     is_playing: bool,
     loop_start: u64,
@@ -33,7 +39,9 @@ impl Transport {
         self.loop_enabled = enabled && end > start;
     }
 
-    /// Advance up to `max_frames` monotonically without ever crossing `loop_end`.
+    /// Return the next monotonic [`TransportSlice`] of up to `max_frames` without crossing
+    /// `loop_end`, paired with the cursor position after the slice (wrapping to `loop_start` on
+    /// boundary hit).
     fn next_slice(&self, start_sample: u64, max_frames: usize) -> (TransportSlice, u64) {
         if max_frames == 0 {
             return (
@@ -108,19 +116,29 @@ struct TrackMixBlock<'a> {
     pan_r: &'a [f32],
 }
 
-/// Audible timing metadata for a single realtime `render_block_timed` call.
+/// Audible DAC presentation timing and command generations for a single realtime
+/// [`AudioRenderer::render_block_timed`] call.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BlockTiming {
+    /// Monotonic nanoseconds since [`super::host::AudioHost`] startup when frame 0 of this block
+    /// becomes audible at the DAC.
     pub block_start_ns: u64,
     pub seek_gen: u64,
     pub play_gen: u64,
 }
 
-/// Pure, zero-alloc, pull-based audio renderer shared by realtime playback, unit tests, and offline bounce.
+/// Pure, zero-allocation, pull-based stereo audio renderer shared by realtime playback, unit
+/// tests, and offline bounce.
+///
+/// # Thread / RT Contract
+/// [`AudioRenderer::new`] allocates fixed-size scratch buffers and smoother slots for up to
+/// [`MAX_METER_TRACKS`] tracks. Every method after construction is RT-safe (zero heap allocation,
+/// zero locks, zero drops).
 pub struct AudioRenderer {
     sample_rate: u32,
     transport: Transport,
-    /// Slots kept aligned 1:1 with `snapshot.tracks[0..active_slot_count]` by `sync_snapshot`.
+    /// Per-track smoother slots aligned 1:1 with `snapshot.tracks[0..active_slot_count]` by
+    /// [`AudioRenderer::sync_snapshot`].
     track_slots: Vec<TrackSmootherSlot>,
     scratch_slots: Vec<TrackSmootherSlot>,
     active_slot_count: usize,
@@ -137,6 +155,10 @@ pub struct AudioRenderer {
 }
 
 impl AudioRenderer {
+    /// Allocate fixed-capacity scratch buffers and smoother state seeded from `initial_snapshot`.
+    ///
+    /// `sample_rate` is clamped to `>= 1` Hz. Call on the control or worker thread before entering
+    /// the RT audio loop.
     pub fn new(sample_rate: u32, initial_snapshot: &ArrangementSnapshot) -> Self {
         let sample_rate = sample_rate.max(1);
         let sr = sample_rate as f32;
@@ -187,6 +209,7 @@ impl AudioRenderer {
         }
     }
 
+    /// Current playhead position in output-device sample frames.
     pub fn playhead_samples(&self) -> u64 {
         self.transport.playhead_samples
     }
@@ -195,6 +218,8 @@ impl AudioRenderer {
         self.transport.render_pos
     }
 
+    /// Restore `render_pos` without moving `playhead_samples` so pause fade-out tails continue
+    /// from the outgoing position after a same-block seek + pause.
     pub fn restore_render_pos(&mut self, pos: u64) {
         self.transport.render_pos = pos;
     }
@@ -203,6 +228,7 @@ impl AudioRenderer {
         self.transport.is_playing
     }
 
+    /// Return `true` while playing or while a pause fade-out tail remains above the `1e-5` floor.
     pub fn is_audible(&self) -> bool {
         self.transport.is_playing || self.play_fade.current() > 1e-5
     }
@@ -225,12 +251,14 @@ impl AudioRenderer {
         self.play_fade.set_target(0.0);
     }
 
+    /// Jump both `playhead_samples` and `render_pos` to `sample` (output-device frames).
     pub fn seek(&mut self, sample: u64) {
         self.transport.playhead_samples = sample;
         self.transport.render_pos = sample;
     }
 
-    /// Rescale playhead when BPM changes live, preserving musical position atomically.
+    /// Rescale the sample playhead by `old_bpm / new_bpm` on live tempo edits to preserve musical
+    /// position atomically on the RT thread.
     pub fn rescale_for_bpm(&mut self, old_bpm: f64, new_bpm: f64) {
         let ratio = old_bpm / new_bpm;
         let rescaled = (self.transport.playhead_samples as f64 * ratio).round() as u64;
@@ -238,7 +266,8 @@ impl AudioRenderer {
         self.transport.render_pos = rescaled;
     }
 
-    /// Configure the renderer for linear offline bounce starting at `start_sample` at unity gain.
+    /// Configure the renderer for linear offline bounce from `start_sample` (output-device frames)
+    /// at unity gain with looping disabled.
     pub fn start_offline(&mut self, start_sample: u64) {
         self.transport.is_playing = true;
         self.transport.playhead_samples = start_sample;
@@ -248,8 +277,12 @@ impl AudioRenderer {
         self.play_fade.reset(1.0);
     }
 
-    /// Begin an overlap crossfade from `old_pos` into the current `render_pos`.
-    /// When `force` is false (rapid ruler scrubbing), an already-fresh crossfade is preserved.
+    /// Begin a raised-cosine overlap crossfade (`SEEK_XFADE_MS`) from `old_pos` (output-device
+    /// frames) into current `render_pos`.
+    ///
+    /// When `force` is `false` (rapid ruler scrubbing), an active crossfade under 50% complete is
+    /// preserved to avoid re-triggering clicks. `max_clip_start` excludes clips starting at or
+    /// after `loop_end` from the outgoing loop-wrap tail.
     pub fn start_crossfade(&mut self, old_pos: u64, force: bool, max_clip_start: Option<u64>) {
         if !force {
             if let Some(existing) = self.seek_xfade {
@@ -266,7 +299,11 @@ impl AudioRenderer {
         });
     }
 
-    /// Align per-track smoothers 1:1 with `snapshot.tracks` (preserving state by `TrackId`) and update loop bounds.
+    /// Align per-track smoothers 1:1 with `snapshot.tracks` (preserving state by [`TrackId`]) and
+    /// update loop bounds (RT-safe).
+    ///
+    /// Snaps smoother values immediately while inaudible so mute or gain edits made while paused
+    /// never leak a transient burst on resume.
     pub fn sync_snapshot(&mut self, snapshot: &ArrangementSnapshot) {
         self.transport.set_loop(
             snapshot.loop_start_sample,
@@ -302,7 +339,7 @@ impl AudioRenderer {
         self.active_slot_count = next_count;
     }
 
-    /// Render up to `MAX_BLOCK_SIZE` planar stereo frames into `out`.
+    /// Render up to [`MAX_BLOCK_SIZE`] planar stereo frames into `out` (RT-safe).
     pub fn render_block(
         &mut self,
         snapshot: &ArrangementSnapshot,
@@ -313,8 +350,9 @@ impl AudioRenderer {
         self.render_block_inner(snapshot, out, frames, telemetry, None);
     }
 
-    /// Render up to `MAX_BLOCK_SIZE` planar stereo frames and record each monotonic playing slice
-    /// with its audible DAC presentation interval into `telemetry`.
+    /// Render up to [`MAX_BLOCK_SIZE`] planar stereo frames and push each monotonic playing slice
+    /// with its half-open DAC presentation interval `[start_ns, end_ns)` into `telemetry`
+    /// (RT-safe).
     pub(crate) fn render_block_timed(
         &mut self,
         snapshot: &ArrangementSnapshot,
@@ -632,6 +670,8 @@ impl AudioRenderer {
     }
 }
 
+/// Map stereo pan in `[-1.0, 1.0]` to constant-power linear `(left, right)` gains normalized to
+/// `(1.0, 1.0)` at center (`0.0`).
 #[inline]
 fn constant_power_pan(pan: f32) -> (f32, f32) {
     let angle = (pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * std::f32::consts::PI;
@@ -641,6 +681,8 @@ fn constant_power_pan(pan: f32) -> (f32, f32) {
     )
 }
 
+/// Linearly interpolate `channel` at fractional asset-native frame index `pos`, returning `0.0`
+/// for negative, `NaN`, or out-of-bounds positions.
 #[inline]
 fn sample_channel_lerp(channel: &[f32], pos: f64) -> f32 {
     if !(pos >= 0.0) || channel.is_empty() {
@@ -656,6 +698,8 @@ fn sample_channel_lerp(channel: &[f32], pos: f64) -> f32 {
     s0 + (s1 - s0) * frac
 }
 
+/// Mix the overlap between `clip` and `[slice_start, slice_start + slice_frames)` (output-device
+/// frames) into `out` using linear resampling and [`clip_edge_fade`].
 fn mix_clip_into_stereo(
     clip: &SnapshotClip,
     slice_start: u64,

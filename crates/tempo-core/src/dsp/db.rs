@@ -1,8 +1,13 @@
-/// Amplitude floor below which `linear_to_db` yields `-inf` (-120 dBFS).
+//! Linear-amplitude / dBFS conversions and normalized meter scaling.
+
+/// Linear amplitude floor (`1e-6`, `-120 dBFS`) at or below which [`linear_to_db`] yields
+/// [`f32::NEG_INFINITY`].
 pub const SILENCE_FLOOR_LINEAR: f32 = 1e-6;
 
-/// Convert a linear amplitude (`>= 0`) to decibels relative to full scale (dBFS).
-/// Returns `f32::NEG_INFINITY` for non-finite values or amplitudes at/below `SILENCE_FLOOR_LINEAR`.
+/// Convert a linear amplitude (`>= 0.0`) to decibels relative to full scale (`dBFS`).
+///
+/// Returns [`f32::NEG_INFINITY`] for non-finite values or amplitudes at or below
+/// [`SILENCE_FLOOR_LINEAR`].
 #[inline]
 pub fn linear_to_db(linear: f32) -> f32 {
     if !linear.is_finite() || linear <= SILENCE_FLOOR_LINEAR {
@@ -12,8 +17,9 @@ pub fn linear_to_db(linear: f32) -> f32 {
     }
 }
 
-/// Convert a decibel value (`dB`) to a linear amplitude multiplier.
-/// Returns `0.0` for `NaN` or `-inf`.
+/// Convert a decibel value (`dB`) to a linear amplitude multiplier (`10^(db / 20)`).
+///
+/// Returns `0.0` for `NaN` or [`f32::NEG_INFINITY`], and [`f32::INFINITY`] for [`f32::INFINITY`].
 #[inline]
 pub fn db_to_linear(db: f32) -> f32 {
     if !db.is_finite() {
@@ -27,7 +33,11 @@ pub fn db_to_linear(db: f32) -> f32 {
     }
 }
 
-/// Map a linear amplitude onto `0.0..=1.0` over `[min_db, 0.0]` (e.g. `-60.0..=0.0 dBFS`).
+/// Map a linear amplitude onto `0.0..=1.0` over the dBFS range `[min_db, 0.0]` (e.g.
+/// `-60.0..=0.0 dBFS`).
+///
+/// Returns `0.0` when `linear` is at or below [`SILENCE_FLOOR_LINEAR`] or `min_db` is non-finite
+/// or `>= 0.0`.
 #[inline]
 pub fn linear_to_meter_norm(linear: f32, min_db: f32) -> f32 {
     let db = linear_to_db(linear);

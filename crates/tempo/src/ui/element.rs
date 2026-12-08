@@ -1,3 +1,5 @@
+//! Core [`Element`] trait, input events, retained [`InteractionState`], and phase contexts.
+
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -10,17 +12,18 @@ use crate::text::{FontFace, FontSystem};
 use crate::ui::fnv::FnvHasher;
 use crate::ui::layout::{LayoutStyle, Rect};
 
-/// Stable lightweight identifier for interactive UI elements.
+/// Stable 64-bit identifier for interactive UI elements, hashed deterministically via FNV-1a.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ElementId(pub u64);
 
 impl ElementId {
+    /// Derive a deterministic [`ElementId`] from any hashable key.
     pub fn new(key: impl Hash) -> Self {
         Self(FnvHasher::hash_one(key))
     }
 }
 
-/// Interactive region recorded during prepaint along with its active clip rect.
+/// Interactive region recorded during [`Element::prepaint`] with its active [`ClipRect`] (logical points, top-left origin).
 #[derive(Clone, Copy, Debug)]
 pub struct Hitbox {
     pub id: ElementId,
@@ -29,6 +32,7 @@ pub struct Hitbox {
 }
 
 impl Hitbox {
+    /// Half-open point test against both `bounds` and `clip` (`[min, max)` in logical points).
     pub fn contains(self, x: f32, y: f32) -> bool {
         self.bounds.contains(x, y)
             && x >= self.clip.min_x
@@ -38,7 +42,7 @@ impl Hitbox {
     }
 }
 
-/// Keyboard modifier flags decoupled from platform windowing types.
+/// Platform-independent keyboard modifier flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modifiers {
     pub shift: bool,
@@ -48,13 +52,13 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
-    /// True when the primary platform command modifier (Cmd on macOS or Ctrl) is held.
+    /// Returns `true` when the primary command modifier (`Cmd` on macOS or `Ctrl`) is held.
     pub fn command(self) -> bool {
         self.super_key || self.ctrl
     }
 }
 
-/// Cursor icon hint requested by an interactive element.
+/// Cursor icon hint requested by an interactive element for the host window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CursorHint {
     #[default]
@@ -65,7 +69,7 @@ pub enum CursorHint {
     NsResize,
 }
 
-/// Pointer position, per-event delta, active modifiers, and target element bounds in logical pixels.
+/// Pointer position `(x, y)`, per-event delta `(dx, dy)`, active [`Modifiers`], and target bounds in logical points (top-left origin).
 #[derive(Clone, Copy, Debug)]
 pub struct PointerEvent {
     pub x: f32,
@@ -76,7 +80,7 @@ pub struct PointerEvent {
     pub bounds: Rect,
 }
 
-/// Scroll event at logical cursor position `(x, y)` with logical pixel deltas `(dx, dy)`.
+/// Scroll event at logical cursor position `(x, y)` with logical-point deltas `(dx, dy)` and target bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollEvent {
     pub x: f32,
@@ -88,7 +92,7 @@ pub struct ScrollEvent {
     pub bounds: Rect,
 }
 
-/// Trackpad pinch gesture at logical cursor position `(x, y)`.
+/// Trackpad pinch gesture at logical cursor position `(x, y)` with fractional magnification `delta` and target bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct PinchEvent {
     pub x: f32,
@@ -102,6 +106,7 @@ type ClickHandler<S> = Box<dyn FnMut(&mut S)>;
 type ScrollHandler<S> = Box<dyn FnMut(ScrollEvent, &mut S)>;
 type PinchHandler<S> = Box<dyn FnMut(PinchEvent, &mut S)>;
 
+/// Per-element event callbacks and [`CursorHint`] collected during [`Element::prepaint`].
 pub struct ElementHandlers<S> {
     pub on_mouse_down: Option<PointerHandler<S>>,
     pub on_drag: Option<PointerHandler<S>>,
@@ -126,7 +131,7 @@ impl<S> Default for ElementHandlers<S> {
     }
 }
 
-/// Shared hierarchical clip stack used by `PrepaintCx` and `PaintCx`.
+/// Hierarchical clip stack shared by [`PrepaintCx`] and [`PaintCx`].
 struct ClipStack {
     stack: Vec<ClipRect>,
 }
@@ -155,10 +160,10 @@ impl ClipStack {
     }
 }
 
-/// Minimum pointer travel in logical pixels before a draggable press transitions into a drag.
+/// Minimum pointer travel in logical points before a draggable press transitions into a drag.
 const DRAG_THRESHOLD_PX: f32 = 3.0;
 
-/// Pointer hover, capture, and element-local event dispatch state across frames.
+/// Main-thread pointer hover, capture, and element-local event dispatch state retained across frames.
 pub struct InteractionState<S> {
     pub cursor: Option<(f32, f32)>,
     pub(crate) hovered: Option<ElementId>,
@@ -190,7 +195,7 @@ impl<S> Default for InteractionState<S> {
 }
 
 impl<S> InteractionState<S> {
-    /// Find the top-most hitbox under `(x, y)` in reverse paint order.
+    /// Find the top-most [`Hitbox`] under logical point `(x, y)` in reverse paint order.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<Hitbox> {
         self.hitboxes
             .iter()
@@ -199,7 +204,7 @@ impl<S> InteractionState<S> {
             .find(|hb| hb.contains(x, y))
     }
 
-    /// Find the top-most hitbox under `(x, y)` whose handler satisfies `pred`.
+    /// Find the top-most [`Hitbox`] under `(x, y)` whose [`ElementHandlers`] satisfy `pred`.
     fn hit_test_matching(
         &self,
         x: f32,
@@ -213,7 +218,7 @@ impl<S> InteractionState<S> {
             .find(|hb| hb.contains(x, y) && self.handlers.get(&hb.id).is_some_and(&pred))
     }
 
-    /// Look up the arranged bounds of a registered hitbox from the previous frame.
+    /// Look up the arranged logical-point bounds of `id` from the most recent frame.
     pub fn bounds_of(&self, id: ElementId) -> Option<Rect> {
         self.hitboxes
             .iter()
@@ -244,7 +249,7 @@ impl<S> InteractionState<S> {
         }
     }
 
-    /// Active cursor hint for the current active or hovered element.
+    /// Active [`CursorHint`] with precedence: left-captured, middle-captured, hovered, then default.
     pub fn cursor_hint(&self) -> CursorHint {
         if let Some(id) = self.active {
             if let Some(h) = self.handlers.get(&id) {
@@ -264,7 +269,9 @@ impl<S> InteractionState<S> {
         CursorHint::Default
     }
 
-    /// Returns `true` when hover or active drag state changed and warrants a redraw.
+    /// Update pointer position (logical points), refresh hover, and dispatch active drags.
+    ///
+    /// Returns `true` when hover or drag state changed and warrants a redraw.
     pub fn on_cursor_moved(&mut self, pos: (f32, f32), modifiers: Modifiers, state: &mut S) -> bool {
         let prev = self.cursor.unwrap_or(pos);
         let prev_hovered = self.hovered;
@@ -336,6 +343,7 @@ impl<S> InteractionState<S> {
         dirty
     }
 
+    /// Clear hover when the cursor leaves the window, preserving drag origin/cursor during active drags.
     pub fn on_cursor_left(&mut self) {
         // Keep last cursor during an active drag so dragging past the window border doesn't drop deltas.
         if self.active.is_none() && self.middle_active.is_none() {
@@ -344,6 +352,7 @@ impl<S> InteractionState<S> {
         self.hovered = None;
     }
 
+    /// Capture the top-most hitbox under the cursor and invoke `on_mouse_down`; returns `true` on hit.
     pub fn on_left_press(&mut self, modifiers: Modifiers, state: &mut S) -> bool {
         let Some((x, y)) = self.cursor else {
             return false;
@@ -379,6 +388,7 @@ impl<S> InteractionState<S> {
         }
     }
 
+    /// Release left-button capture and fire `on_click` if released over the same element without dragging.
     pub fn on_left_release(&mut self, state: &mut S) {
         let hit = self
             .cursor
@@ -407,7 +417,7 @@ impl<S> InteractionState<S> {
         self.active.is_some()
     }
 
-    /// Release pointer capture without firing `on_click` (used for `Esc` cancel).
+    /// Release left-button pointer capture without firing `on_click` (used for `Esc` cancel or focus loss).
     pub fn cancel_active(&mut self) -> bool {
         let had = self.active.is_some();
         self.active = None;
@@ -494,7 +504,7 @@ impl<S> InteractionState<S> {
     }
 }
 
-/// Context passed into `prepaint` to register hitboxes and local event handlers under the active clip stack.
+/// Context passed into [`Element::prepaint`] to register [`Hitbox`]es and handlers under the active clip stack.
 pub struct PrepaintCx<S> {
     hitboxes: Vec<Hitbox>,
     handlers: HashMap<ElementId, ElementHandlers<S>>,
@@ -518,6 +528,7 @@ impl<S> PrepaintCx<S> {
         self.clips.pop();
     }
 
+    /// Register a hitbox clipped by the current clip stack (empty bounds or clips are ignored).
     pub fn insert_hitbox(&mut self, id: ElementId, bounds: Rect) {
         let clip = self.clips.current();
         if !clip.is_empty() && bounds.w > 0.0 && bounds.h > 0.0 {
@@ -562,13 +573,16 @@ impl<S> PrepaintCx<S> {
     }
 }
 
-/// Read-only measurement context passed during the bottom-up `measure` pass.
+/// Read-only measurement context passed during the bottom-up [`Element::measure`] pass.
 pub struct MeasureCx<'a> {
     pub fonts: &'a FontSystem,
     pub scale_factor: f32,
 }
 
-/// Context passed into `paint` to emit painter's-order quads, waveforms, and glyphs under the active clip stack.
+/// Context passed into [`Element::paint`] to emit painter's-order quads, waveforms, and glyphs into [`SceneBatch`].
+///
+/// All coordinates and sizes are in logical points (top-left origin) and are clipped against the
+/// active [`ClipRect`] stack.
 pub struct PaintCx<'a> {
     scene: &'a mut SceneBatch,
     pub fonts: &'a mut FontSystem,
@@ -642,6 +656,7 @@ impl<'a> PaintCx<'a> {
             .rounded_rect(x, y, w, h, radius, fill, border_width, border_color, clip);
     }
 
+    /// Emit a rounded rectangle clipped to the intersection of `clip` and the active clip stack.
     #[allow(clippy::too_many_arguments)]
     pub fn rounded_rect_clipped(
         &mut self,
@@ -665,6 +680,10 @@ impl<'a> PaintCx<'a> {
         self.scene.triangle(x, y, w, h, dir, fill, clip);
     }
 
+    /// Emit a GPU waveform clipped to the intersection of `clip` and the active clip stack.
+    ///
+    /// `start_sample` is in the asset's native sample rate and `samples_per_logical_px` maps one
+    /// logical point to native samples.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_waveform(
         &mut self,
@@ -720,6 +739,7 @@ impl<'a> PaintCx<'a> {
         self.scene.record_glyph_range(range);
     }
 
+    /// Emit text clipped to the intersection of `clip` and the active clip stack.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_clipped(
         &mut self,
@@ -746,6 +766,7 @@ impl<'a> PaintCx<'a> {
         self.scene.record_glyph_range(range);
     }
 
+    /// Emit text truncated with `'…'` to fit within `max_w` logical points.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_ellipsis(
         &mut self,
@@ -777,6 +798,7 @@ pub trait Element<S> {
     fn paint(&mut self, cx: &mut PaintCx);
 }
 
+/// Type-erased [`Element`] child boxed for heterogeneous container trees.
 pub type AnyElement<'a, S> = Box<dyn Element<S> + 'a>;
 
 #[cfg(test)]

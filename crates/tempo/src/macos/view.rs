@@ -1,3 +1,8 @@
+//! Objective-C `NSView` subclass ([`TempoView`]) hosting Tempo's `CAMetalLayer`, implementing
+//! AppKit/QuartzCore delegates (`CALayerDelegate`, `NSWindowDelegate`, `NSApplicationDelegate`,
+//! `NSDraggingDestination`), and converting AppKit bottom-left Y-up coordinates into top-left
+//! logical points.
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 
@@ -17,6 +22,7 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CALayerDelegate, CAMetalLayer, C
 
 use super::controller::{SharedController, TitlebarAction, modifiers_from_flags};
 
+/// Objective-C instance variables stored on [`TempoView`].
 pub(super) struct TempoViewIvars {
     controller: SharedController,
     metal_layer: Retained<CAMetalLayer>,
@@ -25,10 +31,15 @@ pub(super) struct TempoViewIvars {
     drag_path_cache: RefCell<Option<(String, PathBuf)>>,
 }
 
+// SAFETY: `TempoView` subclasses `NSView` with `MainThreadOnly` thread affinity matching AppKit;
+// every `#[unsafe(method(...))]` selector and parameter/return type matches the corresponding
+// AppKit/QuartzCore protocol or `NSView` / `NSResponder` override signature.
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[ivars = TempoViewIvars]
+    /// Main-thread-only `NSView` subclass hosting `CAMetalLayer` and forwarding AppKit input,
+    /// resize, occlusion, and Finder drag-and-drop callbacks to [`super::controller::Controller`].
     pub(super) struct TempoView;
 
     unsafe impl NSObjectProtocol for TempoView {}
@@ -146,6 +157,9 @@ define_class!(
             true
         }
 
+        // Claim the entire bounds as opaque to AppKit's private titlebar-move hit test so clicks
+        // on transport controls are never stolen; Tempo triggers `performWindowDragWithEvent:`
+        // explicitly when a click misses all controls in the titlebar strip.
         #[unsafe(method(_opaqueRectForWindowMoveWhenInTitlebar))]
         fn opaque_rect_for_window_move_when_in_titlebar(&self) -> NSRect {
             self.bounds()
@@ -164,12 +178,16 @@ define_class!(
             {
                 return;
             }
+            // SAFETY: `self` is an initialized `NSView` subclass on the main thread; forwarding
+            // `setFrameSize:` to `NSView` matches its `(NSSize) -> void` signature.
             let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
             self.update_drawable_size(new_size);
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn view_did_change_backing_properties(&self) {
+            // SAFETY: `self` is an initialized `NSView` subclass on the main thread; forwarding
+            // `viewDidChangeBackingProperties` to `NSView` matches its `() -> void` signature.
             let _: () = unsafe { msg_send![super(self), viewDidChangeBackingProperties] };
             self.update_drawable_size(self.bounds().size);
             self.ivars().metal_layer.setNeedsDisplay();
@@ -183,6 +201,8 @@ define_class!(
         #[unsafe(method(onDisplayLink:))]
         fn on_display_link(&self, _link: &CADisplayLink) {
             if self.inLiveResize() {
+                // During live resize, route redraws through `CALayerDelegate::displayLayer:` so
+                // every resize frame presents with `presentsWithTransaction = true`.
                 let active = {
                     let ctrl = self.ivars().controller.borrow();
                     ctrl.needs_redraw || ctrl.state.is_playing() || ctrl.state.is_animating()
@@ -287,6 +307,8 @@ define_class!(
         fn scroll_wheel(&self, event: &NSEvent) {
             let pos = self.convert_window_point(event.locationInWindow());
             let mods = modifiers_from_flags(event.modifierFlags());
+            // Trackpads report logical points directly; discrete mouse wheels report line clicks,
+            // scaled to 40 logical points per detent.
             let (dx, dy) = if event.hasPreciseScrollingDeltas() {
                 (event.scrollingDeltaX() as f32, event.scrollingDeltaY() as f32)
             } else {
@@ -308,6 +330,8 @@ define_class!(
             self.ivars().controller.borrow_mut().on_pinch(pos, delta);
         }
 
+        // Intercept `Cmd`-modified shortcuts before AppKit routes them to the menu bar so handled
+        // DAW shortcuts don't beep while unhandled ones (e.g. `Cmd+Q`, `Cmd+W`) fall through.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             let mods = modifiers_from_flags(event.modifierFlags());
@@ -340,6 +364,8 @@ define_class!(
 );
 
 impl TempoView {
+    /// Allocate and configure a `CAMetalLayer`-backed [`TempoView`] filling `frame` (AppKit
+    /// logical points) with pointer tracking and Finder file-URL drag registration.
     pub(super) fn new(
         mtm: MainThreadMarker,
         frame: NSRect,
@@ -351,6 +377,8 @@ impl TempoView {
             metal_layer: metal_layer.clone(),
             drag_path_cache: RefCell::new(None),
         });
+        // SAFETY: `this` is freshly allocated on the main thread with initialized ivars; calling
+        // `NSView`'s designated initializer `initWithFrame:` returns a retained `TempoView`.
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
 
         view.setAutoresizingMask(
@@ -367,6 +395,8 @@ impl TempoView {
             | NSTrackingAreaOptions::MouseMoved
             | NSTrackingAreaOptions::CursorUpdate
             | NSTrackingAreaOptions::ActiveAlways;
+        // SAFETY: `mtm` proves main-thread execution; `view` owns the tracking area via
+        // `addTrackingArea:`, so `owner` remains valid for the tracking area's lifetime.
         let tracking = unsafe {
             NSTrackingArea::initWithRect_options_owner_userInfo(
                 mtm.alloc(),
@@ -378,12 +408,16 @@ impl TempoView {
         };
         view.addTrackingArea(&tracking);
 
+        // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit extern static `NSString` valid
+        // for the lifetime of the process.
         let drag_types = NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]);
         view.registerForDraggedTypes(&drag_types);
 
         view
     }
 
+    /// Update `CAMetalLayer` scale and GPU surface size inside a disabled-actions `CATransaction`
+    /// so CoreAnimation never implicitly animates layer geometry during live resize.
     fn update_drawable_size(&self, size: NSSize) {
         let scale = self
             .window()
@@ -403,18 +437,24 @@ impl TempoView {
         CATransaction::commit();
     }
 
+    /// Synchronously resize and render inside `CALayerDelegate::displayLayer:` with
+    /// `presentsWithTransaction = true`.
     fn render_in_transaction(&self) {
         let bounds = self.bounds();
         self.update_drawable_size(bounds.size);
         self.ivars().controller.borrow_mut().render_frame(true);
     }
 
+    /// Convert an AppKit window point (bottom-left origin, Y-up, logical points) into Tempo's
+    /// view-local logical point coordinates (top-left origin, Y-down).
     fn convert_window_point(&self, window_pt: NSPoint) -> (f32, f32) {
         let pt = self.convertPoint_fromView(window_pt, None);
         let height = self.bounds().size.height;
         (pt.x as f32, (height - pt.y) as f32)
     }
 
+    /// Resolve the dragged Finder file URL once per drag session, caching `(raw_url, path)` across
+    /// `draggingUpdated:` callbacks.
     fn cached_drag_file_path(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<PathBuf> {
         let url_ns = pasteboard_single_file_url(sender)?;
         let url_str = url_ns.to_string();
@@ -458,6 +498,7 @@ impl TempoView {
     }
 }
 
+/// Extract the file URL string when the drag pasteboard contains exactly one item.
 // TODO: Support multi-file Finder drops (default to stacking vertically across consecutive
 // tracks, auto-creating tracks as needed, with a modifier key to place horizontally end-to-end
 // on a single track).
@@ -468,6 +509,8 @@ fn pasteboard_single_file_url(
     if items.len() != 1 {
         return None;
     }
+    // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit extern static `NSString` valid
+    // for the lifetime of the process.
     items
         .objectAtIndex(0)
         .stringForType(unsafe { NSPasteboardTypeFileURL })

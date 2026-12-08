@@ -1,6 +1,10 @@
+//! Minimal zero-dependency 8-bit RGBA PNG encoder used by headless screenshot capture
+//! ([`crate::gpu::render_offscreen_png`]).
+
 use std::path::Path;
 
-/// Write an 8-bit RGBA image buffer as an uncompressed spec-compliant PNG file.
+/// Write a tightly packed 8-bit RGBA buffer (`width * height * 4` bytes, top-to-bottom rows) as
+/// an uncompressed spec-compliant PNG file, creating missing parent directories.
 pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     let png = encode_rgba(width, height, rgba);
     if let Some(parent) = path.parent() {
@@ -11,7 +15,8 @@ pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resu
     std::fs::write(path, png).map_err(|e| e.to_string())
 }
 
-/// Minimal zero-dependency RGBA PNG encoder using uncompressed zlib stored blocks.
+/// Encode tightly packed 8-bit RGBA pixels (`width * height * 4` bytes) into a PNG byte stream
+/// using filter type 0 (`None`) and uncompressed DEFLATE stored blocks.
 pub fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let row_bytes = (width as usize) * 4;
     let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
@@ -59,6 +64,7 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
     out.extend_from_slice(data);
+    // Standard IEEE 802.3 CRC-32 (reflected polynomial 0xEDB8_8320) over chunk type + payload.
     let mut crc = 0xFFFF_FFFFu32;
     for &b in kind.iter().chain(data.iter()) {
         crc ^= b as u32;

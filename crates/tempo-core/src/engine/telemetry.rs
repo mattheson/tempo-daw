@@ -1,32 +1,45 @@
+//! Lock-free audio-to-UI telemetry: DAC-timed audible slices ([`AudibleSliceRing`]), stereo
+//! peak/RMS meters ([`AtomicMeter`]), and clip/fault flags ([`Telemetry`]).
+
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+/// Maximum number of tracks with dedicated [`AtomicMeter`] slots and per-track smoother state.
 pub const MAX_METER_TRACKS: usize = 128;
-/// Power-of-two capacity for the wait-free SPSC audible-slice ring (~2.7 s at 128-frame chunks @
-/// 48 kHz, ~1.36 s at 96 kHz — comfortably above `MAX_OUTPUT_LATENCY_NS = 500 ms`).
+/// Power-of-two capacity for [`AudibleSliceRing`] (~2.7 s at 128-frame chunks @ 48 kHz, ~1.36 s @
+/// 96 kHz — comfortably above `MAX_OUTPUT_LATENCY_NS` = 500 ms).
 const AUDIBLE_SLICE_RING_CAP: usize = 1024;
 const AUDIBLE_SLICE_RING_MASK: usize = AUDIBLE_SLICE_RING_CAP - 1;
 
-/// Consistent transport state snapshot published by the audio thread for pause/seek sync and fallback.
+/// Consistent transport snapshot published by the RT audio thread for pause/seek sync and
+/// ring-overflow fallback.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TransportTelemetry {
+    /// Current playhead position in output-device sample frames.
     pub playhead_samples: u64,
-    /// Monotonic nanoseconds since `AudioHost` startup when `playhead_samples` becomes audible at the DAC.
+    /// Monotonic nanoseconds since [`super::host::AudioHost`] startup when `playhead_samples`
+    /// becomes audible at the DAC.
     pub host_time_ns: u64,
     pub applied_seek_gen: u64,
     pub applied_play_gen: u64,
-    /// Tempo (BPM) of the snapshot that produced `playhead_samples`.
+    /// Tempo (BPM) of the [`super::snapshot::ArrangementSnapshot`] that produced
+    /// `playhead_samples`.
     pub bpm: f64,
     pub is_playing: bool,
 }
 
-/// One monotonic, non-wrapping audio slice rendered by the audio thread, stamped with the
-/// host wall-clock interval `[start_ns, end_ns]` during which it is audible at the DAC.
+/// One monotonic, non-wrapping audio slice rendered by the RT audio thread, stamped with the
+/// half-open host wall-clock interval `[start_ns, end_ns)` during which it is audible at the DAC.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AudibleSlice {
+    /// Inclusive DAC presentation start in monotonic nanoseconds since host startup.
     pub start_ns: u64,
+    /// Exclusive DAC presentation end in monotonic nanoseconds since host startup.
     pub end_ns: u64,
+    /// Inclusive timeline start of this slice in output-device sample frames.
     pub start_sample: u64,
+    /// Number of output-device sample frames rendered in this slice.
     pub frames: u32,
+    /// Tempo (BPM) active when this slice was rendered.
     pub bpm: f64,
     pub seek_gen: u64,
     pub play_gen: u64,
@@ -44,6 +57,8 @@ struct AudibleSliceSlot {
 }
 
 impl AudibleSliceSlot {
+    // Field stores/loads use `Relaxed` because slot ownership is published by `head` (`Release`)
+    // and observed by `drain` (`Acquire`), then freed by `tail` (`Release`).
     #[inline]
     fn write(&self, s: AudibleSlice) {
         self.start_ns.store(s.start_ns, Ordering::Relaxed);
@@ -69,10 +84,12 @@ impl AudibleSliceSlot {
     }
 }
 
+// Keep SPSC producer `head` and consumer `tail` on separate cache lines to avoid false sharing.
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
-/// Wait-free, allocation-free, single-producer / single-consumer ring of `AudibleSlice`s.
+/// Wait-free, allocation-free SPSC ring of [`AudibleSlice`]s (RT thread produces, main thread
+/// consumes).
 pub struct AudibleSliceRing {
     slots: Box<[AudibleSliceSlot]>,
     head: CachePadded<AtomicUsize>,
@@ -98,7 +115,9 @@ impl AudibleSliceRing {
         }
     }
 
-    /// Push one slice from the audio thread. Returns `false` without blocking if the ring is full.
+    /// Push one slice from the RT audio thread (wait-free, zero alloc).
+    ///
+    /// Returns `false` without blocking if the ring is full.
     #[inline]
     pub fn push(&self, slice: AudibleSlice) -> bool {
         let head = self.head.0.load(Ordering::Relaxed);
@@ -111,7 +130,7 @@ impl AudibleSliceRing {
         true
     }
 
-    /// Drain all currently queued slices in FIFO order on the UI thread.
+    /// Drain all currently queued slices in FIFO order on the main / UI thread.
     #[inline]
     pub fn drain(&self, mut f: impl FnMut(AudibleSlice)) {
         let mut tail = self.tail.0.load(Ordering::Relaxed);
@@ -128,7 +147,8 @@ impl AudibleSliceRing {
     }
 }
 
-/// Raw stereo peak and RMS measurements drained from the audio thread for one UI frame.
+/// Raw stereo linear-amplitude peak and RMS measurements drained from the audio thread for one UI
+/// frame (values are linear amplitude, not dBFS).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MeterReading {
     pub peak_l: f32,
@@ -138,6 +158,9 @@ pub struct MeterReading {
 }
 
 /// Lock-free stereo peak-hold + RMS meter slot using non-negative IEEE-754 `fetch_max`.
+///
+/// The RT audio thread accumulates via [`AtomicMeter::record`]; the UI thread drains and resets
+/// via [`AtomicMeter::take`].
 #[derive(Default)]
 pub struct AtomicMeter {
     peak_l: AtomicU32,
@@ -149,6 +172,8 @@ pub struct AtomicMeter {
 impl AtomicMeter {
     #[inline]
     fn non_neg_bits(v: f32) -> u32 {
+        // Non-negative finite IEEE-754 `f32` bit patterns preserve numeric ordering under unsigned
+        // integer `fetch_max`; clamping at `8.0` (+18 dBFS) bounds runaway peaks and rejects NaN.
         if v.is_finite() && v > 0.0 {
             v.min(8.0).to_bits()
         } else {
@@ -156,7 +181,7 @@ impl AtomicMeter {
         }
     }
 
-    /// Accumulate a rendered block's stereo peak and RMS from the audio thread.
+    /// Accumulate a rendered block's linear-amplitude stereo peak and RMS (RT-safe, wait-free).
     #[inline]
     pub fn record(&self, peak_l: f32, peak_r: f32, rms_l: f32, rms_r: f32) {
         self.peak_l
@@ -169,7 +194,7 @@ impl AtomicMeter {
             .fetch_max(Self::non_neg_bits(rms_r), Ordering::Relaxed);
     }
 
-    /// Drain accumulated measurements since the previous UI frame.
+    /// Drain and zero accumulated measurements since the previous UI frame (main / UI thread).
     #[inline]
     pub fn take(&self) -> MeterReading {
         MeterReading {
@@ -181,7 +206,14 @@ impl AtomicMeter {
     }
 }
 
-/// Shared lock-free audio → UI telemetry hub (audible slices, meters, clip/fault flags).
+/// Shared lock-free audio-to-UI telemetry hub (audible slices, meters, clip and fault flags).
+///
+/// # Thread Contract
+/// Shared via `Arc<Telemetry>`:
+/// - **RT audio thread**: `push_audible_slice`, `record_track_meter`, `record_master_meter`,
+///   `set_clipped`, and `set_faulted` are wait-free and perform zero allocations or locks.
+/// - **Main / UI thread**: [`Telemetry::drain_audible_slices`], [`Telemetry::take_track_meter`],
+///   [`Telemetry::take_master_meter`], [`Telemetry::take_clipped`], and [`Telemetry::faulted`].
 pub struct Telemetry {
     audible_slices: AudibleSliceRing,
     track_meters: Box<[AtomicMeter]>,
@@ -216,6 +248,7 @@ impl Telemetry {
         let _ = self.audible_slices.push(slice);
     }
 
+    /// Drain all queued [`AudibleSlice`]s in FIFO order (main / UI thread).
     #[inline]
     pub fn drain_audible_slices(&self, f: impl FnMut(AudibleSlice)) {
         self.audible_slices.drain(f);
@@ -235,6 +268,8 @@ impl Telemetry {
         }
     }
 
+    /// Drain and reset the stereo meter for `track_idx`, returning silence if out of range
+    /// (`track_idx >= MAX_METER_TRACKS`).
     #[inline]
     pub fn take_track_meter(&self, track_idx: usize) -> MeterReading {
         self.track_meters
@@ -248,6 +283,7 @@ impl Telemetry {
         self.master_meter.record(peak_l, peak_r, rms_l, rms_r);
     }
 
+    /// Drain and reset the master bus stereo meter.
     #[inline]
     pub fn take_master_meter(&self) -> MeterReading {
         self.master_meter.take()
@@ -258,10 +294,12 @@ impl Telemetry {
         self.clipped.store(true, Ordering::Relaxed);
     }
 
+    /// Return whether master output clipped since the previous call and clear the flag.
     pub fn take_clipped(&self) -> bool {
         self.clipped.swap(false, Ordering::Relaxed)
     }
 
+    /// Return `true` if the RT audio callback panicked and latched into permanent silent fail-safe.
     pub fn faulted(&self) -> bool {
         self.faulted.load(Ordering::Relaxed)
     }
@@ -271,7 +309,8 @@ impl Telemetry {
     }
 }
 
-/// Compute stereo `(peak_l, peak_r, rms_l, rms_r)` over `frames` planar samples.
+/// Compute linear-amplitude stereo `(peak_l, peak_r, rms_l, rms_r)` over `frames` planar samples
+/// (RT-safe).
 #[inline]
 pub(crate) fn measure_stereo_block(left: &[f32], right: &[f32], frames: usize) -> (f32, f32, f32, f32) {
     if frames == 0 {

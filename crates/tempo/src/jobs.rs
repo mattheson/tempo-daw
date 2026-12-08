@@ -1,3 +1,28 @@
+//! Lazily spawned background worker pool for offline bounces and cancellable audio decodes.
+//!
+//! `jobs` deliberately knows nothing about [`crate::app::AppState`], undo history, or GPU state:
+//! callers submit self-contained closures and poll [`JobEvent`] completions on the main thread.
+//!
+//! # Thread Contract
+//!
+//! - **Main thread**: owns [`JobRunner`], attaches a platform [`WakeFn`], submits work via
+//!   [`JobRunner::submit_bounce`] and [`JobRunner::submit_asset_decode`], drains completions via
+//!   [`JobRunner::try_recv`], and joins workers on [`JobRunner::shutdown`].
+//! - **Worker pool** (`tempo-worker-N`, 2–4 threads clamped from `available_parallelism`): pops
+//!   tasks from a shared channel, isolates panics with `catch_unwind` into `Err(String)`, and
+//!   invokes [`WakeFn`] after enqueuing a completion event.
+//!
+//! # Cancellation Semantics
+//!
+//! - Pool shutdown sets an `AtomicBool` (`Release`/`Acquire`) and disconnects the task queue;
+//!   in-flight tasks observe the flag cooperatively and drop unsent results.
+//! - Asset decodes also take a per-job `Arc<AtomicBool>` flag so cancelled hover previews stop
+//!   early and suppress both [`JobEvent`] emission and UI wake calls.
+//!
+//! # Entrypoints
+//!
+//! - [`JobRunner`], [`JobEvent`], [`WakeFn`]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,12 +34,14 @@ use tempo_core::{AudioData, BounceReport};
 
 use crate::waveform::{MipPyramid, build_mip_pyramid};
 
-/// Callback invoked by worker threads whenever a job pushes an event for the UI thread.
+/// Non-blocking callback invoked from worker threads whenever a [`JobEvent`] is queued for the UI thread.
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
-/// Completion messages sent from background worker threads back to `AppState`.
+/// Completion messages sent from worker threads back to the main thread via [`JobRunner::try_recv`].
 pub enum JobEvent {
+    /// Offline `.wav` export finished or failed/panicked.
     BounceFinished(Result<BounceReport, String>),
+    /// Audio file decode and CPU [`MipPyramid`] build finished; `job_id` matches the caller's request.
     AssetDecoded {
         job_id: u64,
         result: Result<(Arc<AudioData>, MipPyramid), String>,
@@ -45,8 +72,10 @@ fn worker_loop(task_rx: Arc<Mutex<Receiver<Task>>>, cancel: Arc<AtomicBool>) {
     }
 }
 
-/// Coordinates background jobs on a small lazily spawned worker pool, delivers completion events,
-/// and wakes the UI thread.
+/// Main-thread handle to the lazily spawned background worker pool (2–4 threads).
+///
+/// Delivers [`JobEvent`] completions over a non-blocking queue and invokes [`WakeFn`] from
+/// worker threads whenever an event becomes ready.
 pub struct JobRunner {
     rx: Receiver<JobEvent>,
     tx: Sender<JobEvent>,
@@ -59,6 +88,7 @@ pub struct JobRunner {
 }
 
 impl JobRunner {
+    /// Create an idle runner with a no-op waker; worker threads spawn lazily on first submission.
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let (task_tx, task_rx) = mpsc::channel();
@@ -78,12 +108,12 @@ impl JobRunner {
         }
     }
 
-    /// Attach the platform UI wake callback for background worker notifications.
+    /// Attach the platform UI wake callback invoked from worker threads on job completion.
     pub fn configure(&mut self, waker: WakeFn) {
         self.waker = waker;
     }
 
-    /// Cooperatively cancel in-flight jobs, disconnect the queue, and join all workers (idempotent).
+    /// Cooperatively cancel in-flight jobs, disconnect the task queue, and join all workers (idempotent).
     pub fn shutdown(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.task_tx = None;
@@ -151,6 +181,7 @@ impl JobRunner {
             .map_err(|_| "background job runner is shut down".to_string())
     }
 
+    /// Submit an offline WAV bounce job; `job` receives the pool-wide cancellation flag.
     pub fn submit_bounce(
         &mut self,
         job: impl FnOnce(&AtomicBool) -> Result<BounceReport, String> + Send + 'static,
@@ -158,8 +189,10 @@ impl JobRunner {
         self.dispatch("bounce worker panicked", None, job, JobEvent::BounceFinished)
     }
 
-    /// Decode an audio file and compute its CPU waveform mipmap pyramid on the worker pool.
-    /// Cooperatively cancels if either `job_cancel` or pool shutdown becomes `true`.
+    /// Decode an audio file and build its CPU [`MipPyramid`] on the worker pool.
+    ///
+    /// Cooperatively cancels if either `job_cancel` or pool shutdown becomes `true`, suppressing
+    /// [`JobEvent::AssetDecoded`] emission and UI wake calls when cancelled.
     pub fn submit_asset_decode(
         &mut self,
         job_id: u64,
@@ -185,6 +218,7 @@ impl JobRunner {
         )
     }
 
+    /// Non-blocking poll for the next completed [`JobEvent`]; call on the main thread.
     pub fn try_recv(&mut self) -> Option<JobEvent> {
         self.rx.try_recv().ok()
     }

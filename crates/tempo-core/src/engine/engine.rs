@@ -1,3 +1,6 @@
+//! Realtime audio engine wrapper ([`AudioEngine`]) binding [`AudioRenderer`] to wait-free SPSC
+//! triple buffers and lock-free [`Telemetry`].
+
 use std::sync::Arc;
 
 use crate::dsp::StereoBuffer;
@@ -8,19 +11,28 @@ use super::snapshot::ArrangementSnapshot;
 use super::telemetry::{Telemetry, TransportTelemetry};
 use super::triple_buffer::{TripleBufferRx, TripleBufferTx};
 
-/// Latest desired transport state published from the control thread to the audio thread.
+/// Latest desired transport state published from the control thread to the RT audio thread via
+/// [`TripleBufferTx`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransportCommand {
     pub playing: bool,
+    /// Target seek position in musical [`Tick`]s (`960_000` PPQN).
     pub seek_tick: Tick,
+    /// Monotonically incremented on each seek so the RT thread applies each jump exactly once.
     pub seek_gen: u64,
-    /// Monotonically incremented on each playback start so stale in-flight audible slices
-    /// from a previous pause/play cycle are ignored.
+    /// Monotonically incremented on each playback start so stale in-flight
+    /// [`super::telemetry::AudibleSlice`]s from a previous pause/play cycle are ignored.
     pub play_gen: u64,
 }
 
-/// Realtime wrapper binding `AudioRenderer` to wait-free SPSC triple buffers and telemetry.
-/// Never allocates, locks, or frees heap memory during `process()`.
+/// Realtime audio-thread wrapper binding [`AudioRenderer`] to wait-free SPSC triple buffers and
+/// [`Telemetry`].
+///
+/// # Thread / RT Contract
+/// Constructed on the control thread via [`AudioEngine::new`] and moved onto the CoreAudio RT
+/// callback thread. [`AudioEngine::process_timed`] and [`AudioEngine::publish_transport`] are
+/// strictly wait-free with zero heap allocations, locks, or drops (the control thread reclaims
+/// retired [`ArrangementSnapshot`]s via [`TripleBufferTx::reclaim`]).
 pub struct AudioEngine {
     sample_rate: u32,
     renderer: AudioRenderer,
@@ -34,6 +46,8 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
+    /// Construct an [`AudioEngine`] seeded from `snapshot_rx` at `sample_rate` Hz (clamped to
+    /// `>= 1`).
     pub fn new(
         sample_rate: u32,
         snapshot_rx: TripleBufferRx<ArrangementSnapshot>,
@@ -59,7 +73,8 @@ impl AudioEngine {
         self.renderer.playhead_samples()
     }
 
-    /// Publish a consistent transport snapshot into the triple buffer with the audible host clock time.
+    /// Publish a consistent [`TransportTelemetry`] snapshot into the triple buffer stamped with
+    /// the DAC-audible `host_time_ns` (monotonic nanoseconds since host startup; RT-safe).
     pub fn publish_transport(&mut self, host_time_ns: u64) {
         self.transport_tx.publish(TransportTelemetry {
             playhead_samples: self.renderer.playhead_samples(),
@@ -119,7 +134,7 @@ impl AudioEngine {
         }
     }
 
-    /// Render up to `MAX_BLOCK_SIZE` planar stereo frames into `out`.
+    /// Render up to [`crate::dsp::MAX_BLOCK_SIZE`] planar stereo frames into `out`.
     #[cfg(test)]
     pub fn process(&mut self, out: &mut StereoBuffer, frames: usize) {
         self.drain_control();
@@ -127,8 +142,9 @@ impl AudioEngine {
             .render_block(self.snapshot_rx.get(), out, frames, Some(&self.telemetry));
     }
 
-    /// Render up to `MAX_BLOCK_SIZE` planar stereo frames and stamp each monotonic playing slice
-    /// with its audible DAC presentation time starting at `block_start_ns`.
+    /// Render up to [`crate::dsp::MAX_BLOCK_SIZE`] planar stereo frames and stamp each monotonic
+    /// playing slice with its DAC presentation time starting at `block_start_ns` (monotonic
+    /// nanoseconds since host startup; RT-safe).
     pub fn process_timed(&mut self, out: &mut StereoBuffer, frames: usize, block_start_ns: u64) {
         self.drain_control();
         let timing = BlockTiming {
@@ -405,7 +421,7 @@ mod tests {
             };
 
         // 1. Fresh-start render well past the 12th split seam (beat 3.0 + 256 samples):
-        //    no prior seam fades hit the master 5 Hz DC blocker, so PCM must null to < 1e-6.
+        //    outside all clip-edge fades, PCM must null to < 1e-6.
         let tail_start = *split_samples.last().unwrap() + 256;
         let tail_frames = 8_192usize;
         let ref_tail = render_offline(&ref_project, &ref_assets, tail_start, tail_frames);
@@ -421,8 +437,8 @@ mod tests {
         );
 
         // 2. Full continuous render from 0 across all 12 seams: outside each +/-128-sample
-        //    clip-edge fade window, residual stays tiny (only the 5 Hz DC-blocker ring from the
-        //    fade notches, << the >0.2 error a 1-sample phase shift on this chirp would cause).
+        //    clip-edge fade window, residual stays near zero (whereas a 1-sample phase shift on
+        //    this chirp would produce >0.2 error).
         let render_len = ref_project.tempo.tick_to_samples(Tick::from_beats(3.5), sr) as usize;
         let ref_pcm = render_offline(&ref_project, &ref_assets, 0, render_len);
         let sliced_pcm = render_offline(&sliced_project, &sliced_assets, 0, render_len);

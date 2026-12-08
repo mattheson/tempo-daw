@@ -1,4 +1,6 @@
-/// One-pole exponential parameter smoother to eliminate zipper noise on gain/mute changes.
+//! Parameter smoothing ([`Smoother`]) and clip-boundary micro-fade envelopes ([`clip_edge_fade`]).
+
+/// One-pole exponential parameter smoother eliminating zipper noise on gain, pan, and mute changes.
 #[derive(Clone, Copy, Debug)]
 pub struct Smoother {
     current: f32,
@@ -7,6 +9,9 @@ pub struct Smoother {
 }
 
 impl Smoother {
+    /// Create a smoother initialized at `initial` (non-finite falls back to `0.0`) with an
+    /// exponential time constant of `time_ms` ms at `sample_rate` Hz (clamped to `>= 0.1` ms and
+    /// `>= 1.0` Hz).
     pub fn new(sample_rate: f32, time_ms: f32, initial: f32) -> Self {
         let initial = if initial.is_finite() { initial } else { 0.0 };
         let samples = (time_ms.max(0.1) * 0.001 * sample_rate.max(1.0)).max(1.0);
@@ -18,12 +23,14 @@ impl Smoother {
         }
     }
 
+    /// Set the target value, ignoring non-finite inputs so state cannot be poisoned.
     pub fn set_target(&mut self, target: f32) {
         if target.is_finite() {
             self.target = target;
         }
     }
 
+    /// Jump immediately to `value` without smoothing (non-finite falls back to `0.0`).
     pub fn reset(&mut self, value: f32) {
         let v = if value.is_finite() { value } else { 0.0 };
         self.current = v;
@@ -39,6 +46,8 @@ impl Smoother {
         self.current == self.target
     }
 
+    /// Advance one sample toward the target, snapping exactly once within `1e-6` or below one
+    /// `f32` ULP so [`Smoother::is_settled`] is guaranteed to converge.
     #[inline]
     pub fn next(&mut self) -> f32 {
         // Compute in `f64` so extreme opposite-sign finite values cannot overflow `target - current` to `Inf`/`NaN`.
@@ -58,7 +67,12 @@ impl Smoother {
     }
 }
 
-/// Linear micro-fade envelope at clip start and end boundaries to prevent clicks on trimmed audio.
+/// Linear micro-fade gain (`0.0..=1.0`) at clip start and end boundaries to prevent clicks on
+/// trimmed audio.
+///
+/// `frame_in_clip`, `clip_len_frames`, and `fade_frames` are measured in output-device frames.
+/// `fade_frames` is capped at `clip_len_frames / 2` so fade-in and fade-out ramps never overlap;
+/// returns `1.0` when `fade_frames == 0` or `clip_len_frames <= 1`.
 #[inline]
 pub fn clip_edge_fade(frame_in_clip: u64, clip_len_frames: u64, fade_frames: u64) -> f32 {
     if fade_frames == 0 || clip_len_frames <= 1 {

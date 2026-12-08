@@ -1,3 +1,6 @@
+//! Hardware-independent, latency-compensated playhead estimator ([`PlayheadEstimator`]) that
+//! replays DAC-timed [`AudibleSlice`]s to report the currently audible musical [`Tick`].
+
 use std::collections::VecDeque;
 
 use crate::model::{TempoMap, Tick};
@@ -5,31 +8,37 @@ use crate::model::{TempoMap, Tick};
 use super::engine::TransportCommand;
 use super::telemetry::{AudibleSlice, TransportTelemetry};
 
-/// Cap forward extrapolation between audio callbacks to prevent runaway on audio stalls.
+/// Cap forward extrapolation between late audio callbacks (seconds) to prevent runaway drift on
+/// audio stalls.
 pub(crate) const MAX_EXTRAPOLATION_SEC: f64 = 0.03;
-/// Cap backward latency compensation against broken or virtual driver timestamps.
+/// Cap backward latency compensation (nanoseconds) against broken or virtual driver timestamps.
 pub(crate) const MAX_OUTPUT_LATENCY_NS: u64 = 500_000_000;
 const MAX_QUEUED_SLICES: usize = 2048;
 
-/// Pure, hardware-independent playhead estimator that replays timestamped `AudibleSlice`s
-/// emitted by the audio thread to report the exact musical `Tick` audible at the DAC.
+/// Pure, hardware-independent playhead estimator that replays timestamped [`AudibleSlice`]s
+/// emitted by the RT audio thread to report the exact musical [`Tick`] audible at the DAC.
 ///
-/// Because each slice records the monotonic sample span and BPM that was actually rendered
-/// for `[start_ns, end_ns]`, loop wraps, live loop edits/toggles, live BPM changes, and
-/// output latencies exceeding the loop length are handled directly without backward loop inversion.
+/// # Thread Contract
+/// Main / control thread only; fed via [`super::telemetry::Telemetry::drain_audible_slices`].
+///
+/// Because each [`AudibleSlice`] records the monotonic sample span and BPM actually rendered for
+/// its half-open DAC interval `[start_ns, end_ns)`, loop wraps, live loop edits/toggles, live BPM
+/// changes, and output latencies exceeding the loop length are tracked directly without backward
+/// loop inversion.
 pub struct PlayheadEstimator {
     sample_rate: u32,
     slices: VecDeque<AudibleSlice>,
-    /// Most recently expired slice, retained to bridge sub-ms callback gaps and bound
-    /// brief forward extrapolation when a callback arrives late.
+    /// Most recently expired slice, retained to bridge sub-ms callback gaps and bound brief
+    /// forward extrapolation (up to [`MAX_EXTRAPOLATION_SEC`]) when a callback arrives late.
     last_slice: Option<AudibleSlice>,
     last_tick: Tick,
     /// When the previous frame extrapolated past `last_slice.end_ns`, stores `(end_sample, bpm)`
-    /// so we suppress backward pullback on continuous catch-up without interfering with wraps.
+    /// so continuous catch-up suppresses backward pullback without interfering with loop wraps.
     extrapolated_from: Option<(u64, f64)>,
 }
 
 impl PlayheadEstimator {
+    /// Create a playhead estimator for output device rate `sample_rate` Hz (clamped to `>= 1`).
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
@@ -40,6 +49,7 @@ impl PlayheadEstimator {
         }
     }
 
+    /// Reset queued slices and immediately anchor the estimated playhead at `tick`.
     pub fn on_seek(&mut self, tick: Tick) {
         self.slices.clear();
         self.last_slice = None;
@@ -47,13 +57,17 @@ impl PlayheadEstimator {
         self.last_tick = tick;
     }
 
+    /// Clear queued slices from any prior play cycle before fresh slices arrive.
     pub fn on_play(&mut self) {
         self.slices.clear();
         self.last_slice = None;
         self.extrapolated_from = None;
     }
 
-    /// Queue one rendered audio slice if it belongs to the active `(seek_gen, play_gen)`.
+    /// Queue one rendered [`AudibleSlice`] if it matches the active `(seek_gen, play_gen)`.
+    ///
+    /// Discards superseded future-stamped slices if output latency drops suddenly (e.g. Bluetooth
+    /// switching to built-in speakers).
     pub fn ingest_slice(&mut self, slice: AudibleSlice, transport_cmd: TransportCommand) {
         if slice.seek_gen != transport_cmd.seek_gen
             || slice.play_gen != transport_cmd.play_gen
@@ -87,6 +101,9 @@ impl PlayheadEstimator {
         tempo.seconds_to_tick(sample_f.max(0.0) / self.sample_rate as f64)
     }
 
+    /// Estimate the musical [`Tick`] (`960_000` PPQN) audible at `now_ns` (monotonic nanoseconds
+    /// since [`super::host::AudioHost`] startup), reconciling pending seeks, paused state, queued
+    /// [`AudibleSlice`]s, brief late-callback extrapolation, and ring-overflow fallback.
     pub fn estimate_tick(
         &mut self,
         snap: TransportTelemetry,
@@ -368,7 +385,6 @@ mod tests {
 
     #[test]
     fn starting_before_micro_loop_with_latency_exceeding_loop_len_never_teleports() {
-        // Regression test for #2:
         // Micro-loop [1.0, 1.4 beats) = [500 ms, 700 ms) (200 ms loop) with 250 ms Bluetooth latency,
         // starting from Tick::ZERO.
         let mut project = Project::empty(120.0);
@@ -426,7 +442,6 @@ mod tests {
 
     #[test]
     fn shortening_loop_right_after_wrap_never_freezes_playhead() {
-        // Regression test for #1A:
         // Play inside [0, 4 beats) (2000 ms), wrap around 4 beats, then immediately shorten
         // loop_region.end to 2 beats (1000 ms). Visual playhead must continue smoothly inside [0, 2).
         let mut project = Project::empty(120.0);
@@ -496,7 +511,6 @@ mod tests {
 
     #[test]
     fn disabling_loop_right_after_wrap_never_stalls_playhead() {
-        // Regression test for #1B:
         // Disabling looping right after a wrap must let visual playhead follow the wrapped audio
         // linearly without stalling until linear playback catches up to the old loop_end.
         let mut project = Project::empty(120.0);

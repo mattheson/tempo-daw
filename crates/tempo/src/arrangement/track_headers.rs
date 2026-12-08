@@ -1,3 +1,5 @@
+//! Scrollable track header column with mute/solo toggles, linear gain rail, and per-track stereo meters.
+
 use tempo_core::{Command, Track, TrackId, linear_to_db};
 
 use crate::app::{AppAction, AppState, MeterBallistics, SessionKind};
@@ -11,6 +13,7 @@ fn track_gain_id(track_id: TrackId) -> ElementId {
     ElementId::new(("track_gain", track_id))
 }
 
+/// Format linear track gain (`0.0..=1.0`) as dBFS, snapping near-zero to `−∞ dB` and `|dB| < 0.05` to `0.0 dB`.
 fn format_gain_db(gain: f32) -> String {
     let db = linear_to_db(gain);
     if !db.is_finite() || gain <= 0.001 {
@@ -24,7 +27,7 @@ fn format_gain_db(gain: f32) -> String {
     }
 }
 
-/// Scrollable, clipped column of flat track header rows separated by hairlines.
+/// Build the scrollable, clipped column of track header rows synchronized with `Viewport::scroll_y_px`.
 pub(crate) fn track_header_column<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppState> {
     let project = app.project();
     let vp = &app.viewport;
@@ -187,7 +190,9 @@ fn track_gain_slider<'a>(track_id: TrackId, gain: f32, gain_alpha: f32) -> Div<'
         )
 }
 
-/// Flat track header row: full-height 3px hue strip, index/name/M/S, gain rail + dB readout, and stereo meter.
+/// Build one track header row with a `3` pt hue strip, index/name/M/S controls, gain rail, and vertical stereo meter.
+///
+/// Rows shorter than [`COMPACT_TRACK_HEIGHT`] collapse the gain slider to keep the title row legible.
 fn track_header_row<'a>(
     index: usize,
     track: &'a Track,
@@ -294,10 +299,8 @@ fn track_header_row<'a>(
             div()
                 .row()
                 .fill()
-                // Full-height 3px track hue strip flush with the window edge.
                 .child(div().w(3.0).fill_h().bg(track_color.with_alpha(strip_alpha)))
                 .child(content)
-                // Compact right-edge stereo meter.
                 .child(
                     div()
                         .row()

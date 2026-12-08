@@ -1,3 +1,5 @@
+//! Single-line [`Text`] element measured via [`FontSystem`](crate::text::FontSystem) and rendered through the glyph atlas.
+
 use std::borrow::Cow;
 
 use crate::quad::Color;
@@ -5,7 +7,7 @@ use crate::text::FontFace;
 use crate::ui::element::{Element, MeasureCx, PaintCx, PrepaintCx};
 use crate::ui::layout::{LayoutStyle, Rect, Size};
 
-/// Single-line text element measured from font metrics and rendered through the glyph atlas.
+/// Single-line text [`Element`] measured from font metrics and rendered through the glyph atlas.
 pub struct Text<'a> {
     content: Cow<'a, str>,
     font_size: f32,
@@ -15,6 +17,7 @@ pub struct Text<'a> {
     bounds: Rect,
 }
 
+/// Construct a [`Text`] element defaulting to `12.0` pt [`FontFace::UiRegular`].
 pub fn text<'a>(content: impl Into<Cow<'a, str>>) -> Text<'a> {
     Text {
         content: content.into(),
@@ -52,7 +55,7 @@ impl<'a> Text<'a> {
         self
     }
 
-    /// Allow this text element to shrink below its intrinsic width and ellipsize with `'…'`.
+    /// Allow shrinking (`shrink = 1.0`) below intrinsic width and truncate overflow with `'…'`.
     pub fn ellipsis(mut self) -> Self {
         self.ellipsis = true;
         self

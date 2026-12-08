@@ -1,3 +1,6 @@
+//! CPU glyph rasterization, shelf-packed `R8Unorm` glyph atlas (`1024×1024`), and instanced GPU
+//! text pipeline (`shaders/text.wgsl`) backed by embedded Geist / Geist Mono fonts via `fontdue`.
+
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -14,6 +17,7 @@ const GEIST_MONO_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/GeistMon
 const GEIST_MONO_MEDIUM_BYTES: &[u8] = include_bytes!("../assets/fonts/GeistMono-Medium.ttf");
 
 const ATLAS_SIZE: u32 = 1024;
+// 1-texel border around every packed glyph prevents bilinear filter bleed from adjacent slots.
 const ATLAS_GUTTER: u32 = 1;
 
 /// Embedded typeface/weight slot sharing the single `R8Unorm` glyph atlas.
@@ -43,16 +47,24 @@ struct CachedGlyph {
     advance_width: f32,
 }
 
+/// Rasterized `R8Unorm` glyph bitmap queued for sub-rectangle upload into the GPU atlas.
 pub struct PendingUpload {
+    /// Atlas destination X coordinate in texels.
     pub x: u32,
+    /// Atlas destination Y coordinate in texels.
     pub y: u32,
+    /// Bitmap width in texels.
     pub width: u32,
+    /// Bitmap height in texels.
     pub height: u32,
+    /// Tightly packed 8-bit coverage values (`width * height` bytes).
     pub bitmap: Vec<u8>,
 }
 
 /// CPU glyph cache and shelf packer backed by `fontdue`.
-/// Produces pending `R8Unorm` texture sub-uploads without holding GPU handles.
+///
+/// Produces [`PendingUpload`] sub-uploads without holding `wgpu` handles so layout and tests
+/// can measure and emit glyphs independently of the GPU.
 pub struct FontSystem {
     fonts: [Font; 4],
     cache: HashMap<GlyphKey, CachedGlyph>,
@@ -96,7 +108,8 @@ impl FontSystem {
         &self.fonts[face as usize]
     }
 
-    /// Measure single-line `(width, height)` in logical pixels at the given font face, size, and DPI scale.
+    /// Measure single-line `(width, height)` in logical points for `face` at `size_logical` and
+    /// HiDPI `scale`.
     pub fn measure_text(
         &self,
         text: &str,
@@ -123,8 +136,11 @@ impl FontSystem {
         (width_phys / scale, line_h)
     }
 
-    /// Return `text` unchanged if it fits within `max_width_logical`, otherwise return the longest
-    /// UTF-8 prefix followed by `'…'` that fits within `max_width_logical`.
+    /// Return `text` unchanged if it fits within `max_width_logical` logical points (with a `0.5`
+    /// physical-pixel tolerance), otherwise return the longest UTF-8 prefix plus `'…'` that fits.
+    ///
+    /// Returns `""` when `max_width_logical` or `scale` is non-finite or non-positive, or when
+    /// even `'…'` cannot fit.
     pub fn fit_text_with_ellipsis<'a>(
         &self,
         text: &'a str,
@@ -193,8 +209,11 @@ impl FontSystem {
         Cow::Owned(out)
     }
 
-    /// Rasterize missing glyphs into the shelf atlas and emit `GlyphInstance`s into `batch`.
-    /// Returns the index range of newly pushed glyphs.
+    /// Rasterize missing glyphs into the shelf atlas and emit [`GlyphInstance`]s into `batch`.
+    ///
+    /// `(x, y)` is the top-left origin of the text box in logical points; glyph origins are snapped
+    /// to physical pixels internally (`scale`) before converting back to logical points. Returns
+    /// the index range of newly pushed instances.
     #[allow(clippy::too_many_arguments)]
     pub fn push_text(
         &mut self,
@@ -249,10 +268,13 @@ impl FontSystem {
         start..batch.len() as u32
     }
 
+    /// Drain the atlas-rollover flag so [`TextPipeline::upload_atlas_updates`] clears the GPU
+    /// texture before writing repacked glyphs.
     pub fn take_atlas_reset(&mut self) -> bool {
         std::mem::replace(&mut self.atlas_reset, false)
     }
 
+    /// Drain all [`PendingUpload`]s produced since the previous frame.
     pub fn take_pending_uploads(&mut self) -> Vec<PendingUpload> {
         std::mem::take(&mut self.pending_uploads)
     }
@@ -289,6 +311,8 @@ impl FontSystem {
         let w = metrics.width as u32;
         let h = metrics.height as u32;
 
+        // Guard against oversized glyphs (> ATLAS_SIZE - 2*gutter) so a single unrepresentable
+        // glyph cannot trigger a pointless atlas rollover.
         let max_glyph_dim = ATLAS_SIZE - 2 * ATLAS_GUTTER;
         let uv_rect = if w > 0 && h > 0 && w <= max_glyph_dim && h <= max_glyph_dim {
             let pos = self.alloc_atlas_rect(w, h).or_else(|| {
@@ -352,12 +376,18 @@ impl FontSystem {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GlyphInstance {
+    /// `[x, y, width, height]` in logical points, top-left origin.
     pub bounds: [f32; 4],
+    /// `[u0, v0, u1, v1]` normalized atlas UV coordinates (`0.0..=1.0`).
     pub uv_rect: [f32; 4],
+    /// Linear RGBA tint color.
     pub color: [f32; 4],
+    /// `[min_x, min_y, max_x, max_y]` clip rectangle in logical points.
     pub clip_rect: [f32; 4],
 }
 
+/// Instanced text render pipeline owning the `1024×1024` `R8Unorm` glyph atlas (`@group(1)`)
+/// and [`GlyphInstance`] storage buffer (`@group(0)`).
 pub struct TextPipeline {
     pipeline: wgpu::RenderPipeline,
     instances: InstanceBuffer<GlyphInstance>,
@@ -456,6 +486,8 @@ impl TextPipeline {
         }
     }
 
+    /// Synchronize the GPU glyph atlas with [`FontSystem`], zeroing the texture first if the
+    /// shelf packer rolled over since the last upload.
     pub fn upload_atlas_updates(&self, queue: &wgpu::Queue, fonts: &mut FontSystem) {
         if fonts.take_atlas_reset() {
             let zeros = vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize];

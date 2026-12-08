@@ -11,6 +11,7 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 - [ ] **Redesign track header (`crates/tempo/src/arrangement/track_headers.rs`):** rethink and redo the look, layout, and feel of the track header (track name, gain control, meter, mute/solo pills, track hue indicator).
 - [ ] **Revisit clip body click behavior (`crates/tempo/src/arrangement/clip.rs`):** decide whether clicking the waveform area below the clip title bar should only place the insert marker (without selecting the clip) and how `Cmd+E` split should target clips when unselected.
 - [ ] **Multi-file Finder drag-and-drop import:** extend `macos/view.rs` + `app/import.rs` to preview and drop multiple files at once (stack vertically across tracks by default, with a modifier key to lay them out end-to-end on one track).
+- [ ] **Per-frame bump arena for UI allocations (`crates/tempo/src/ui/`):** keep a reusable frame arena (reset each frame) for `Element` nodes, child lists, and boxed handlers — plus reuse `PrepaintCx`'s hitbox/handler buffers via `.clear()` — to eliminate per-frame heap churn once the widget tree grows (mixer, piano roll, browser).
 
 ---
 

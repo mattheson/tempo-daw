@@ -1,3 +1,6 @@
+//! Offline 24-bit stereo `.wav` bounce lifecycle ([`BounceJob`]) and transient UI status
+//! ([`BounceStatus`]).
+
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,6 +11,7 @@ use tempo_core::{
 
 use crate::jobs::JobRunner;
 
+/// Display duration in seconds for the transient post-export `Finished` / `Failed` status toast.
 const BOUNCE_FEEDBACK_SECS: f32 = 3.0;
 
 /// UI status for background offline `.wav` exports.
@@ -19,6 +23,7 @@ pub enum BounceStatus {
     Failed { at: Instant },
 }
 
+/// Main-thread coordinator for single-flight offline WAV bounces executed on [`JobRunner`].
 pub(super) struct BounceJob {
     status: BounceStatus,
     next_seq: u64,
@@ -32,7 +37,8 @@ impl BounceJob {
         }
     }
 
-    /// Submit an offline 24-bit stereo `.wav` bounce onto the shared worker pool.
+    /// Snapshot `project` + `assets` and submit an offline 24-bit stereo `.wav` export at
+    /// `sample_rate` Hz onto [`JobRunner`]. Returns `false` if a bounce is already in flight.
     pub fn start(
         &mut self,
         project: &Project,
@@ -72,7 +78,7 @@ impl BounceJob {
         true
     }
 
-    /// Apply a bounce completion result delivered from the background worker pool.
+    /// Apply a bounce completion [`BounceReport`] delivered from the worker pool.
     pub fn on_finished(&mut self, result: Result<BounceReport, String>, now: Instant) {
         match result {
             Ok(report) => {
@@ -93,7 +99,7 @@ impl BounceJob {
         }
     }
 
-    /// Expire the transient `Saved` / `Failed` indicator after its display window elapses.
+    /// Return to [`BounceStatus::Idle`] once [`BOUNCE_FEEDBACK_SECS`] have elapsed since completion.
     pub fn expire_feedback(&mut self, now: Instant) -> bool {
         match self.status {
             BounceStatus::Finished { at } | BounceStatus::Failed { at }
@@ -110,7 +116,8 @@ impl BounceJob {
         &self.status
     }
 
-    /// True only while showing the temporary post-export toast (not while running silently on a worker).
+    /// Returns `true` only while showing the temporary post-export toast (not while rendering
+    /// silently on a worker).
     pub fn has_transient_feedback(&self) -> bool {
         matches!(
             self.status,

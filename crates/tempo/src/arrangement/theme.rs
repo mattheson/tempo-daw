@@ -1,8 +1,13 @@
+//! Centralized graphite chrome tokens, semantic accents, and sRGB/OKLab color helpers.
+
 use tempo_core::ColorRgb;
 
 use crate::quad::Color;
 
 /// Centralized design tokens for Tempo's neutral graphite chrome and semantic accents.
+///
+/// Base tokens are authored in sRGB and converted to linear GPU space by [`Color::srgb`];
+/// interactive hover/active tints interpolate perceptually in OKLab via [`Color::mix_oklab`].
 pub struct Theme;
 
 impl Theme {
@@ -71,7 +76,7 @@ impl Theme {
         Color::srgb(242, 169, 59, 1.0) // #F2A93B
     }
 
-    // Derived interactive and overlay tokens.
+    // Derived interactive (OKLab) and overlay tokens.
     pub fn hover_tint(base: Color) -> Color {
         base.mix_oklab(Color::WHITE, 0.14)
     }
@@ -92,6 +97,7 @@ impl Theme {
     }
 }
 
+/// Convert an sRGB 8-bit domain [`ColorRgb`] into a linear GPU [`Color`] with the given `alpha`.
 pub fn color_from_rgb(rgb: ColorRgb, alpha: f32) -> Color {
     Color::srgb(rgb.r, rgb.g, rgb.b, alpha)
 }
