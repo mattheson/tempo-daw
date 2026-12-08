@@ -18,7 +18,7 @@ use crate::ui::{Modifiers, Rect};
 use crate::viewport::Viewport;
 use crate::waveform::MipPyramid;
 
-pub use action::{ActionAvailability, AppAction};
+pub use action::AppAction;
 pub use bounce::BounceStatus;
 pub use import::{IMPORT_ERROR_SECS, ImportOverlay, ImportVisual};
 pub use meters::MeterBallistics;
@@ -210,17 +210,9 @@ impl AppState {
         self.session.is_some()
     }
 
-    /// Single gate for checking whether an action with `availability` is permitted in the current mode.
-    pub fn can_perform(&self, availability: ActionAvailability) -> bool {
-        match availability {
-            ActionAvailability::Always => true,
-            ActionAvailability::RequiresIdle => !self.is_in_session(),
-        }
-    }
-
-    /// Central dispatch for all user-facing actions, enforcing `AppAction::availability()` in one place.
+    /// Central dispatch for all user-facing actions, gating session-incompatible edits in one place.
     pub fn perform(&mut self, action: AppAction) -> bool {
-        if !self.can_perform(action.availability()) {
+        if self.is_in_session() && !action.allowed_during_session() {
             return false;
         }
         match action {
@@ -732,7 +724,7 @@ impl AppState {
         pos: (f32, f32),
         timeline_bounds: Option<Rect>,
     ) -> (bool, bool) {
-        if !self.can_perform(ActionAvailability::RequiresIdle) {
+        if self.is_in_session() {
             return (false, self.imports.on_drag_exit());
         }
         let target = timeline_bounds.and_then(|tb| self.resolve_timeline_drop_target(pos, tb));
@@ -1285,7 +1277,7 @@ mod tests {
             start: Tick::from_beats(4.0),
         });
 
-        // Mid-session: all RequiresIdle actions (Undo, Redo, Cmd+D, Delete, BPM scroll, Bounce,
+        // Mid-session: all session-blocked actions (Undo, Redo, Cmd+D, Delete, BPM scroll, Bounce,
         // and audio drop hover) are uniformly gated through the single dispatch check.
         assert!(!app.perform(AppAction::Undo));
         assert!(!app.perform(AppAction::Redo));

@@ -1054,8 +1054,8 @@ pan_r = sin(angle) * √2</code></pre>
             <text x="34" y="164" class="svg-accent">audio_dirty: bool</text>
             <text x="34" y="184" class="svg-sub">flush_audio_sync()</text>
             <text x="34" y="200" class="svg-sub">poll_jobs() · shutdown()</text>
-            <text x="34" y="220" class="svg-label">action.rs: Always vs</text>
-            <text x="34" y="234" class="svg-label">RequiresIdle gating</text>
+            <text x="34" y="220" class="svg-label">action.rs: exhaustive</text>
+            <text x="34" y="234" class="svg-label">session gating</text>
 
             <rect x="276" y="20" width="228" height="72" rx="6" fill="var(--svg-node)" stroke="var(--svg-stroke)"/>
             <text x="290" y="40" class="svg-title">app/undo.rs · UndoHistory</text>
@@ -1096,7 +1096,7 @@ pan_r = sin(angle) * √2</code></pre>
         <h2>Modal sessions, <code>AppAction</code> &amp; undo</h2>
         <ul>
           <li><strong><code>InteractiveSession</code></strong> (<code>app/mod.rs</code>): stores <code>{ kind: SessionKind, pre_edit: Option&lt;UndoEntry&gt; }</code> in a single <code>Option</code>. Pointer drags (<code>Clip(ClipDrag)</code>, <code>Loop(LoopDrag)</code>, <code>TrackGain</code>, <code>Tempo</code>) coalesce into one <code>pre_edit</code> snapshot; <code>commit_session()</code> resolves clip overlaps (<code>Command::ResolveClipOverlaps</code>) and pushes one undo step; <code>Esc</code> calls <code>cancel_session()</code> to roll back cleanly without polluting undo or redo.</li>
-          <li><strong><code>AppAction</code></strong> (<code>app/action.rs</code>): central 18-variant action enum classifying every action as <code>ActionAvailability::Always</code> (transport, zoom, clear selection) or <code>RequiresIdle</code> (undo/redo, clip edits, BPM scroll, bounce, audio import) — enforced in one place inside <code>AppState::perform</code>.</li>
+          <li><strong><code>AppAction</code></strong> (<code>app/action.rs</code>): central 18-variant action enum whose exhaustive <code>allowed_during_session()</code> classifies transport/zoom actions (allowed mid-drag) vs document/history/export/import edits (blocked while <code>is_in_session()</code>) — enforced in one place inside <code>AppState::perform</code>.</li>
           <li><strong>Push-on-tick-1 BPM scroll coalescing</strong> (<code>app/undo.rs</code>): instead of holding a deferred undo buffer with 120 Hz expiry polling, <code>UndoHistory</code> stores only <code>last_scroll_at: Option&lt;Instant&gt;</code>. Scroll tick 1 pushes the pre-edit snapshot straight onto <code>undo_stack</code> (clearing redo and pruning assets immediately); consecutive ticks within 600 ms mutate tempo without pushing another entry.</li>
         </ul>
 

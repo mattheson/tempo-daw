@@ -35,7 +35,7 @@
     { sym: "AudioHost & run_audio_callback", page: "audio-engine", desc: "CPAL F32/I16 stream wrapper, panic latch, DAC timestamping" },
     { sym: "bounce_snapshot_to_wav", page: "audio-engine", desc: "Cancellable 24-bit WAV export reusing AudioRenderer + TempFileGuard" },
     { sym: "AppState & InteractiveSession", page: "app-state", desc: "Main-thread controller pairing drag state + rollback snapshot" },
-    { sym: "AppAction & ActionAvailability", page: "app-state", desc: "Exhaustive Always vs RequiresIdle modal gating for user actions" },
+    { sym: "AppAction::allowed_during_session", page: "app-state", desc: "Exhaustive modal session gating for user actions" },
     { sym: "UndoHistory", page: "app-state", desc: "100-entry snapshot history + push-on-tick-1 BPM scroll coalescing" },
     { sym: "ImportManager", page: "app-state", desc: "Zero-I/O Finder hover preload, loading beacon, ghost clip, error badge" },
     { sym: "JobRunner", page: "app-state", desc: "Lazily spawned 2–4 worker pool over mpsc with cancel & dispatch2 wake" },
@@ -73,7 +73,7 @@
           threadClass: "thread-main",
           file: "crates/tempo/src/macos/{view,controller}.rs",
           title: "TempoView routes spacebar through AppAction",
-          body: "AppKit routes the physical key press into <code>TempoView::keyDown:</code>, converts <code>NSEventModifierFlags</code> to <code>Modifiers</code>, and calls <code>Controller::handle_key</code>. Unmodified <code>KEY_SPACE</code> dispatches <code>AppAction::TogglePlayback</code> (and <code>Shift+Space</code> dispatches <code>AppAction::ContinueFromPause</code>), both marked <code>ActionAvailability::Always</code>.",
+          body: "AppKit routes the physical key press into <code>TempoView::keyDown:</code>, converts <code>NSEventModifierFlags</code> to <code>Modifiers</code>, and calls <code>Controller::handle_key</code>. Unmodified <code>KEY_SPACE</code> dispatches <code>AppAction::TogglePlayback</code> (and <code>Shift+Space</code> dispatches <code>AppAction::ContinueFromPause</code>), both allowed during drag sessions.",
           data: "keyCode: 49 (KEY_SPACE) → AppState::perform(AppAction::TogglePlayback)",
         },
         {
@@ -133,7 +133,7 @@
           threadClass: "thread-main",
           file: "crates/tempo/src/ui/element.rs & app/mod.rs",
           title: "InteractionState captures ID and opens InteractiveSession",
-          body: "<code>InteractionState::on_mouse_down</code> hit-tests in reverse paint order, sets <code>active = Some(header_id)</code>, and calls <code>app.begin_session(SessionKind::Clip(ClipDrag { clip_id, grab_beat, orig_start, kind }))</code>. While <code>session.is_some()</code>, <code>AppAction::RequiresIdle</code> blocks Undo/Redo/Delete/Bounce/Drops uniformly.",
+          body: "<code>InteractionState::on_mouse_down</code> hit-tests in reverse paint order, sets <code>active = Some(header_id)</code>, and calls <code>app.begin_session(SessionKind::Clip(ClipDrag { clip_id, grab_beat, orig_start, kind }))</code>. While <code>is_in_session()</code> is true, <code>AppAction::allowed_during_session()</code> blocks Undo/Redo/Delete/Bounce/Drops uniformly.",
           data: "session = Some(InteractiveSession { kind: Clip(...), pre_edit: None })",
         },
         {

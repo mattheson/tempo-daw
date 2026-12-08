@@ -4,17 +4,8 @@ use tempo_core::Command;
 
 use crate::ui::Rect;
 
-/// Whether a user action may run while an interactive pointer-drag session is active.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActionAvailability {
-    /// Allowed even while an interactive drag session is in progress.
-    Always,
-    /// Blocked while an interactive drag session is in progress.
-    RequiresIdle,
-}
-
 /// High-level user actions routed through `AppState::perform` so modal session gating
-/// and UI capability checks (`can_perform`) share one exhaustive source of truth.
+/// (`allowed_during_session`) is enforced exhaustively in one place.
 #[derive(Clone, Debug)]
 pub enum AppAction {
     // --- Transport & viewport navigation (allowed even mid-drag) ---
@@ -49,8 +40,9 @@ pub enum AppAction {
 }
 
 impl AppAction {
-    /// Exhaustive mode rule for every user action; adding a new variant requires classifying it.
-    pub fn availability(&self) -> ActionAvailability {
+    /// Exhaustive mode rule for every user action; adding a new variant requires classifying
+    /// whether it may run while an interactive pointer-drag session is active.
+    pub fn allowed_during_session(&self) -> bool {
         match self {
             Self::TogglePlayback
             | Self::ContinueFromPause
@@ -58,7 +50,7 @@ impl AppAction {
             | Self::ClearMasterMeterClip
             | Self::ZoomAt { .. }
             | Self::ResetViewport
-            | Self::ClearSelection => ActionAvailability::Always,
+            | Self::ClearSelection => true,
 
             Self::Undo
             | Self::Redo
@@ -70,7 +62,7 @@ impl AppAction {
             | Self::StartBounce
             | Self::ScrollTempo(_)
             | Self::ApplyCommand(_)
-            | Self::ImportAudio { .. } => ActionAvailability::RequiresIdle,
+            | Self::ImportAudio { .. } => false,
         }
     }
 }
