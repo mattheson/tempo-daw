@@ -21,7 +21,7 @@ pub enum AppAction {
     TogglePlayback,
     ContinueFromPause,
     ReturnToZero,
-    ClearMasterClip,
+    ClearMasterMeterClip,
     ZoomAt {
         cursor_x: f32,
         timeline_x: f32,
@@ -55,7 +55,7 @@ impl AppAction {
             Self::TogglePlayback
             | Self::ContinueFromPause
             | Self::ReturnToZero
-            | Self::ClearMasterClip
+            | Self::ClearMasterMeterClip
             | Self::ZoomAt { .. }
             | Self::ResetViewport
             | Self::ClearSelection => ActionAvailability::Always,

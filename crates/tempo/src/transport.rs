@@ -365,7 +365,7 @@ fn build_right_zone<'a>(
                 .center()
                 .id("transport_master_meter")
                 .on_click(|app: &mut AppState| {
-                    app.perform(AppAction::ClearMasterClip);
+                    app.perform(AppAction::ClearMasterMeterClip);
                 })
                 .child(div().size(92.0, 14.0).child(paint_canvas(move |bounds, cx| {
                     paint_stereo_meter(cx, bounds, master_meter, false, clipped);
@@ -464,7 +464,7 @@ pub fn build_transport_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         .child(center_zone)
         .child(build_right_zone(
             app.master_meter(),
-            app.master_clipped(),
+            app.master_meter_clipped(),
             app.bounce_status(),
         ))
 }

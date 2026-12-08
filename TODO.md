@@ -1,8 +1,16 @@
-# Tempo DAW — Roadmap & Milestones
+# Tempo — Roadmap & Todos
 
-Guiding principle: ship **playable, usable milestones** built on the real three-plane architecture (`tempo-model`, `tempo-gfx`, `tempo-dsp` / `tempo-engine`) with zero throwaway prototypes.
+Guiding principle: ship **playable, usable milestones** built on a clean headless core (`tempo-core`: `model`, `dsp`, `engine`) and native macOS Metal GUI (`tempo`) with zero throwaway prototypes.
 
 See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-notes.md) for graphics, `wgpu`, and runtime architecture details.
+
+---
+
+## Up Next / Polish Todos
+
+- [ ] **Redesign track header (`crates/tempo/src/arrangement/track_headers.rs`):** rethink and redo the look, layout, and feel of the track header (track name, gain control, meter, mute/solo pills, track hue indicator).
+- [ ] **Revisit clip body click behavior (`crates/tempo/src/arrangement/clip.rs`):** decide whether clicking the waveform area below the clip title bar should only place the insert marker (without selecting the clip) and how `Cmd+E` split should target clips when unselected.
+- [ ] **Multi-file Finder drag-and-drop import:** extend `macos/view.rs` + `app/import.rs` to preview and drop multiple files at once (stack vertically across tracks by default, with a modifier key to lay them out end-to-end on one track).
 
 ---
 
@@ -49,8 +57,8 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 ## Milestone 3 — Arrangement Polish & Mixing Graph
 
 - [x] Loop brace in the ruler (drag to set/toggle loop region).
-- [ ] Clip editing tools: slice/split at playhead, clip fade-in/out handles, clip gain.
-- [ ] Multi-file drag-and-drop import (default vertical stacking across tracks, with modifier option to place horizontally end-to-end on one track).
+- [x] Clip split at insert marker (`Cmd+E`); still todo: clip fade-in/out handles, per-clip gain UI.
+- [ ] Multi-file drag-and-drop import (tracked in *Up Next* above).
 - [ ] Compiled audio graph (`ExecutionPlan` + `BufferPool` + persistent generational `NodeArena`) enabling glitch-free live rewiring without resetting audio tails.
 - [ ] Track insert FX chains, buses/sends, and automatic Plugin Delay Compensation (PDC).
 - [ ] Built-in core effects in `tempo-dsp` (EQ/filter, delay, reverb, compressor) + ping-pong phosphor oscilloscope / vectorscope (Shader 3).
@@ -65,4 +73,4 @@ See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-not
 - [ ] MIDI tracks, zoomable piano roll, QWERTY/MIDI controller input & recording.
 - [ ] Built-in polyphonic synth (`PolyBLEP`, ADSR, resonant filter) and pitched sampler.
 - [ ] Plugin hosting: CLAP first (clean Rust ABI), optional VST3/AU + out-of-process crash isolation later.
-- [ ] Undo/redo command history, append-only autosave log, and diffable project serialization.
+- [x] Undo/redo command history (`app/undo.rs` + `InteractiveSession`); still todo: append-only autosave log and diffable project serialization.

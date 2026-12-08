@@ -236,8 +236,8 @@ impl AppState {
                 self.seek_ruler(Tick::ZERO);
                 true
             }
-            AppAction::ClearMasterClip => {
-                self.clear_master_clip();
+            AppAction::ClearMasterMeterClip => {
+                self.clear_master_meter_clip();
                 true
             }
             AppAction::ZoomAt {
@@ -497,11 +497,11 @@ impl AppState {
         self.meters.master()
     }
 
-    pub fn master_clipped(&self) -> bool {
+    pub fn master_meter_clipped(&self) -> bool {
         self.meters.master_clipped()
     }
 
-    fn clear_master_clip(&mut self) {
+    fn clear_master_meter_clip(&mut self) {
         if let Some(audio) = &self.audio {
             let _ = audio.telemetry().take_clipped();
         }
