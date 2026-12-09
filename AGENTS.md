@@ -1,12 +1,13 @@
 # Tempo — Agent & Contributor Guidelines
 
-Tempo is a native macOS DAW in Rust 2024 split into two workspace crates:
-- `crates/tempo-core`: headless DAW core (`model/`, `dsp/`, `engine/`) — zero macOS, AppKit, or GPU dependencies (`model` and `dsp` are `#[forbid(unsafe_code)]`).
-- `crates/tempo`: native macOS AppKit + Metal (`wgpu`) GUI binary (`app/`, `arrangement/`, `macos/`, `ui/`, GPU pipelines, `jobs.rs`, `viewport.rs`).
+Tempo is a native macOS DAW in Rust 2024:
+- `crates/`: the active Tempo workspace, currently being written from scratch by hand by the user.
+- `prototype/`: read-only v0 reference implementation (`prototype/crates/tempo-core` + `prototype/crates/tempo`) kept for architecture, DSP, AppKit, and Metal reference (`cargo run --manifest-path prototype/Cargo.toml`).
 
 ## General Rules
 - Call the project **Tempo** (never "Tempo DAW").
-- Leave `old/` untouched.
+- **Hands off `crates/` unless explicitly asked:** the user is writing the foundational Tempo code by hand to build deep ownership of the system. Do **not** create, edit, or write code in `crates/` unless the user explicitly asks you to; default to explaining, reviewing, debugging, and discussing design.
+- Leave `prototype/` and `old/` untouched unless explicitly asked.
 - Keep `cargo test --workspace --offline`, `cargo build --offline`, and `cargo doc --workspace --no-deps --document-private-items --offline` warning-free (0 compiler and 0 rustdoc warnings).
 
 ---
