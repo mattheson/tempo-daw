@@ -238,6 +238,35 @@ impl AudioData {
             }
         }
 
+        let (delay, padding) = format
+            .tracks()
+            .iter()
+            .find(|t| t.id == track_id)
+            .map(|t| {
+                (
+                    t.codec_params.delay.unwrap_or(0) as usize,
+                    t.codec_params.padding.unwrap_or(0) as usize,
+                )
+            })
+            .unwrap_or((0, 0));
+
+        if delay > 0 || padding > 0 {
+            let total = mono_mix.len();
+            let trim_start = delay.min(total);
+            let trim_end = padding.min(total - trim_start);
+            let end = total - trim_end;
+            for ch in &mut channels {
+                ch.truncate(end);
+                if trim_start > 0 {
+                    ch.drain(..trim_start);
+                }
+            }
+            mono_mix.truncate(end);
+            if trim_start > 0 {
+                mono_mix.drain(..trim_start);
+            }
+        }
+
         if mono_mix.is_empty() {
             return Err(DecodeError::Empty {
                 path: path.to_path_buf(),
@@ -254,7 +283,10 @@ impl AudioData {
 
 fn format_options() -> FormatOptions {
     FormatOptions {
-        enable_gapless: true,
+        // Keep Symphonia's built-in gapless packet trimmer disabled: on headerless VBR MP3s
+        // Symphonia estimates `n_frames` from frame 0's bitrate and truncates later packets.
+        // Explicit `codec_params.delay` and `codec_params.padding` are trimmed after decoding.
+        enable_gapless: false,
         ..Default::default()
     }
 }
@@ -357,5 +389,38 @@ mod tests {
 
         assert_eq!(decoded.sample_rate, 44_100);
         assert_eq!(decoded.frame_count(), 1780);
+    }
+
+    #[test]
+    fn headerless_vbr_mp3_is_not_truncated_by_estimated_frame_count() {
+        // Frame 0: MPEG-1 Layer 3, 320 kbps, 44.1 kHz, Mono -> 1044 bytes, 1152 samples.
+        const HEADER_320K: [u8; 4] = [0xFF, 0xFB, 0xE0, 0xC4];
+        const FRAME_320K_LEN: usize = 1044;
+        // Frames 1..=5: MPEG-1 Layer 3, 128 kbps, 44.1 kHz, Mono -> 417 bytes, 1152 samples.
+        const HEADER_128K: [u8; 4] = [0xFF, 0xFB, 0x90, 0xC4];
+        const FRAME_128K_LEN: usize = 417;
+
+        let mut frame0 = [0u8; FRAME_320K_LEN];
+        frame0[..4].copy_from_slice(&HEADER_320K);
+        let mut frame_lo = [0u8; FRAME_128K_LEN];
+        frame_lo[..4].copy_from_slice(&HEADER_128K);
+
+        let mut mp3 = Vec::with_capacity(FRAME_320K_LEN + 5 * FRAME_128K_LEN);
+        mp3.extend_from_slice(&frame0);
+        for _ in 0..5 {
+            mp3.extend_from_slice(&frame_lo);
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "tempo_core_vbr_mp3_test_{}.mp3",
+            std::process::id()
+        ));
+        std::fs::write(&path, &mp3).unwrap();
+
+        let decoded = AudioData::decode_file(&path).expect("headerless VBR mp3 should decode");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(decoded.sample_rate, 44_100);
+        assert_eq!(decoded.frame_count(), 6 * 1152);
     }
 }
