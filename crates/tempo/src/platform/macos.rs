@@ -1,4 +1,9 @@
-//! Native macOS AppKit + CoreAnimation (`CAMetalLayer`) window shell.
+//! Native macOS AppKit + CoreAnimation (`CAMetalLayer` + `CADisplayLink`) window shell.
+//!
+//! # Responsibilities & Boundaries
+//! Translates AppKit window, pointer, scroll, pinch, and keyboard events into platform-neutral
+//! [`PlatformEvent`]s, drives on-demand `CADisplayLink` frame pacing, and synchronizes live
+//! window resizes with `CATransaction` + `presentsWithTransaction`.
 //!
 //! # Thread Contract
 //! **Main thread only.** All AppKit and CoreAnimation calls require [`MainThreadMarker`].
@@ -12,29 +17,42 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSColor, NSMenu, NSMenuItem, NSView, NSViewLayerContentsRedrawPolicy,
-    NSWindow, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSBackingStoreType, NSColor, NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSWindow,
+    NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
+    NSNotification, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
+    NSString, NSUserDefaults, ns_string,
 };
-use objc2_quartz_core::{CALayer, CALayerDelegate, CAMetalLayer, CATransaction};
+use objc2_quartz_core::{CADisplayLink, CALayer, CALayerDelegate, CAMetalLayer, CATransaction};
 
+use crate::color::Srgb;
 use crate::gpu::{GpuState, RenderOutcome};
-use crate::quad::{ClipRect, Direction, QuadInstance};
-use crate::theme::Theme;
+use crate::quad::QuadInstance;
 
-pub(super) fn run() {
+use super::{
+    CursorHint, EventOutcome, Key, Modifiers, MouseButton, PlatformApp, PlatformEvent, TitlebarHit,
+};
+
+const INITIAL_WINDOW_W: f64 = 1280.0;
+const INITIAL_WINDOW_H: f64 = 760.0;
+const MIN_WINDOW_W: f64 = 720.0;
+const MIN_WINDOW_H: f64 = 420.0;
+
+pub(super) fn run(app_impl: Box<dyn PlatformApp>, window_bg: Srgb) {
     let mtm = MainThreadMarker::new().expect("on the main thread");
 
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let ns_app = NSApplication::sharedApplication(mtm);
+    ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    setup_menu(mtm, &ns_app);
 
-    setup_menu(mtm, &app);
-
-    let r = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800., 600.));
+    let r = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(INITIAL_WINDOW_W, INITIAL_WINDOW_H),
+    );
 
     // SAFETY: `mtm` proves main-thread execution; `setReleasedWhenClosed(false)` disables
     // AppKit's self-release on close so Rust's `Retained<NSWindow>` owns the sole release.
@@ -57,12 +75,13 @@ pub(super) fn run() {
     w.setTitle(ns_string!("Tempo"));
     w.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     w.setTitlebarAppearsTransparent(true);
-    w.setMinSize(NSSize::new(720.0, 420.0));
+    w.setMinSize(NSSize::new(MIN_WINDOW_W, MIN_WINDOW_H));
+    w.setAcceptsMouseMovedEvents(true);
     // SAFETY: `NSAppearanceNameDarkAqua` is an immutable static AppKit `NSString`.
     if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
         w.setAppearance(Some(&dark));
     }
-    let (bg_r, bg_g, bg_b) = Theme::WELL.to_f64();
+    let (bg_r, bg_g, bg_b) = window_bg.to_f64();
     let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(bg_r, bg_g, bg_b, 1.0);
     w.setBackgroundColor(Some(&bg_color));
     w.center();
@@ -78,8 +97,8 @@ pub(super) fn run() {
     let bg_cg = CGColor::new_srgb(bg_r, bg_g, bg_b, 1.0);
     l.setBackgroundColor(Some(&bg_cg));
 
-    // SAFETY: `l` is a valid, initialized `CAMetalLayer` moved into `TempoViewIvars` after `gpu`
-    // (so `gpu` drops before `l`) on the main thread.
+    // SAFETY: `l` is a valid, initialized `CAMetalLayer` stored in `TempoViewIvars` after `host`
+    // (which owns `GpuState`), so `GpuState` drops strictly before `l` on the main thread.
     let gpu = unsafe {
         GpuState::from_metal_layer(
             Retained::as_ptr(&l) as *mut c_void,
@@ -89,18 +108,34 @@ pub(super) fn run() {
         )
     };
 
-    let view = TempoView::new(mtm, r, l, gpu);
+    let host = HostState::new(gpu, app_impl, (r.size.width as f32, r.size.height as f32), scale as f32);
+    let view = TempoView::new(mtm, r, l, host);
     w.setContentView(Some(&view));
+    w.makeFirstResponder(Some(&view));
     w.setDelegate(Some(ProtocolObject::from_ref(&*view)));
-    app.setDelegate(Some(ProtocolObject::from_ref(&*view)));
+    ns_app.setDelegate(Some(ProtocolObject::from_ref(&*view)));
+
+    // SAFETY: Running on the main thread (`mtm`), `TempoView` implements `onDisplayLink:` with
+    // `CADisplayLink`'s `(id) -> void` signature, and `shutdown` invalidates the link before drop.
+    let display_link = unsafe { view.displayLinkWithTarget_selector(&view, sel!(onDisplayLink:)) };
+    // SAFETY: `NSRunLoopCommonModes` is an immutable Foundation extern static constant; adding to
+    // `mainRunLoop` ensures callbacks run on the main thread including during modal live resize.
+    unsafe {
+        display_link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+    }
+    display_link.setPaused(true);
+    view.ivars().host.borrow_mut().set_display_link(display_link);
 
     w.makeKeyAndOrderFront(None);
     view.ivars().metal_layer.setNeedsDisplay();
 
-    app.activate();
-    app.run();
+    ns_app.activate();
+    ns_app.run();
+
+    // Detach non-retaining AppKit delegate references before releasing `view`.
     w.setDelegate(None);
-    app.setDelegate(None);
+    ns_app.setDelegate(None);
+    view.ivars().host.borrow_mut().shutdown();
 }
 
 fn setup_menu(mtm: MainThreadMarker, app: &NSApplication) {
@@ -159,13 +194,134 @@ fn menu_item(
     action: Sel,
     key: &NSString,
 ) -> Retained<NSMenuItem> {
-    // SAFETY: we are on the main thread based on `mtm`
+    // SAFETY: `mtm` proves main-thread execution; action is a standard 1-arg AppKit selector.
     unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(action), key) }
 }
 
+/// Per-window main-thread host pairing [`GpuState`], [`PlatformApp`], reused quad buffer, and
+/// `CADisplayLink` pacing.
+struct HostState {
+    gpu: GpuState,
+    app: Box<dyn PlatformApp>,
+    quads: Vec<QuadInstance>,
+    logical_size: (f32, f32),
+    scale_factor: f32,
+    display_link: Option<Retained<CADisplayLink>>,
+    occluded: bool,
+    needs_redraw: bool,
+    last_cursor: CursorHint,
+}
+
+impl HostState {
+    fn new(
+        gpu: GpuState,
+        app: Box<dyn PlatformApp>,
+        logical_size: (f32, f32),
+        scale_factor: f32,
+    ) -> Self {
+        Self {
+            gpu,
+            app,
+            quads: Vec::with_capacity(64),
+            logical_size,
+            scale_factor: scale_factor.max(1.0),
+            display_link: None,
+            occluded: false,
+            needs_redraw: true,
+            last_cursor: CursorHint::Default,
+        }
+    }
+
+    fn set_display_link(&mut self, link: Retained<CADisplayLink>) {
+        self.display_link = Some(link);
+        self.sync_display_link();
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.needs_redraw || self.app.wants_animation()
+    }
+
+    fn sync_display_link(&self) {
+        if let Some(link) = &self.display_link {
+            let active = !self.occluded && self.wants_frame();
+            link.setPaused(!active);
+        }
+    }
+
+    fn request_redraw(&mut self) {
+        self.needs_redraw = true;
+        self.sync_display_link();
+    }
+
+    fn set_occluded(&mut self, occluded: bool) {
+        self.occluded = occluded;
+        if !occluded {
+            self.needs_redraw = true;
+        }
+        self.sync_display_link();
+    }
+
+    fn resize(&mut self, logical_w: f64, logical_h: f64, scale: f64) -> bool {
+        let scale_f32 = (scale as f32).max(1.0);
+        let phys_w = (logical_w * scale).round().max(1.0) as u32;
+        let phys_h = (logical_h * scale).round().max(1.0) as u32;
+        self.logical_size = ((logical_w as f32).max(1.0), (logical_h as f32).max(1.0));
+        self.scale_factor = scale_f32;
+        self.gpu.resize(phys_w, phys_h, scale_f32)
+    }
+
+    fn sync_cursor(&mut self, force: bool) {
+        let hint = self.app.cursor_hint();
+        if !force && hint == self.last_cursor {
+            return;
+        }
+        self.last_cursor = hint;
+        #[allow(deprecated)]
+        let cursor = match hint {
+            CursorHint::Default => NSCursor::arrowCursor(),
+            CursorHint::Pointer => NSCursor::pointingHandCursor(),
+            CursorHint::IBeam => NSCursor::IBeamCursor(),
+            CursorHint::EwResize => NSCursor::resizeLeftRightCursor(),
+            CursorHint::NsResize => NSCursor::resizeUpDownCursor(),
+        };
+        cursor.set();
+    }
+
+    fn dispatch(&mut self, event: PlatformEvent) -> EventOutcome {
+        let outcome = self.app.on_event(event);
+        self.sync_cursor(false);
+        if outcome.redraw {
+            self.request_redraw();
+        }
+        outcome
+    }
+
+    fn render(&mut self) -> RenderOutcome {
+        self.needs_redraw = false;
+        self.quads.clear();
+        self.app
+            .draw(self.logical_size, self.scale_factor, &mut self.quads);
+        let outcome = self.gpu.render(&self.quads);
+        match outcome {
+            RenderOutcome::Presented => self.occluded = false,
+            RenderOutcome::Retry => self.needs_redraw = true,
+            RenderOutcome::Skipped => {}
+        }
+        self.sync_cursor(false);
+        self.sync_display_link();
+        outcome
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(link) = self.display_link.take() {
+            link.invalidate();
+        }
+    }
+}
+
 struct TempoViewIvars {
-    // Declared before `metal_layer` so `GpuState` (and its `'static` surface) drops first.
-    gpu: RefCell<GpuState>,
+    // Declared before `metal_layer` so `HostState` (and `GpuState`'s `'static` surface) drops first.
+    host: RefCell<HostState>,
     metal_layer: Retained<CAMetalLayer>,
 }
 
@@ -182,37 +338,12 @@ define_class!(
     unsafe impl CALayerDelegate for TempoView {
         #[unsafe(method(displayLayer:))]
         fn display_layer(&self, _layer: &CALayer) {
-            let bounds = self.bounds().size;
-            self.update_drawable_size(bounds);
-
-            let card_clip = ClipRect::new(48.0, 80.0, 260.0, 96.0);
-            let quads = [
-                // Top transport-bar placeholder spanning full logical width.
-                QuadInstance::rect(0.0, 0.0, bounds.width as f32, 44.0, Theme::PANEL.opaque()),
-                // Rounded card with a crisp 1pt border.
-                QuadInstance::rect(48.0, 80.0, 260.0, 96.0, Theme::RAISED.opaque())
-                    .with_radius(8.0)
-                    .with_border(1.0, Theme::line3()),
-                // Translucent accent overlay clipped to the card's bounds.
-                QuadInstance::rect(200.0, 110.0, 180.0, 96.0, Theme::HOT.alpha(0.55))
-                    .with_radius(6.0)
-                    .with_clip(card_clip),
-                // Directional play triangle inside the card.
-                QuadInstance::triangle(
-                    76.0,
-                    114.0,
-                    18.0,
-                    22.0,
-                    Direction::Right,
-                    Theme::ACCENT.opaque(),
-                ),
-            ];
-
+            self.update_drawable_size(self.bounds().size);
             let layer = &self.ivars().metal_layer;
             // Synchronize Metal presentation with the active `CATransaction` so live-resize
             // frames commit atomically with the window's new bounds.
             layer.setPresentsWithTransaction(true);
-            let outcome = self.ivars().gpu.borrow_mut().render(&quads);
+            let outcome = self.ivars().host.borrow_mut().render();
             layer.setPresentsWithTransaction(false);
             if outcome == RenderOutcome::Retry {
                 layer.setNeedsDisplay();
@@ -221,6 +352,12 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for TempoView {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            self.ivars().host.borrow_mut().shutdown();
+            true
+        }
+
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn window_did_change_occlusion_state(&self, notification: &NSNotification) {
             let Some(obj) = notification.object() else {
@@ -229,17 +366,28 @@ define_class!(
             let Ok(window) = obj.downcast::<NSWindow>() else {
                 return;
             };
-            if window
+            let visible = window
                 .occlusionState()
-                .contains(NSWindowOcclusionState::Visible)
-            {
+                .contains(NSWindowOcclusionState::Visible);
+            self.ivars().host.borrow_mut().set_occluded(!visible);
+            if visible {
                 self.ivars().metal_layer.setNeedsDisplay();
             }
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
+            self.ivars().host.borrow_mut().set_occluded(false);
             self.ivars().metal_layer.setNeedsDisplay();
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            let _ = self
+                .ivars()
+                .host
+                .borrow_mut()
+                .dispatch(PlatformEvent::FocusLost);
         }
     }
 
@@ -251,9 +399,32 @@ define_class!(
         ) -> bool {
             true
         }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().host.borrow_mut().shutdown();
+        }
     }
 
     impl TempoView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        // Claim the entire bounds as opaque to AppKit's private titlebar-move hit test so clicks
+        // on titlebar controls are never stolen; window drags are triggered explicitly when a click
+        // misses all interactive controls.
+        #[unsafe(method(_opaqueRectForWindowMoveWhenInTitlebar))]
+        fn opaque_rect_for_window_move_when_in_titlebar(&self) -> NSRect {
+            self.bounds()
+        }
+
         #[unsafe(method_id(makeBackingLayer))]
         fn make_backing_layer(&self) -> Retained<CALayer> {
             self.ivars().metal_layer.clone().into_super()
@@ -281,6 +452,252 @@ define_class!(
             self.update_drawable_size(self.bounds().size);
             self.ivars().metal_layer.setNeedsDisplay();
         }
+
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor_update(&self, _event: &NSEvent) {
+            self.ivars().host.borrow_mut().sync_cursor(true);
+        }
+
+        #[unsafe(method(onDisplayLink:))]
+        fn on_display_link(&self, _link: &CADisplayLink) {
+            if self.inLiveResize() {
+                // During live resize, route redraws through `CALayerDelegate::displayLayer:` so
+                // every resize frame presents with `presentsWithTransaction = true`.
+                if self.ivars().host.borrow().wants_frame() {
+                    self.ivars().metal_layer.setNeedsDisplay();
+                }
+                return;
+            }
+            let mut host = self.ivars().host.borrow_mut();
+            if host.occluded {
+                host.sync_display_link();
+                return;
+            }
+            if host.wants_frame() {
+                let _ = host.render();
+            } else {
+                host.sync_display_link();
+            }
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.dispatch_mouse_moved(event);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.dispatch_mouse_moved(event);
+        }
+
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, event: &NSEvent) {
+            self.dispatch_mouse_moved(event);
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            self.dispatch_mouse_moved(event);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            let _ = self
+                .ivars()
+                .host
+                .borrow_mut()
+                .dispatch(PlatformEvent::MouseExited);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let pos = self.convert_window_point(event.locationInWindow());
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            let click_count = event.clickCount().max(1) as u32;
+
+            // Release the mutable borrow before invoking AppKit window operations that
+            // synchronously trigger `displayLayer:` on the main thread.
+            let titlebar = {
+                self.ivars()
+                    .host
+                    .borrow_mut()
+                    .dispatch(PlatformEvent::MouseDown {
+                        pos,
+                        button: MouseButton::Left,
+                        click_count,
+                        modifiers,
+                    })
+                    .titlebar
+            };
+
+            if let Some(window) = self.window() {
+                match titlebar {
+                    TitlebarHit::None => {}
+                    TitlebarHit::Drag => window.performWindowDragWithEvent(event),
+                    TitlebarHit::DoubleClick => handle_titlebar_double_click(&window),
+                }
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            let pos = self.convert_window_point(event.locationInWindow());
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            let _ = self
+                .ivars()
+                .host
+                .borrow_mut()
+                .dispatch(PlatformEvent::MouseUp {
+                    pos,
+                    button: MouseButton::Left,
+                    modifiers,
+                });
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            let pos = self.convert_window_point(event.locationInWindow());
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            let click_count = event.clickCount().max(1) as u32;
+            let _ = self
+                .ivars()
+                .host
+                .borrow_mut()
+                .dispatch(PlatformEvent::MouseDown {
+                    pos,
+                    button: MouseButton::Right,
+                    click_count,
+                    modifiers,
+                });
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, event: &NSEvent) {
+            let pos = self.convert_window_point(event.locationInWindow());
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            let _ = self
+                .ivars()
+                .host
+                .borrow_mut()
+                .dispatch(PlatformEvent::MouseUp {
+                    pos,
+                    button: MouseButton::Right,
+                    modifiers,
+                });
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            if event.buttonNumber() != 2 {
+                return;
+            }
+            let pos = self.convert_window_point(event.locationInWindow());
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            let click_count = event.clickCount().max(1) as u32;
+            let _ = self
+                .ivars()
+                .host
+                .borrow_mut()
+                .dispatch(PlatformEvent::MouseDown {
+                    pos,
+                    button: MouseButton::Middle,
+                    click_count,
+                    modifiers,
+                });
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            if event.buttonNumber() != 2 {
+                return;
+            }
+            let pos = self.convert_window_point(event.locationInWindow());
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            let _ = self
+                .ivars()
+                .host
+                .borrow_mut()
+                .dispatch(PlatformEvent::MouseUp {
+                    pos,
+                    button: MouseButton::Middle,
+                    modifiers,
+                });
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let pos = self.convert_window_point(event.locationInWindow());
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            // Trackpads report logical points directly; discrete mouse wheels report line detents,
+            // scaled to 40 logical points per detent.
+            let (dx, dy) = if event.hasPreciseScrollingDeltas() {
+                (event.scrollingDeltaX() as f32, event.scrollingDeltaY() as f32)
+            } else {
+                (
+                    event.scrollingDeltaX() as f32 * 40.0,
+                    event.scrollingDeltaY() as f32 * 40.0,
+                )
+            };
+            let _ = self
+                .ivars()
+                .host
+                .borrow_mut()
+                .dispatch(PlatformEvent::Scroll {
+                    pos,
+                    dx,
+                    dy,
+                    modifiers,
+                });
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, event: &NSEvent) {
+            let pos = self.convert_window_point(event.locationInWindow());
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            let delta = event.magnification() as f32;
+            let _ = self
+                .ivars()
+                .host
+                .borrow_mut()
+                .dispatch(PlatformEvent::Pinch {
+                    pos,
+                    delta,
+                    modifiers,
+                });
+        }
+
+        // Intercept `Cmd`-modified shortcuts before AppKit routes them to the menu bar so handled
+        // shortcuts don't beep while unhandled ones (e.g. `Cmd+Q`, `Cmd+W`) fall through.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            if !modifiers.super_key || event.isARepeat() {
+                false
+            } else if let Some(key) = key_from_event(event) {
+                self.ivars()
+                    .host
+                    .borrow_mut()
+                    .dispatch(PlatformEvent::KeyDown { key, modifiers })
+                    .handled
+            } else {
+                false
+            }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if event.isARepeat() {
+                return;
+            }
+            let modifiers = modifiers_from_flags(event.modifierFlags());
+            if let Some(key) = key_from_event(event) {
+                let _ = self
+                    .ivars()
+                    .host
+                    .borrow_mut()
+                    .dispatch(PlatformEvent::KeyDown { key, modifiers });
+            }
+        }
     }
 );
 
@@ -289,10 +706,10 @@ impl TempoView {
         mtm: MainThreadMarker,
         frame: NSRect,
         metal_layer: Retained<CAMetalLayer>,
-        gpu: GpuState,
+        host: HostState,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(TempoViewIvars {
-            gpu: RefCell::new(gpu),
+            host: RefCell::new(host),
             metal_layer,
         });
         // SAFETY: `this` is freshly allocated on the main thread with initialized ivars;
@@ -308,11 +725,47 @@ impl TempoView {
         view.setWantsLayer(true);
         view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
 
+        let tracking_opts = NSTrackingAreaOptions::InVisibleRect
+            | NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::CursorUpdate
+            | NSTrackingAreaOptions::ActiveAlways;
+        // SAFETY: `mtm` proves main-thread execution; `view` owns the tracking area via
+        // `addTrackingArea:`, so `owner` remains valid for the tracking area's lifetime.
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                mtm.alloc(),
+                NSRect::ZERO,
+                tracking_opts,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&tracking);
+
         view
     }
 
-    /// Sync `CAMetalLayer` scale and `GpuState` swapchain size inside a disabled-actions
-    /// `CATransaction` so CoreAnimation never implicitly animates layer geometry during resize.
+    fn dispatch_mouse_moved(&self, event: &NSEvent) {
+        let pos = self.convert_window_point(event.locationInWindow());
+        let modifiers = modifiers_from_flags(event.modifierFlags());
+        let _ = self
+            .ivars()
+            .host
+            .borrow_mut()
+            .dispatch(PlatformEvent::MouseMoved { pos, modifiers });
+    }
+
+    /// Convert AppKit window coordinates (bottom-left origin, Y-up, logical points) into
+    /// view-local top-left Y-down logical points.
+    fn convert_window_point(&self, window_pt: NSPoint) -> (f32, f32) {
+        let pt = self.convertPoint_fromView(window_pt, None);
+        let height = self.bounds().size.height;
+        (pt.x as f32, (height - pt.y) as f32)
+    }
+
+    /// Sync `CAMetalLayer` scale/drawable size and `GpuState` swapchain size inside a
+    /// disabled-actions `CATransaction` so CoreAnimation never implicitly animates resize geometry.
     fn update_drawable_size(&self, size: NSSize) {
         let layer = &self.ivars().metal_layer;
         let scale = self
@@ -335,9 +788,59 @@ impl TempoView {
             layer.setDrawableSize(CGSize::new(phys_w, phys_h));
         }
         self.ivars()
-            .gpu
+            .host
             .borrow_mut()
-            .resize(phys_w as u32, phys_h as u32, scale as f32);
+            .resize(size.width, size.height, scale);
         CATransaction::commit();
+    }
+}
+
+fn modifiers_from_flags(flags: NSEventModifierFlags) -> Modifiers {
+    Modifiers {
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        alt: flags.contains(NSEventModifierFlags::Option),
+        ctrl: flags.contains(NSEventModifierFlags::Control),
+        super_key: flags.contains(NSEventModifierFlags::Command),
+    }
+}
+
+/// Map a macOS `NSEvent` key press (Carbon virtual keycode + characters) into a platform-neutral [`Key`].
+fn key_from_event(event: &NSEvent) -> Option<Key> {
+    // Carbon virtual keycodes for non-printable navigation/control keys.
+    match event.keyCode() {
+        36 | 76 => return Some(Key::Enter),
+        48 => return Some(Key::Tab),
+        49 => return Some(Key::Space),
+        51 => return Some(Key::Backspace),
+        53 => return Some(Key::Escape),
+        117 => return Some(Key::Delete),
+        123 => return Some(Key::Left),
+        124 => return Some(Key::Right),
+        125 => return Some(Key::Down),
+        126 => return Some(Key::Up),
+        _ => {}
+    }
+
+    let chars = event.charactersIgnoringModifiers()?.to_string();
+    let ch = chars.chars().next()?;
+    if ch.is_control() {
+        return None;
+    }
+    Some(Key::Char(ch.to_ascii_lowercase()))
+}
+
+/// Honor macOS's `AppleActionOnDoubleClick` user preference for titlebar double-clicks.
+fn handle_titlebar_double_click(window: &NSWindow) {
+    let pref = NSUserDefaults::standardUserDefaults()
+        .stringForKey(ns_string!("AppleActionOnDoubleClick"))
+        .map(|s| s.to_string());
+    match pref.as_deref() {
+        Some("Minimize") => window.miniaturize(None),
+        Some("None") => {}
+        _ => {
+            if !window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+                window.zoom(None);
+            }
+        }
     }
 }
