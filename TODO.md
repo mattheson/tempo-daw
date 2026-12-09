@@ -2,7 +2,7 @@
 
 Guiding principle: ship **playable, usable milestones** built on a clean headless core (`tempo-core`: `model`, `dsp`, `engine`) and native macOS Metal GUI (`tempo`) with zero throwaway prototypes.
 
-See [docs/graphics-and-architecture-notes.md](docs/graphics-and-architecture-notes.md) for graphics, `wgpu`, and runtime architecture details.
+See [prototype/docs/graphics-and-architecture-notes.md](prototype/docs/graphics-and-architecture-notes.md) for graphics, `wgpu`, and runtime architecture details.
 
 ---
 
