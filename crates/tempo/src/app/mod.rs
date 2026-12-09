@@ -9,7 +9,8 @@
 //! # Architectural Boundaries
 //!
 //! - All document mutations flow through [`Command`] via [`AppState::perform`] (idle actions) or
-//!   [`AppState::apply_session_command`] (modal pointer drags), centralizing undo capture,
+//!   the modal pointer-drag methods in [`session`] (`begin_clip_*`, `drag_clip`, `begin_loop_drag`,
+//!   `drag_loop`, `begin_track_gain_drag`, `begin_tempo_drag`), centralizing undo capture,
 //!   selection cleanup, asset pruning, and audio-sync dirty flagging.
 //! - [`ImportManager`] deliberately stays outside [`Project`] and [`UndoHistory`] so Finder hover
 //!   preloading, pinned loading beacons, and transient error markers never pollute the document or
@@ -35,6 +36,7 @@ mod action;
 mod bounce;
 mod import;
 mod meters;
+mod session;
 mod undo;
 
 use std::path::PathBuf;
@@ -55,9 +57,11 @@ pub use action::AppAction;
 pub use bounce::BounceStatus;
 pub use import::{IMPORT_ERROR_SECS, ImportOverlay, ImportVisual};
 pub use meters::MeterBallistics;
+pub(crate) use session::LoopDragKind;
 use bounce::BounceJob;
 use import::{DropOutcome, ImportManager, ReadyCommit};
 use meters::MeterBank;
+use session::InteractiveSession;
 use undo::{UndoEntry, UndoHistory};
 
 /// Window within which consecutive BPM scroll ticks coalesce into one undo entry.
@@ -73,63 +77,14 @@ struct SessionCursor {
     paused_playhead: Tick,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum DragKind {
-    Move { alt_duplicate_pending: bool },
-    /// Left-edge trim; `orig_source_offset` is in asset-native sample frames (`u64`).
-    TrimLeft { orig_source_offset: u64 },
-    TrimRight { orig_length: Tick },
-}
-
-/// Active clip move/trim drag parameters (`grab_beat` in quarter-note beats, `orig_start` in [`Tick`]s).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ClipDrag {
-    pub(crate) clip_id: ClipId,
-    pub(crate) grab_beat: f64,
-    pub(crate) orig_start: Tick,
-    pub(crate) kind: DragKind,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum LoopDragKind {
-    Move,
-    ResizeLeft,
-    ResizeRight,
-}
-
-/// Active loop-region drag parameters (`grab_beat` in quarter-note beats, bounds in [`Tick`]s).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LoopDrag {
-    pub(crate) grab_beat: f64,
-    pub(crate) orig_start: Tick,
-    pub(crate) orig_end: Tick,
-    pub(crate) kind: LoopDragKind,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum SessionKind {
-    Clip(ClipDrag),
-    Loop(LoopDrag),
-    TrackGain,
-    Tempo,
-}
-
-/// Single source of truth for an active modal pointer-drag session (drag parameters + lazily
-/// captured pre-edit rollback snapshot), preventing drag state and undo transactions from ever
-/// drifting apart.
-struct InteractiveSession {
-    kind: SessionKind,
-    pre_edit: Option<UndoEntry>,
-}
-
 /// Main-thread application state passed mutably into UI event handlers and frame sync hooks.
 ///
 /// Owns [`Project`], [`AssetStore`], [`Viewport`], optional [`AudioHost`], and [`JobRunner`].
 pub struct AppState {
     project: Project,
     assets: AssetStore,
-    pub viewport: Viewport,
-    pub selected_clip: Option<ClipId>,
+    viewport: Viewport,
+    selected_clip: Option<ClipId>,
     meters: MeterBank,
     cursor: SessionCursor,
     audio: Option<AudioHost>,
@@ -227,12 +182,61 @@ impl AppState {
         &self.assets
     }
 
+    /// Read-only view of the arrangement [`Viewport`] camera.
+    pub fn viewport(&self) -> &Viewport {
+        &self.viewport
+    }
+
+    /// Currently selected audio clip, if any.
+    pub fn selected_clip(&self) -> Option<ClipId> {
+        self.selected_clip
+    }
+
+    /// Pan the arrangement viewport by logical-point deltas `(dx, dy)` within `viewport_height`.
+    pub fn pan_viewport(&mut self, dx: f32, dy: f32, viewport_height: f32) {
+        let track_count = self.project.tracks.len();
+        self.viewport.pan(dx, dy, track_count, viewport_height);
+    }
+
+    /// Pan the arrangement viewport horizontally by logical-point delta `dx`.
+    pub fn pan_viewport_horizontal(&mut self, dx: f32) {
+        self.viewport.pan_horizontal(dx);
+    }
+
+    /// Zoom the arrangement viewport horizontally around `cursor_x` (logical points) from scroll delta `dy`.
+    pub fn zoom_viewport_from_scroll(&mut self, cursor_x: f32, origin_x: f32, dy: f32) {
+        let factor = (1.0 + dy * 0.004).clamp(0.75, 1.35);
+        self.viewport.zoom_at(cursor_x, origin_x, factor);
+    }
+
+    /// Zoom the arrangement viewport horizontally around `cursor_x` (logical points) from trackpad pinch `delta`.
+    pub fn zoom_viewport_from_pinch(&mut self, cursor_x: f32, origin_x: f32, delta: f32) {
+        let factor = (1.0 + delta * 1.4).clamp(0.7, 1.4);
+        self.viewport.zoom_at(cursor_x, origin_x, factor);
+    }
+
+    /// Commit any active session, clear clip selection, and move the insert marker to `tick`.
+    pub fn click_timeline_background(&mut self, tick: Tick) {
+        self.commit_session();
+        self.selected_clip = None;
+        self.place_insert_marker(tick);
+    }
+
+    /// Commit any active session, select `clip_id` (if still present), and move the insert marker to `tick`.
+    pub fn click_clip_body(&mut self, clip_id: ClipId, tick: Tick) {
+        self.commit_session();
+        if self.project.clip(clip_id).is_some() {
+            self.selected_clip = Some(clip_id);
+        }
+        self.place_insert_marker(tick);
+    }
+
     /// Drop assets from [`AssetStore`] no longer referenced by [`Project`], [`UndoHistory`], or
     /// the active session's rollback snapshot.
     fn prune_unreferenced_assets(&mut self) {
         let project = &self.project;
         let undo = &self.undo;
-        let session_entry = self.session.as_ref().and_then(|s| s.pre_edit.as_ref());
+        let session_entry = self.session.as_ref().and_then(|s| s.pre_edit());
         self.assets.retain(|id| {
             project.references_asset(id)
                 || undo.references_asset(id)
@@ -250,11 +254,6 @@ impl AppState {
 
     pub fn bounce_status(&self) -> &BounceStatus {
         self.bounce.status()
-    }
-
-    /// Returns `true` while a modal interactive pointer-drag session (clip, loop, gain, or BPM) is active.
-    pub fn is_in_session(&self) -> bool {
-        self.session.is_some()
     }
 
     /// Central dispatch for user-facing [`AppAction`]s, enforcing
@@ -313,37 +312,6 @@ impl AppState {
                 timeline_bounds,
             } => self.queue_audio_import(path, cursor, timeline_bounds),
         }
-    }
-
-    /// Open a modal interactive drag session, committing any prior session and ending scroll coalescing.
-    pub(crate) fn begin_session(&mut self, kind: SessionKind) {
-        self.commit_session();
-        self.undo.break_scroll_coalesce();
-        self.session = Some(InteractiveSession {
-            kind,
-            pre_edit: None,
-        });
-    }
-
-    /// Apply a [`Command`] within an active drag session, lazily capturing one `pre_edit` snapshot
-    /// on the first non-`NoOp` mutation. Returns [`CommandOutcome::NoOp`] if no session is active
-    /// (e.g. after `Esc` cancel).
-    pub(crate) fn apply_session_command(&mut self, cmd: Command) -> CommandOutcome {
-        let Some(session) = &self.session else {
-            return CommandOutcome::NoOp;
-        };
-        let pre_edit = session.pre_edit.is_none().then(|| self.capture_undo_entry());
-
-        let outcome = self.project.apply(cmd, &self.assets);
-        if outcome != CommandOutcome::NoOp {
-            if let Some(entry) = pre_edit {
-                if let Some(session) = &mut self.session {
-                    session.pre_edit.get_or_insert(entry);
-                }
-            }
-            self.after_project_mutation();
-        }
-        outcome
     }
 
     fn capture_undo_entry(&self) -> UndoEntry {
@@ -553,58 +521,6 @@ impl AppState {
             let _ = audio.telemetry().take_clipped();
         }
         self.meters.clear_master_clip();
-    }
-
-    pub(crate) fn clip_drag(&self) -> Option<ClipDrag> {
-        match self.session.as_ref().map(|s| s.kind) {
-            Some(SessionKind::Clip(drag)) => Some(drag),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn update_clip_drag(&mut self, drag: ClipDrag) {
-        if let Some(session) = &mut self.session {
-            if matches!(session.kind, SessionKind::Clip(_)) {
-                session.kind = SessionKind::Clip(drag);
-            }
-        }
-    }
-
-    pub(crate) fn loop_drag(&self) -> Option<LoopDrag> {
-        match self.session.as_ref().map(|s| s.kind) {
-            Some(SessionKind::Loop(drag)) => Some(drag),
-            _ => None,
-        }
-    }
-
-    /// Finalize an active drag session: resolves clip overlaps for clip drags, pushes one
-    /// coalesced undo step, prunes unreachable assets, and flushes deferred ready imports.
-    pub fn commit_session(&mut self) {
-        if let Some(drag) = self.clip_drag() {
-            self.apply_session_command(Command::ResolveClipOverlaps(drag.clip_id));
-        }
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        if let Some(pre_edit) = session.pre_edit {
-            self.undo.push(pre_edit);
-        }
-        self.prune_unreferenced_assets();
-        self.flush_ready_imports();
-    }
-
-    /// Abort an in-flight drag session (e.g. on `Esc`), rolling back to its `pre_edit` snapshot
-    /// without polluting undo or redo history, then flushing deferred ready imports.
-    pub fn cancel_session(&mut self) -> bool {
-        let Some(session) = self.session.take() else {
-            return false;
-        };
-        if let Some(pre_edit) = session.pre_edit {
-            self.restore_undo_entry(pre_edit);
-            self.prune_unreferenced_assets();
-        }
-        self.flush_ready_imports();
-        true
     }
 
     /// Loop the selected clip if one is selected and not already looped; otherwise toggle loop.
@@ -1186,20 +1102,8 @@ mod tests {
             .find(|c| c.name == "kick_b.wav")
             .unwrap()
             .id;
-        app.selected_clip = Some(kick_b);
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: kick_b,
-            grab_beat: 8.0,
-            orig_start: Tick::from_beats(8.0),
-            kind: DragKind::Move {
-                alt_duplicate_pending: false,
-            },
-        }));
-        app.apply_session_command(Command::MoveClip {
-            clip_id: kick_b,
-            track_id: track0,
-            start: Tick::from_beats(12.0),
-        });
+        app.begin_clip_move(kick_b, 8.0, false);
+        app.drag_clip(12.0, Some(track0), false);
 
         // Decode completes mid-drag -> stays as Ready GhostClip overlay without hijacking the drag.
         assert!(wait_for_poll_event(&mut app));
@@ -1235,14 +1139,7 @@ mod tests {
             cursor: None,
             timeline_bounds: None,
         }));
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: kick_b,
-            grab_beat: 8.0,
-            orig_start: Tick::from_beats(8.0),
-            kind: DragKind::Move {
-                alt_duplicate_pending: false,
-            },
-        }));
+        app.begin_clip_move(kick_b, 8.0, false);
         assert!(wait_for_poll_event(&mut app));
         let _ = std::fs::remove_file(&tmp_wav);
         assert!(app.cancel_session());
@@ -1327,20 +1224,8 @@ mod tests {
         let kick_b = app.project().clips[1].id; // [8, 16)
         let timeline = Rect::new(200.0, 80.0, 900.0, 600.0);
 
-        app.selected_clip = Some(kick_a);
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: kick_a,
-            grab_beat: 0.0,
-            orig_start: Tick::ZERO,
-            kind: DragKind::Move {
-                alt_duplicate_pending: false,
-            },
-        }));
-        app.apply_session_command(Command::MoveClip {
-            clip_id: kick_a,
-            track_id: track0,
-            start: Tick::from_beats(4.0),
-        });
+        app.begin_clip_move(kick_a, 0.0, false);
+        app.drag_clip(4.0, Some(track0), false);
 
         // Mid-session: all session-blocked actions (Undo, Redo, Cmd+D, Delete, BPM scroll, Bounce,
         // and audio drop hover) are uniformly gated through the single dispatch check.
@@ -1357,11 +1242,7 @@ mod tests {
         assert!(app.is_in_session());
 
         // Subsequent drag moves still coalesce into the same session (not flooding undo).
-        app.apply_session_command(Command::MoveClip {
-            clip_id: kick_a,
-            track_id: track0,
-            start: Tick::from_beats(6.0),
-        });
+        app.drag_clip(6.0, Some(track0), false);
 
         // Esc cancels and rolls back kick_a to Tick::ZERO with nothing added to undo/redo.
         assert!(app.cancel_session());
@@ -1402,48 +1283,21 @@ mod tests {
         let initial_clips = app.project().clips.len();
 
         // Start drag of kick_a over kick_b, verify kick_b is intact mid-drag, then return to start.
-        app.selected_clip = Some(kick_a);
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: kick_a,
-            grab_beat: 0.0,
-            orig_start: Tick::ZERO,
-            kind: DragKind::Move {
-                alt_duplicate_pending: false,
-            },
-        }));
-        app.apply_session_command(Command::MoveClip {
-            clip_id: kick_a,
-            track_id: track0,
-            start: Tick::from_beats(10.0),
-        });
+        app.begin_clip_move(kick_a, 0.0, false);
+        app.drag_clip(10.0, Some(track0), false);
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
         assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
 
         // Drag back to original spot and release: kick_b was never cut.
-        app.apply_session_command(Command::MoveClip {
-            clip_id: kick_a,
-            track_id: track0,
-            start: Tick::ZERO,
-        });
+        app.drag_clip(0.0, Some(track0), false);
         app.commit_session();
         assert_eq!(app.project().clip(kick_b).unwrap().start, Tick::from_beats(8.0));
         assert_eq!(app.project().clip(kick_b).unwrap().length, Tick::from_beats(8.0));
         assert_eq!(app.project().clips.len(), initial_clips);
 
         // Now drag kick_a [0, 8) onto [4, 12) and release: kick_b [8, 16) trims to [12, 16).
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: kick_a,
-            grab_beat: 0.0,
-            orig_start: Tick::ZERO,
-            kind: DragKind::Move {
-                alt_duplicate_pending: false,
-            },
-        }));
-        app.apply_session_command(Command::MoveClip {
-            clip_id: kick_a,
-            track_id: track0,
-            start: Tick::from_beats(4.0),
-        });
+        app.begin_clip_move(kick_a, 0.0, false);
+        app.drag_clip(4.0, Some(track0), false);
         app.commit_session();
 
         let b_cut = app.project().clip(kick_b).unwrap();
@@ -1473,40 +1327,18 @@ mod tests {
         let kick_b = app.project().clips[1].id; // [8, 16)
         let kick_drop = app.project().clips[2].id; // [16, 24)
 
-        // Alt-drag duplicate starts at orig_start (0) without deleting kick_a mid-drag, then moves to [12, 20).
-        app.selected_clip = Some(kick_a);
-        app.begin_session(SessionKind::Clip(ClipDrag {
-            clip_id: kick_a,
-            grab_beat: 0.0,
-            orig_start: Tick::ZERO,
-            kind: DragKind::Move {
-                alt_duplicate_pending: true,
-            },
-        }));
-        let CommandOutcome::CreatedClip(dup_id) =
-            app.apply_session_command(Command::DuplicateClip {
-                clip_id: kick_a,
-                track_id: track0,
-                start: Tick::ZERO,
-            })
-        else {
-            panic!("expected CreatedClip");
-        };
+        // Alt-drag duplicate defers creation until dragged off the original slot, then moves to [12, 20).
+        let clips_before = app.project().clips.len();
+        app.begin_clip_move(kick_a, 0.0, true);
+        app.drag_clip(0.0, Some(track0), false);
+        assert_eq!(app.project().clips.len(), clips_before);
+        assert_eq!(app.active_drag_clip(), Some(kick_a));
+
+        app.drag_clip(12.0, Some(track0), false);
+        let dup_id = app.active_drag_clip().unwrap();
+        assert_ne!(dup_id, kick_a);
+        assert_eq!(app.selected_clip(), Some(dup_id));
         assert!(app.project().clip(kick_a).is_some());
-        app.update_clip_drag(ClipDrag {
-            clip_id: dup_id,
-            grab_beat: 0.0,
-            orig_start: Tick::ZERO,
-            kind: DragKind::Move {
-                alt_duplicate_pending: false,
-            },
-        });
-        app.selected_clip = Some(dup_id);
-        app.apply_session_command(Command::MoveClip {
-            clip_id: dup_id,
-            track_id: track0,
-            start: Tick::from_beats(12.0),
-        });
         app.commit_session();
 
         // kick_a intact at [0, 8), kick_b trimmed to [8, 12), kick_drop trimmed to [20, 24).
@@ -1533,6 +1365,44 @@ mod tests {
         assert!(app.perform(AppAction::Undo));
         assert!(app.project().clip(cmd_d_id).is_none());
         assert!(app.project().clip(kick_b).is_some());
-        assert_eq!(app.selected_clip, Some(kick_a));
+        assert_eq!(app.selected_clip(), Some(kick_a));
+    }
+
+    #[test]
+    fn trim_and_loop_drag_sessions_preserve_anchor_clamp_and_undo() {
+        let mut app = AppState::demo_offline();
+        let kick_a = app.project().clips[0].id; // [0, 8)
+
+        // Left trim ignores `target_track = None` (vertical cursor drift) and anchors source offset.
+        app.begin_clip_trim_left(kick_a, 0.0);
+        app.drag_clip(2.0, None, false);
+        app.drag_clip(4.0, None, false);
+        app.drag_clip(2.0, None, false);
+        app.commit_session();
+        let trimmed = app.project().clip(kick_a).unwrap();
+        assert_eq!(trimmed.start, Tick::from_beats(2.0));
+        assert_eq!(trimmed.length, Tick::from_beats(6.0));
+        assert_eq!(trimmed.source_offset_samples, 48_000);
+
+        // Single undo restores the full pre-trim clip.
+        assert!(app.perform(AppAction::Undo));
+        let restored = app.project().clip(kick_a).unwrap();
+        assert_eq!(restored.start, Tick::ZERO);
+        assert_eq!(restored.length, Tick::from_beats(8.0));
+        assert_eq!(restored.source_offset_samples, 0);
+
+        // Loop left-resize clamps against `orig_end - MIN_CLIP_LENGTH` and preserves enabled state.
+        let orig_loop = app.project().loop_region.clone();
+        app.begin_loop_drag(LoopDragKind::ResizeLeft, orig_loop.start.to_beats());
+        app.drag_loop(orig_loop.end.to_beats() + 4.0, true);
+        let lr = &app.project().loop_region;
+        assert_eq!(lr.end, orig_loop.end);
+        assert_eq!(lr.start, orig_loop.end - MIN_CLIP_LENGTH);
+        assert_eq!(lr.enabled, orig_loop.enabled);
+        assert!(app.cancel_session());
+        let restored_loop = &app.project().loop_region;
+        assert_eq!(restored_loop.start, orig_loop.start);
+        assert_eq!(restored_loop.end, orig_loop.end);
+        assert_eq!(restored_loop.enabled, orig_loop.enabled);
     }
 }

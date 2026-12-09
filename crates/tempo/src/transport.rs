@@ -1,8 +1,6 @@
 //! Top transport bar (doubling as the unified macOS title bar) and shared stereo level meters.
 
-use tempo_core::Command;
-
-use crate::app::{AppAction, AppState, BounceStatus, MeterBallistics, SessionKind};
+use crate::app::{AppAction, AppState, BounceStatus, MeterBallistics};
 use crate::arrangement::Theme;
 use crate::quad::{Color, Direction};
 use crate::ui::{
@@ -227,20 +225,18 @@ fn build_bpm_control<'a>(bpm_num: String) -> Div<'a, AppState> {
             cx.insert_hitbox(id, bounds);
             cx.set_cursor(id, CursorHint::NsResize);
             cx.on_mouse_down(id, |_ev, app: &mut AppState| {
-                app.begin_session(SessionKind::Tempo);
+                app.begin_tempo_drag();
             });
             cx.on_drag(id, move |ev, app: &mut AppState| {
                 let step = if ev.modifiers.shift { 0.05 } else { 0.25 };
-                let next = (app.project().tempo.bpm - ev.dy as f64 * step).clamp(20.0, 400.0);
-                app.apply_session_command(Command::SetTempo(next));
+                app.drag_tempo(-ev.dy as f64 * step);
             });
             cx.on_scroll(id, move |ev, app: &mut AppState| {
                 // Scale by scroll magnitude so trackpad momentum doesn't jump BPM uncontrollably.
                 let sensitivity = if ev.shift { 0.01 } else { 0.05 };
                 let delta = (ev.dy as f64 * sensitivity).clamp(-2.0, 2.0);
                 if delta.abs() > 1e-4 {
-                    let next = (app.project().tempo.bpm + delta).clamp(20.0, 400.0);
-                    app.perform(AppAction::ScrollTempo(next));
+                    app.perform(AppAction::ScrollTempo(app.project().tempo.bpm + delta));
                 }
             });
         },

@@ -1,9 +1,9 @@
 //! Top beat/bar ruler canvas with playhead scrubbing, draggable loop brace, and insert-marker notch.
 
-use tempo_core::{Command, MIN_CLIP_LENGTH, Project, Tick};
+use tempo_core::{Project, Tick};
 
-use crate::app::{AppState, LoopDrag, LoopDragKind, SessionKind};
-use crate::arrangement::{for_each_grid_line, snap_px, zoom_from_pinch, zoom_from_scroll};
+use crate::app::{AppState, LoopDragKind};
+use crate::arrangement::{for_each_grid_line, snap_px};
 use crate::arrangement::theme::Theme;
 use crate::quad::Direction;
 use crate::ui::{CursorHint, Element, ElementId, FontFace, PaintCx, PrepaintCx, Rect, canvas};
@@ -35,7 +35,7 @@ fn loop_right_id() -> ElementId {
 /// Build the interactive beat/bar ruler [`Element`] (playhead scrub, pan/zoom, loop brace, and cursor flags).
 pub(crate) fn ruler_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a {
     let project = app.project();
-    let vp = &app.viewport;
+    let vp = app.viewport();
     let playhead = app.playhead();
     let insert_marker = app.insert_marker();
 
@@ -57,29 +57,29 @@ fn prepaint_ruler_bg(bounds: Rect, cx: &mut PrepaintCx<AppState>) {
     cx.insert_hitbox(id, bounds);
     cx.set_cursor(id, CursorHint::Pointer);
     cx.on_mouse_down(id, |ev, app: &mut AppState| {
-        let beat = app.viewport.x_to_beat(ev.x, ev.bounds.x);
-        let tick = app.viewport.snap_tick(beat, ev.modifiers.command());
+        let beat = app.viewport().x_to_beat(ev.x, ev.bounds.x);
+        let tick = app.viewport().snap_tick(beat, ev.modifiers.command());
         app.seek_ruler(tick);
     });
     cx.on_drag(id, |ev, app: &mut AppState| {
-        let beat = app.viewport.x_to_beat(ev.x, ev.bounds.x);
-        let tick = app.viewport.snap_tick(beat, ev.modifiers.command());
+        let beat = app.viewport().x_to_beat(ev.x, ev.bounds.x);
+        let tick = app.viewport().snap_tick(beat, ev.modifiers.command());
         app.seek_ruler(tick);
     });
     cx.on_scroll(id, |ev, app: &mut AppState| {
         if ev.zoom_mod {
-            zoom_from_scroll(&mut app.viewport, ev.x, ev.bounds.x, ev.dy);
+            app.zoom_viewport_from_scroll(ev.x, ev.bounds.x, ev.dy);
         } else {
             let dx = if ev.shift && ev.dx.abs() < 0.01 {
                 ev.dy
             } else {
                 ev.dx
             };
-            app.viewport.pan_horizontal(dx);
+            app.pan_viewport_horizontal(dx);
         }
     });
     cx.on_pinch(id, |ev, app: &mut AppState| {
-        zoom_from_pinch(&mut app.viewport, ev.x, ev.bounds.x, ev.delta);
+        app.zoom_viewport_from_pinch(ev.x, ev.bounds.x, ev.delta);
     });
 }
 
@@ -94,48 +94,12 @@ fn register_loop_handle(
     cx.insert_hitbox(id, rect);
     cx.set_cursor(id, cursor);
     cx.on_mouse_down(id, move |ev, app: &mut AppState| {
-        let lr = &app.project().loop_region;
-        let grab_beat = app.viewport.x_to_beat(ev.x, ruler_origin_x);
-        app.begin_session(SessionKind::Loop(LoopDrag {
-            grab_beat,
-            orig_start: lr.start,
-            orig_end: lr.end,
-            kind,
-        }));
+        let grab_beat = app.viewport().x_to_beat(ev.x, ruler_origin_x);
+        app.begin_loop_drag(kind, grab_beat);
     });
     cx.on_drag(id, move |ev, app: &mut AppState| {
-        let Some(drag) = app.loop_drag() else {
-            return;
-        };
-        let delta_beats = app.viewport.x_to_beat(ev.x, ruler_origin_x) - drag.grab_beat;
-        let bypass_snap = ev.modifiers.command();
-        let (start, end) = match drag.kind {
-            LoopDragKind::Move => {
-                let len = drag.orig_end - drag.orig_start;
-                let new_start = app
-                    .viewport
-                    .snap_tick(drag.orig_start.to_beats() + delta_beats, bypass_snap);
-                (new_start, new_start + len)
-            }
-            LoopDragKind::ResizeLeft => {
-                let raw_start = app
-                    .viewport
-                    .snap_tick(drag.orig_start.to_beats() + delta_beats, bypass_snap);
-                let max_start = (drag.orig_end - MIN_CLIP_LENGTH).max(Tick::ZERO);
-                (raw_start.min(max_start), drag.orig_end)
-            }
-            LoopDragKind::ResizeRight => {
-                let raw_end = app
-                    .viewport
-                    .snap_tick(drag.orig_end.to_beats() + delta_beats, bypass_snap);
-                (drag.orig_start, raw_end.max(drag.orig_start + MIN_CLIP_LENGTH))
-            }
-        };
-        app.apply_session_command(Command::SetLoopRegion {
-            start,
-            end,
-            enabled: None,
-        });
+        let cursor_beat = app.viewport().x_to_beat(ev.x, ruler_origin_x);
+        app.drag_loop(cursor_beat, ev.modifiers.command());
     });
 }
 

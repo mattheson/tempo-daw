@@ -4,15 +4,15 @@
 //! Assembles the declarative [`Div`] tree for Tempo's main Arrangement window and hosts the
 //! procedural [`canvas`](crate::ui::canvas) renderers for the beat ruler, timeline grid, audio
 //! clips, and import overlays. Reads [`AppState`] snapshots immutably during tree construction and
-//! mutates application state exclusively via [`AppAction`](crate::app::AppAction) or continuous
-//! drag sessions (`begin_session` / `apply_session_command`).
+//! mutates application state exclusively via [`AppAction`](crate::app::AppAction) or semantic
+//! gesture and viewport methods on [`AppState`].
 //!
 //! # Thread Contract
 //! **Main thread only.**
 //!
 //! # Coordinate Spaces
 //! Musical time ([`Tick`](tempo_core::Tick), `960_000` PPQN) maps to **logical points** (`f32`,
-//! top-left origin) through [`Viewport`]. Physical-pixel hairlines (`1.0 / scale`) are snapped
+//! top-left origin) through [`Viewport`](crate::viewport::Viewport). Physical-pixel hairlines (`1.0 / scale`) are snapped
 //! with [`snap_px`].
 //!
 //! # Submodules
@@ -34,7 +34,7 @@ use tempo_core::MAX_BLOCK_SIZE;
 use crate::app::AppState;
 use crate::transport::build_transport_bar;
 use crate::ui::{Align, Div, Edges, ElementId, div, text};
-use crate::viewport::{GridLevels, Viewport};
+use crate::viewport::GridLevels;
 
 use clip::display_clip_name;
 use ruler::ruler_canvas;
@@ -86,18 +86,6 @@ pub(crate) fn for_each_grid_line(
     }
 }
 
-/// Zoom `vp` horizontally around cursor `x` (logical points) from a scroll delta `dy`.
-pub(crate) fn zoom_from_scroll(vp: &mut Viewport, x: f32, origin_x: f32, dy: f32) {
-    let factor = (1.0 + dy * 0.004).clamp(0.75, 1.35);
-    vp.zoom_at(x, origin_x, factor);
-}
-
-/// Zoom `vp` horizontally around cursor `x` (logical points) from a trackpad pinch `delta`.
-pub(crate) fn zoom_from_pinch(vp: &mut Viewport, x: f32, origin_x: f32, delta: f32) {
-    let factor = (1.0 + delta * 1.4).clamp(0.7, 1.4);
-    vp.zoom_at(x, origin_x, factor);
-}
-
 fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
     let project = app.project();
     let sample_rate = app.sample_rate();
@@ -107,7 +95,7 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         format!("{:.1} kHz", sample_rate as f32 / 1000.0)
     };
     let block_ms = MAX_BLOCK_SIZE as f32 / sample_rate as f32 * 1000.0;
-    let snap_label = GridLevels::for_zoom(app.viewport.px_per_beat).snap_label();
+    let snap_label = GridLevels::for_zoom(app.viewport().px_per_beat).snap_label();
 
     let mut bar = div()
         .row()
@@ -156,7 +144,7 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
         bar = bar.child(text(label).size(10.5).mono().color(Theme::accent()));
     }
 
-    if let Some(clip) = app.selected_clip.and_then(|id| project.clip(id)) {
+    if let Some(clip) = app.selected_clip().and_then(|id| project.clip(id)) {
         let (sb, sbeat, s16) = clip.start.bar_beat_sixteenth();
         let (eb, ebeat, e16) = clip.end().bar_beat_sixteenth();
         let dur_sec = project.tempo.seconds_between_ticks(clip.start, clip.end());
@@ -194,7 +182,7 @@ fn build_status_bar<'a>(app: &'a AppState) -> Div<'a, AppState> {
 pub fn build_arrangement_ui<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppState> {
     let px1 = 1.0 / scale;
     let project = app.project();
-    let vp = &app.viewport;
+    let vp = app.viewport();
     let divider = Theme::line2();
 
     div()

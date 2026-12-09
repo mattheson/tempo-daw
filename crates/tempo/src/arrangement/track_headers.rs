@@ -2,7 +2,7 @@
 
 use tempo_core::{Command, Track, TrackId, linear_to_db};
 
-use crate::app::{AppAction, AppState, MeterBallistics, SessionKind};
+use crate::app::{AppAction, AppState, MeterBallistics};
 use crate::arrangement::{COMPACT_TRACK_HEIGHT, snap_px};
 use crate::arrangement::theme::{Theme, color_from_rgb};
 use crate::quad::Color;
@@ -30,10 +30,10 @@ fn format_gain_db(gain: f32) -> String {
 /// Build the scrollable, clipped column of track header rows synchronized with `Viewport::scroll_y_px`.
 pub(crate) fn track_header_column<'a>(app: &'a AppState, scale: f32) -> Div<'a, AppState> {
     let project = app.project();
-    let vp = &app.viewport;
+    let vp = app.viewport();
     let any_solo = project.any_solo();
     let selected_track = app
-        .selected_clip
+        .selected_clip()
         .and_then(|cid| project.clip(cid))
         .map(|clip| clip.track_id);
 
@@ -46,12 +46,10 @@ pub(crate) fn track_header_column<'a>(app: &'a AppState, scale: f32) -> Div<'a, 
         .bg(Theme::panel())
         .id("track_header_column")
         .on_scroll(|ev, app: &mut AppState| {
-            let count = app.project().tracks.len();
-            app.viewport.pan(0.0, ev.dy, count, ev.bounds.h);
+            app.pan_viewport(0.0, ev.dy, ev.bounds.h);
         })
         .on_middle_drag(|ev, app: &mut AppState| {
-            let count = app.project().tracks.len();
-            app.viewport.pan(0.0, ev.dy, count, ev.bounds.h);
+            app.pan_viewport(0.0, ev.dy, ev.bounds.h);
         })
         .children(project.tracks.iter().enumerate().map(|(idx, track)| {
             track_header_row(
@@ -126,22 +124,15 @@ fn track_gain_slider<'a>(track_id: TrackId, gain: f32, gain_alpha: f32) -> Div<'
                 cx.insert_hitbox(id, bounds);
                 cx.set_cursor(id, CursorHint::EwResize);
                 cx.on_mouse_down(id, move |ev, app: &mut AppState| {
-                    app.begin_session(SessionKind::TrackGain);
-                    let next_gain = ((ev.x - ev.bounds.x) / ev.bounds.w.max(1.0)).clamp(0.0, 1.0);
-                    app.apply_session_command(Command::SetTrackGain {
-                        track_id,
-                        gain: next_gain,
-                    });
+                    let next_gain = (ev.x - ev.bounds.x) / ev.bounds.w.max(1.0);
+                    app.begin_track_gain_drag(track_id, next_gain);
                 });
                 cx.on_drag(id, move |ev, app: &mut AppState| {
                     if ev.bounds.w <= 0.0 {
                         return;
                     }
-                    let next_gain = ((ev.x - ev.bounds.x) / ev.bounds.w).clamp(0.0, 1.0);
-                    app.apply_session_command(Command::SetTrackGain {
-                        track_id,
-                        gain: next_gain,
-                    });
+                    let next_gain = (ev.x - ev.bounds.x) / ev.bounds.w;
+                    app.drag_track_gain(track_id, next_gain);
                 });
             },
             move |bounds, cx| {

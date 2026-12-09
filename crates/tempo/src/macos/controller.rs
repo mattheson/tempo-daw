@@ -107,7 +107,7 @@ impl Controller {
             .bounds_of(timeline_id())
             .map(|r| (logical_h - r.y - STATUS_BAR_HEIGHT - 1.0 / scale).max(0.0))
             .unwrap_or_else(|| {
-                fallback_timeline_height(logical_h, self.state.viewport.ruler_height, scale)
+                fallback_timeline_height(logical_h, self.state.viewport().ruler_height, scale)
             });
         self.state.on_resize(timeline_h);
     }

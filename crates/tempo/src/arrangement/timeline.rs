@@ -7,7 +7,7 @@ use crate::arrangement::clip::{
     ClipPaintCx, paint_clip, paint_import_overlay, prepaint_clip, visible_clip_rect,
 };
 use crate::arrangement::theme::Theme;
-use crate::arrangement::{for_each_grid_line, snap_px, timeline_id, zoom_from_pinch, zoom_from_scroll};
+use crate::arrangement::{for_each_grid_line, snap_px, timeline_id};
 use crate::ui::{CursorHint, Element, PaintCx, PrepaintCx, Rect, canvas};
 use crate::viewport::{GridLevels, Viewport};
 
@@ -32,9 +32,9 @@ fn clips_selected_last<'a>(
 pub(crate) fn timeline_canvas<'a>(app: &'a AppState) -> impl Element<AppState> + 'a {
     let project = app.project();
     let assets = app.assets();
-    let vp = &app.viewport;
-    let selected_clip = app.selected_clip;
-    let active_drag_clip = app.clip_drag().map(|d| d.clip_id);
+    let vp = app.viewport();
+    let selected_clip = app.selected_clip();
+    let active_drag_clip = app.active_drag_clip();
     let playhead = app.playhead();
     let insert_marker = app.insert_marker();
     let import_overlays = app.import_overlays();
@@ -89,31 +89,25 @@ fn prepaint_background(bounds: Rect, cx: &mut PrepaintCx<AppState>) {
     cx.insert_hitbox(bg_id, bounds);
     cx.set_cursor(bg_id, CursorHint::IBeam);
     cx.on_mouse_down(bg_id, move |ev, app: &mut AppState| {
-        app.selected_clip = None;
-        app.commit_session();
-        let beat = app.viewport.x_to_beat(ev.x, timeline_origin_x);
-        let bypass_snap = ev.modifiers.command();
-        let tick = app.viewport.snap_tick(beat, bypass_snap);
-        app.place_insert_marker(tick);
+        let beat = app.viewport().x_to_beat(ev.x, timeline_origin_x);
+        let tick = app.viewport().snap_tick(beat, ev.modifiers.command());
+        app.click_timeline_background(tick);
     });
     cx.on_scroll(bg_id, |ev, app: &mut AppState| {
         if ev.zoom_mod {
-            zoom_from_scroll(&mut app.viewport, ev.x, ev.bounds.x, ev.dy);
+            app.zoom_viewport_from_scroll(ev.x, ev.bounds.x, ev.dy);
         } else if ev.shift && ev.dx.abs() < 0.01 {
             // Map Shift + vertical mouse wheel to horizontal pan when no native dx is reported.
-            let count = app.project().tracks.len();
-            app.viewport.pan(ev.dy, 0.0, count, ev.bounds.h);
+            app.pan_viewport(ev.dy, 0.0, ev.bounds.h);
         } else {
-            let count = app.project().tracks.len();
-            app.viewport.pan(ev.dx, ev.dy, count, ev.bounds.h);
+            app.pan_viewport(ev.dx, ev.dy, ev.bounds.h);
         }
     });
     cx.on_pinch(bg_id, |ev, app: &mut AppState| {
-        zoom_from_pinch(&mut app.viewport, ev.x, ev.bounds.x, ev.delta);
+        app.zoom_viewport_from_pinch(ev.x, ev.bounds.x, ev.delta);
     });
     cx.on_middle_drag(bg_id, |ev, app: &mut AppState| {
-        let count = app.project().tracks.len();
-        app.viewport.pan(ev.dx, ev.dy, count, ev.bounds.h);
+        app.pan_viewport(ev.dx, ev.dy, ev.bounds.h);
     });
 }
 
