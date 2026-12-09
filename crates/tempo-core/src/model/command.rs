@@ -100,7 +100,8 @@ fn asset_info(assets: &AssetStore, asset_id: Option<AudioAssetId>) -> Option<(u3
 }
 
 /// Advance a clip's [`AudioClip::source_offset`] across `[from, to]` in its asset's native sample
-/// rate (falling back to [`DEFAULT_SAMPLE_RATE`]), clamping to `[0, eof]`.
+/// rate (falling back to [`DEFAULT_SAMPLE_RATE`]), clamping only at `0` (preserving logical offsets
+/// past asset EOF so silent tails align accurately on subsequent left trims).
 ///
 /// Uses [`TempoMap::samples_between_ticks`] so repeated splits and trims telescope without
 /// cumulative rounding drift.
@@ -112,11 +113,11 @@ fn shifted_source_offset(
     from: Tick,
     to: Tick,
 ) -> AssetSample {
-    let info = asset_info(assets, asset_id);
-    let sample_rate = info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
+    let sample_rate = asset_info(assets, asset_id)
+        .map(|(sr, _)| sr)
+        .unwrap_or(DEFAULT_SAMPLE_RATE);
     let delta = tempo.samples_between_ticks(from, to, sample_rate);
-    let eof = info.map(|(_, total)| total).unwrap_or(AssetSample(u64::MAX));
-    base_offset.shifted_clamped(delta, eof)
+    base_offset.shifted_clamped(delta, AssetSample(u64::MAX))
 }
 
 impl Project {
@@ -236,86 +237,11 @@ impl Project {
                 clip_id,
                 new_start,
                 anchor,
-            } => {
-                let tempo = self.tempo.clone();
-                let asset_info = self.clip_asset_info(assets, clip_id);
-                let sample_rate = asset_info.map(|(sr, _)| sr).unwrap_or(DEFAULT_SAMPLE_RATE);
-
-                let Some(clip) = self.clip_mut(clip_id) else {
-                    return CommandOutcome::NoOp;
-                };
-                let end = clip.end();
-                let base_start = anchor.map(|a| a.start).unwrap_or(clip.start);
-                let base_offset = anchor.map(|a| a.source_offset).unwrap_or(clip.source_offset);
-
-                let min_len = MIN_CLIP_LENGTH.min(clip.length);
-                let max_start = end - min_len;
-                // Asset-backed clips cannot extend earlier than sample 0 or past asset EOF.
-                let min_start = if asset_info.is_some() {
-                    let available_left = tempo.asset_samples_to_tick(base_offset, sample_rate);
-                    (base_start - available_left).max(Tick::ZERO)
-                } else {
-                    Tick::ZERO
-                };
-                let max_start = if let Some((_, total_frames)) = asset_info {
-                    let remaining_from_anchor = total_frames.saturating_sub(base_offset);
-                    let max_right =
-                        base_start + tempo.asset_samples_to_tick(remaining_from_anchor, sample_rate);
-                    max_start.min(max_right)
-                } else {
-                    max_start
-                };
-                let clamped_start = new_start.max(min_start).min(max_start.max(min_start));
-                let next_offset = shifted_source_offset(
-                    &tempo,
-                    assets,
-                    clip.asset_id,
-                    base_offset,
-                    base_start,
-                    clamped_start,
-                );
-                let next_length = end - clamped_start;
-
-                if clamped_start == clip.start
-                    && next_length == clip.length
-                    && next_offset == clip.source_offset
-                {
-                    return CommandOutcome::NoOp;
-                }
-
-                clip.start = clamped_start;
-                clip.length = next_length;
-                clip.source_offset = next_offset;
-                CommandOutcome::Applied
-            }
+            } => self.trim_clip_left(clip_id, new_start, anchor, assets),
             Command::TrimClipRight {
                 clip_id,
                 new_length,
-            } => {
-                let tempo = self.tempo.clone();
-                let max_length =
-                    self.clip_asset_info(assets, clip_id)
-                        .and_then(|(sr, total_frames)| {
-                            let offset = self.clip(clip_id)?.source_offset;
-                            let remaining = total_frames.saturating_sub(offset);
-                            Some(tempo.asset_samples_to_tick(remaining, sr).max(Tick(1)))
-                        });
-                let Some(clip) = self.clip_mut(clip_id) else {
-                    return CommandOutcome::NoOp;
-                };
-                let clamped = match max_length {
-                    Some(max_len) => {
-                        let min_len = MIN_CLIP_LENGTH.min(max_len);
-                        new_length.clamp(min_len, max_len)
-                    }
-                    None => new_length.max(MIN_CLIP_LENGTH),
-                };
-                if clamped == clip.length {
-                    return CommandOutcome::NoOp;
-                }
-                clip.length = clamped;
-                CommandOutcome::Applied
-            }
+            } => self.trim_clip_right(clip_id, new_length, assets),
             Command::DuplicateClip {
                 clip_id,
                 track_id,
@@ -336,38 +262,7 @@ impl Project {
                 });
                 CommandOutcome::CreatedClip(new_id)
             }
-            Command::SplitClip { clip_id, split_at } => {
-                let Some(src) = self.clip(clip_id).cloned() else {
-                    return CommandOutcome::NoOp;
-                };
-                let left_len = split_at - src.start;
-                let right_len = src.end() - split_at;
-                if left_len < MIN_CLIP_LENGTH || right_len < MIN_CLIP_LENGTH {
-                    return CommandOutcome::NoOp;
-                }
-
-                let right_offset = shifted_source_offset(
-                    &self.tempo,
-                    assets,
-                    src.asset_id,
-                    src.source_offset,
-                    src.start,
-                    split_at,
-                );
-
-                let right_id = ClipId(self.alloc_id());
-                if let Some(left) = self.clip_mut(clip_id) {
-                    left.length = left_len;
-                }
-                self.clips.push(AudioClip {
-                    id: right_id,
-                    start: split_at,
-                    length: right_len,
-                    source_offset: right_offset,
-                    ..src
-                });
-                CommandOutcome::CreatedClip(right_id)
-            }
+            Command::SplitClip { clip_id, split_at } => self.split_clip(clip_id, split_at, assets),
             Command::ResolveClipOverlaps(clip_id) => {
                 if self.resolve_clip_overlaps(clip_id, assets) {
                     CommandOutcome::Applied
@@ -385,6 +280,145 @@ impl Project {
                 }
             }
         }
+    }
+
+    fn trim_clip_left(
+        &mut self,
+        clip_id: ClipId,
+        new_start: Tick,
+        anchor: Option<TrimAnchor>,
+        assets: &AssetStore,
+    ) -> CommandOutcome {
+        let tempo = self.tempo.clone();
+        let asset_info = self.clip_asset_info(assets, clip_id);
+        let Some(clip) = self.clip_mut(clip_id) else {
+            return CommandOutcome::NoOp;
+        };
+
+        let end = clip.end();
+        let base_start = anchor.map_or(clip.start, |a| a.start);
+        let base_offset = anchor.map_or(clip.source_offset, |a| a.source_offset);
+        let min_len = MIN_CLIP_LENGTH.min(clip.length);
+
+        let (earliest, latest) = match asset_info {
+            Some((sr, total_frames)) => {
+                let available_left = tempo.asset_samples_to_tick(base_offset, sr);
+                let earliest = (base_start - available_left).max(Tick::ZERO);
+                let remaining_from_anchor = total_frames.saturating_sub(base_offset);
+                let max_right = base_start + tempo.asset_samples_to_tick(remaining_from_anchor, sr);
+                let latest = (end - min_len).min(max_right);
+                (earliest, latest)
+            }
+            None => (Tick::ZERO, end - min_len),
+        };
+
+        // Reject stale anchors whose valid start range no longer intersects the clip.
+        if earliest > latest {
+            return CommandOutcome::NoOp;
+        }
+
+        let clamped_start = new_start.clamp(earliest, latest);
+        let next_offset = shifted_source_offset(
+            &tempo,
+            assets,
+            clip.asset_id,
+            base_offset,
+            base_start,
+            clamped_start,
+        );
+        let next_length = end - clamped_start;
+
+        if clamped_start == clip.start
+            && next_length == clip.length
+            && next_offset == clip.source_offset
+        {
+            return CommandOutcome::NoOp;
+        }
+
+        clip.start = clamped_start;
+        clip.length = next_length;
+        clip.source_offset = next_offset;
+        CommandOutcome::Applied
+    }
+
+    fn trim_clip_right(
+        &mut self,
+        clip_id: ClipId,
+        new_length: Tick,
+        assets: &AssetStore,
+    ) -> CommandOutcome {
+        let tempo = self.tempo.clone();
+        let max_length =
+            self.clip_asset_info(assets, clip_id)
+                .and_then(|(sr, total_frames)| {
+                    let clip = self.clip(clip_id)?;
+                    let remaining = total_frames.saturating_sub(clip.source_offset).as_u64();
+                    // Compute the maximum end against the same absolute endpoint conversion used
+                    // by `samples_between_ticks` so trimming right never overshoots EOF by 1 frame.
+                    let start_frame = tempo.tick_to_asset_samples(clip.start, sr).as_u64();
+                    let target_end = AssetSample(start_frame.saturating_add(remaining));
+                    let mut max_end = tempo.asset_samples_to_tick(target_end, sr);
+                    while max_end > clip.start
+                        && tempo.samples_between_ticks(clip.start, max_end, sr)
+                            > i128::from(remaining)
+                    {
+                        max_end = max_end - Tick(1);
+                    }
+                    Some((max_end - clip.start).max(Tick(1)))
+                });
+        let Some(clip) = self.clip_mut(clip_id) else {
+            return CommandOutcome::NoOp;
+        };
+        let clamped = match max_length {
+            Some(max_len) => {
+                let min_len = MIN_CLIP_LENGTH.min(max_len);
+                new_length.clamp(min_len, max_len)
+            }
+            None => new_length.max(MIN_CLIP_LENGTH),
+        };
+        if clamped == clip.length {
+            return CommandOutcome::NoOp;
+        }
+        clip.length = clamped;
+        CommandOutcome::Applied
+    }
+
+    fn split_clip(
+        &mut self,
+        clip_id: ClipId,
+        split_at: Tick,
+        assets: &AssetStore,
+    ) -> CommandOutcome {
+        let Some(src) = self.clip(clip_id).cloned() else {
+            return CommandOutcome::NoOp;
+        };
+        let left_len = split_at - src.start;
+        let right_len = src.end() - split_at;
+        if left_len < MIN_CLIP_LENGTH || right_len < MIN_CLIP_LENGTH {
+            return CommandOutcome::NoOp;
+        }
+
+        let right_offset = shifted_source_offset(
+            &self.tempo,
+            assets,
+            src.asset_id,
+            src.source_offset,
+            src.start,
+            split_at,
+        );
+
+        let right_id = ClipId(self.alloc_id());
+        if let Some(left) = self.clip_mut(clip_id) {
+            left.length = left_len;
+        }
+        self.clips.push(AudioClip {
+            id: right_id,
+            start: split_at,
+            length: right_len,
+            source_offset: right_offset,
+            ..src
+        });
+        CommandOutcome::CreatedClip(right_id)
     }
 
     /// Trim, split, or remove any other clips on the same track overlapping `winner_id`'s
@@ -715,7 +749,8 @@ mod tests {
             repeated.clip(b).unwrap().source_offset
         );
 
-        // Short asset (8,000 frames): forward splits past EOF clamp identically.
+        // Short asset (8,000 frames): forward splits past EOF preserve the exact logical offset so
+        // untrimming left later aligns accurately with the silent tail instead of pulling audio early.
         let (mut short_direct, sa_assets, sa) = setup_44k(8_000);
         let CommandOutcome::CreatedClip(sa) = short_direct.apply(
             Command::SplitClip {
@@ -745,8 +780,104 @@ mod tests {
         ) else {
             panic!("expected CreatedClip");
         };
-        assert_eq!(short_direct.clip(sa).unwrap().source_offset, AssetSample(8_000));
-        assert_eq!(short_rep.clip(sb).unwrap().source_offset, AssetSample(8_000));
+        let expected_half_beat = short_direct
+            .tempo
+            .tick_to_asset_samples(Tick::from_beats(0.5), 44_100);
+        assert!(expected_half_beat > AssetSample(8_000));
+        assert_eq!(short_direct.clip(sa).unwrap().source_offset, expected_half_beat);
+        assert_eq!(short_rep.clip(sb).unwrap().source_offset, expected_half_beat);
+
+        // Untrimming left after splitting past EOF preserves silent-tail alignment.
+        assert_eq!(
+            short_direct.apply(
+                Command::TrimClipLeft {
+                    clip_id: sa,
+                    new_start: Tick::from_beats(0.25),
+                    anchor: None,
+                },
+                &sa_assets,
+            ),
+            CommandOutcome::Applied
+        );
+        let expected_quarter_beat = short_direct
+            .tempo
+            .tick_to_asset_samples(Tick::from_beats(0.25), 44_100);
+        assert_eq!(
+            short_direct.clip(sa).unwrap().source_offset,
+            expected_quarter_beat
+        );
+    }
+
+    #[test]
+    fn trim_clip_left_rejects_stale_anchor_and_trim_right_never_overshoots_eof() {
+        let mut p = Project::empty(123.0);
+        let mut assets = AssetStore::new();
+        let t0 = p.add_track("stem", ColorRgb::new(80, 180, 240), Gain::clamped(0.8, 1.0), false);
+        let asset = assets.register(Arc::new(AudioData {
+            sample_rate: 44_100,
+            channels: vec![vec![0.0; 8_000]; 2],
+            mono_mix: vec![0.0; 8_000],
+        }));
+
+        // Stale anchor after moving clip from [4, 5) to [0, 1) must NoOp rather than produce negative length.
+        let CommandOutcome::CreatedClip(cid) = p.apply(
+            Command::AddAudioClip {
+                track_id: t0,
+                name: "stem.wav".to_string(),
+                asset_id: asset,
+                start: Tick::from_beats(4.0),
+                length: Tick::from_beats(1.0),
+            },
+            &assets,
+        ) else {
+            panic!("expected CreatedClip");
+        };
+        let stale_anchor = TrimAnchor {
+            start: Tick::from_beats(4.0),
+            source_offset: AssetSample::ZERO,
+        };
+        p.apply(
+            Command::MoveClip {
+                clip_id: cid,
+                track_id: t0,
+                start: Tick::ZERO,
+            },
+            &assets,
+        );
+        assert_eq!(
+            p.apply(
+                Command::TrimClipLeft {
+                    clip_id: cid,
+                    new_start: Tick::from_beats(0.5),
+                    anchor: Some(stale_anchor),
+                },
+                &assets,
+            ),
+            CommandOutcome::NoOp
+        );
+        assert_eq!(p.clip(cid).unwrap().length, Tick::from_beats(1.0));
+
+        // TrimClipRight on an 8,000-frame asset at 123 BPM / 44.1 kHz starting at Tick(156) must
+        // never exceed 8,000 frames under `samples_between_ticks`.
+        p.apply(
+            Command::MoveClip {
+                clip_id: cid,
+                track_id: t0,
+                start: Tick(156),
+            },
+            &assets,
+        );
+        p.apply(
+            Command::TrimClipRight {
+                clip_id: cid,
+                new_length: Tick::from_beats(10.0),
+            },
+            &assets,
+        );
+        let c = p.clip(cid).unwrap();
+        let span_frames = p.tempo.samples_between_ticks(c.start, c.end(), 44_100);
+        assert!(span_frames <= 8_000, "trim right overshot EOF: {span_frames} > 8000");
+        assert!(span_frames >= 7_999);
     }
 
     #[test]
@@ -973,6 +1104,8 @@ mod tests {
             p3.apply(Command::ResolveClipOverlaps(cover), &assets),
             CommandOutcome::Applied
         );
-        assert_eq!(p3.clip(base_id).unwrap().source_offset, AssetSample(40_000));
+        let expected_offset = p3.tempo.tick_to_asset_samples(Tick::from_beats(2.5), 44_100);
+        assert!(expected_offset > AssetSample(40_000));
+        assert_eq!(p3.clip(base_id).unwrap().source_offset, expected_offset);
     }
 }

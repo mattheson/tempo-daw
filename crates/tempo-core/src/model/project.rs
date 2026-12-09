@@ -22,15 +22,33 @@ pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
 /// Opaque monotonic identifier for a [`Track`] within a [`Project`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TrackId(pub u64);
+pub struct TrackId(pub(crate) u64);
+
+impl TrackId {
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// Opaque monotonic identifier for an [`AudioClip`] within a [`Project`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ClipId(pub u64);
+pub struct ClipId(pub(crate) u64);
+
+impl ClipId {
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// Opaque monotonic identifier for a decoded [`AudioData`] entry in [`AssetStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AudioAssetId(pub u64);
+pub struct AudioAssetId(u64);
+
+impl AudioAssetId {
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// Non-undoable media pool mapping monotonic [`AudioAssetId`]s to decoded [`AudioData`].
 ///
@@ -56,20 +74,11 @@ impl AssetStore {
         }
     }
 
-    pub fn alloc_id(&mut self) -> AudioAssetId {
+    pub fn register(&mut self, data: Arc<AudioData>) -> AudioAssetId {
         let id = AudioAssetId(self.next_id);
         self.next_id += 1;
-        id
-    }
-
-    pub fn register(&mut self, data: Arc<AudioData>) -> AudioAssetId {
-        let id = self.alloc_id();
         self.entries.insert(id, data);
         id
-    }
-
-    pub fn insert(&mut self, id: AudioAssetId, data: Arc<AudioData>) {
-        self.entries.insert(id, data);
     }
 
     pub fn get(&self, id: AudioAssetId) -> Option<&Arc<AudioData>> {
@@ -430,5 +439,31 @@ impl Project {
 
     pub fn any_solo(&self) -> bool {
         self.tracks.iter().any(|t| t.soloed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_store_ids_are_monotonic_across_gc() {
+        let mut store = AssetStore::new();
+        let make = || {
+            Arc::new(AudioData {
+                sample_rate: 48_000,
+                channels: vec![vec![0.0; 8]],
+                mono_mix: vec![0.0; 8],
+            })
+        };
+        let a = store.register(make());
+        let b = store.register(make());
+        assert_ne!(a, b);
+        store.retain(|id| id == b);
+        assert!(store.get(a).is_none());
+        assert!(store.get(b).is_some());
+        let c = store.register(make());
+        assert_ne!(c, a);
+        assert_ne!(c, b);
     }
 }
