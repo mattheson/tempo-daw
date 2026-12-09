@@ -209,11 +209,12 @@ const MAX_LOST_RETRIES: u8 = 3;
 
 /// Per-window main-thread host pairing [`GpuState`], [`App`], and `CADisplayLink` pacing.
 struct HostState {
-    // Wrapped in `Option` only so `recreate_gpu` can drop the old surface strictly before creating
-    // a new one on the same `CAMetalLayer`.
+    // Wrapped in `Option` so `recreate_gpu` can drop the old surface strictly before creating a
+    // replacement on the same `CAMetalLayer` (and retry cleanly on transient init errors).
     gpu: Option<GpuState>,
     app: App,
     window_bg: Srgb,
+    max_texture_dim: u32,
     last_size: (u32, u32, f32),
     lost_retries: u8,
     display_link: Option<Retained<CADisplayLink>>,
@@ -224,10 +225,12 @@ struct HostState {
 
 impl HostState {
     fn new(gpu: GpuState, app: App, window_bg: Srgb, initial_size: (u32, u32, f32)) -> Self {
+        let max_texture_dim = gpu.max_texture_dim();
         Self {
             gpu: Some(gpu),
             app,
             window_bg,
+            max_texture_dim,
             last_size: initial_size,
             lost_retries: 0,
             display_link: None,
@@ -235,6 +238,10 @@ impl HostState {
             needs_redraw: true,
             last_cursor: CursorHint::Default,
         }
+    }
+
+    fn max_texture_dim(&self) -> u32 {
+        self.max_texture_dim
     }
 
     fn set_display_link(&mut self, link: Retained<CADisplayLink>) {
@@ -302,12 +309,12 @@ impl HostState {
 
     fn render(&mut self, layer: &CAMetalLayer) -> RenderOutcome {
         self.needs_redraw = false;
-        let app = &mut self.app;
-        let outcome = self
-            .gpu
-            .as_mut()
-            .expect("GpuState initialized")
-            .render_frame(|logical_size, scale, scene| app.draw(logical_size, scale, scene));
+        let outcome = if let Some(gpu) = &mut self.gpu {
+            let app = &mut self.app;
+            gpu.render_frame(|logical_size, scale, scene| app.draw(logical_size, scale, scene))
+        } else {
+            RenderOutcome::Lost
+        };
         let final_outcome = match outcome {
             RenderOutcome::Presented => {
                 self.occluded = false;
@@ -325,10 +332,15 @@ impl HostState {
             RenderOutcome::Lost => {
                 assert!(
                     self.lost_retries < MAX_LOST_RETRIES,
-                    "wgpu surface lost {MAX_LOST_RETRIES} times consecutively"
+                    "wgpu surface/device lost {MAX_LOST_RETRIES} times consecutively"
                 );
                 self.lost_retries += 1;
-                self.recreate_gpu(layer);
+                if let Err(err) = self.recreate_gpu(layer) {
+                    assert!(
+                        self.lost_retries < MAX_LOST_RETRIES,
+                        "wgpu recovery failed after {MAX_LOST_RETRIES} attempts: {err}"
+                    );
+                }
                 self.needs_redraw = true;
                 RenderOutcome::Retry
             }
@@ -338,22 +350,24 @@ impl HostState {
         final_outcome
     }
 
-    fn recreate_gpu(&mut self, layer: &CAMetalLayer) {
+    fn recreate_gpu(&mut self, layer: &CAMetalLayer) -> Result<(), String> {
         // Drop the old `wgpu::Surface` and device strictly before creating a replacement on `layer`.
         self.gpu = None;
         let (w, h, scale) = self.last_size;
         // SAFETY: `layer` is `TempoViewIvars::metal_layer`, which outlives `HostState` on the main
         // thread because `host` is declared before `metal_layer`.
         let gpu = unsafe {
-            GpuState::from_metal_layer(
+            GpuState::try_from_metal_layer(
                 (layer as *const CAMetalLayer) as *mut c_void,
                 w,
                 h,
                 scale,
                 self.window_bg.opaque(),
-            )
+            )?
         };
+        self.max_texture_dim = gpu.max_texture_dim();
         self.gpu = Some(gpu);
+        Ok(())
     }
 
     fn shutdown(&mut self) {
@@ -782,8 +796,10 @@ impl TempoView {
             .map(|w| w.backingScaleFactor())
             .unwrap_or_else(|| layer.contentsScale())
             .max(1.0);
-        let phys_w = (size.width * scale).round().max(1.0);
-        let phys_h = (size.height * scale).round().max(1.0);
+        // Clamp once against device limits so `CAMetalLayer` and `GpuState` share one extent.
+        let max_dim = self.ivars().host.borrow().max_texture_dim() as f64;
+        let phys_w = (size.width * scale).round().clamp(1.0, max_dim);
+        let phys_h = (size.height * scale).round().clamp(1.0, max_dim);
 
         CATransaction::begin();
         CATransaction::setDisableActions(true);

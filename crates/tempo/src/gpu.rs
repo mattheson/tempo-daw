@@ -12,6 +12,8 @@
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -49,6 +51,7 @@ pub struct GpuState {
     needs_configure: bool,
     scale_factor: f32,
     device: wgpu::Device,
+    device_lost: Arc<AtomicBool>,
     queue: wgpu::Queue,
     uniform_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
@@ -72,6 +75,23 @@ impl GpuState {
         scale_factor: f32,
         clear_color: Color,
     ) -> Self {
+        // SAFETY: Same safety contract forwarded from caller.
+        unsafe { Self::try_from_metal_layer(layer, width, height, scale_factor, clear_color) }
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible counterpart to [`GpuState::from_metal_layer`] for surface/device recovery.
+    ///
+    /// # Safety
+    /// Same requirements as [`GpuState::from_metal_layer`].
+    #[cfg(target_os = "macos")]
+    pub unsafe fn try_from_metal_layer(
+        layer: *mut c_void,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        clear_color: Color,
+    ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
 
         // SAFETY: Caller guarantees `layer` is a valid `CAMetalLayer` that outlives `Self` on the
@@ -79,7 +99,7 @@ impl GpuState {
         let surface = unsafe {
             instance
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .expect("create wgpu surface")
+                .map_err(|e| format!("create wgpu surface: {e}"))?
         };
 
         Self::from_surface(instance, surface, width, height, scale_factor, clear_color)
@@ -93,20 +113,30 @@ impl GpuState {
         height: u32,
         scale_factor: f32,
         clear_color: Color,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
-        .expect("find GPU adapter");
+        .map_err(|e| format!("find GPU adapter: {e}"))?;
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("tempo"),
             required_limits: adapter.limits(),
             ..Default::default()
         }))
-        .expect("create GPU device");
+        .map_err(|e| format!("create GPU device: {e}"))?;
+
+        let device_lost = Arc::new(AtomicBool::new(false));
+        {
+            let flag = Arc::clone(&device_lost);
+            device.set_device_lost_callback(move |reason, _msg| {
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    flag.store(true, Ordering::Release);
+                }
+            });
+        }
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -114,7 +144,7 @@ impl GpuState {
             .iter()
             .copied()
             .find(wgpu::TextureFormat::is_srgb)
-            .expect("surface supports an sRGB format");
+            .ok_or_else(|| "surface does not support an sRGB format".to_string())?;
 
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let config = wgpu::SurfaceConfiguration {
@@ -169,18 +199,24 @@ impl GpuState {
             Scene::new(&cx)
         };
 
-        Self {
+        Ok(Self {
             surface,
             config,
             needs_configure: false,
             scale_factor: scale_factor.max(1.0),
             device,
+            device_lost,
             queue,
             uniform_buf,
             frame_bg,
             clear_color: clear_color.into(),
             scene,
-        }
+        })
+    }
+
+    /// Maximum supported 2D swapchain dimension in physical pixels for the active GPU device.
+    pub fn max_texture_dim(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d.max(1)
     }
 
     /// Acquire the next swapchain texture, let `draw` populate [`Scene`], upload all layers,
@@ -189,6 +225,9 @@ impl GpuState {
         &mut self,
         draw: impl FnOnce(Vec2, f32, &mut Scene),
     ) -> RenderOutcome {
+        if self.device_lost.load(Ordering::Acquire) {
+            return RenderOutcome::Lost;
+        }
         if self.needs_configure {
             self.surface.configure(&self.device, &self.config);
             self.needs_configure = false;
@@ -211,6 +250,11 @@ impl GpuState {
                 return RenderOutcome::Retry;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
+                // Acquiring from an already-lost device in `wgpu` 30 reports `Validation` while
+                // signaling loss through the device-lost callback.
+                if self.device_lost.load(Ordering::Acquire) {
+                    return RenderOutcome::Lost;
+                }
                 panic!("wgpu surface validation error");
             }
         };

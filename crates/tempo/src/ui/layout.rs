@@ -94,8 +94,10 @@ pub struct LayoutStyle {
     pub height: Size,
     /// Minimum main-axis width in logical points (clamped `>= 0.0`).
     pub min_width: f32,
-    /// Flex-shrink weight when main-axis children overflow (`0.0` = rigid).
-    pub shrink: f32,
+    /// Horizontal flex-shrink weight when row children overflow (`0.0` = rigid).
+    pub shrink_x: f32,
+    /// Vertical flex-shrink weight when column children overflow (`0.0` = rigid).
+    pub shrink_y: f32,
     pub padding: Edges,
     pub gap: f32,
     /// Vertical scroll offset in logical points subtracted from each child's Y position.
@@ -114,6 +116,13 @@ impl LayoutStyle {
         match axis {
             Axis::Row => self.height,
             Axis::Col => self.width,
+        }
+    }
+
+    pub fn main_shrink(&self, axis: Axis) -> f32 {
+        match axis {
+            Axis::Row => self.shrink_x,
+            Axis::Col => self.shrink_y,
         }
     }
 }
@@ -154,17 +163,18 @@ impl FlexSlot {
                     Size::Auto => axis.main_cross(measured).0.max(0.0),
                     Size::Px(px) => px.max(0.0),
                     Size::Grow(_) => 0.0,
-                };
-                let sw = if cs.shrink.is_finite() {
-                    cs.shrink.max(0.0)
+                }
+                .max(floor);
+                let shrink = cs.main_shrink(axis);
+                let sw = if shrink.is_finite() {
+                    shrink.max(0.0)
                 } else {
                     0.0
                 };
-                let clamped_floor = floor.min(raw);
-                if sw > 0.0 && raw > clamped_floor + 1e-4 {
+                if sw > 0.0 && raw > floor + 1e-4 {
                     Self::Shrinkable {
                         size: raw,
-                        floor: clamped_floor,
+                        floor,
                         weight: sw,
                         frozen: false,
                     }
@@ -452,12 +462,12 @@ mod tests {
         let children = [
             LayoutStyle {
                 width: Size::Px(100.0),
-                shrink: 0.0,
+                shrink_x: 0.0,
                 ..Default::default()
             },
             LayoutStyle {
                 width: Size::Px(150.0),
-                shrink: 1.0,
+                shrink_x: 1.0,
                 ..Default::default()
             },
         ];
@@ -480,7 +490,7 @@ mod tests {
         let children = [
             LayoutStyle {
                 width: Size::Px(120.0),
-                shrink: 1.0,
+                shrink_x: 1.0,
                 ..Default::default()
             },
             LayoutStyle {
@@ -545,13 +555,13 @@ mod tests {
             LayoutStyle {
                 width: Size::Px(100.0),
                 min_width: 80.0,
-                shrink: 1.0,
+                shrink_x: 1.0,
                 ..Default::default()
             },
             LayoutStyle {
                 width: Size::Auto,
                 min_width: 0.0,
-                shrink: 1.0,
+                shrink_x: 1.0,
                 ..Default::default()
             },
         ];
@@ -564,5 +574,35 @@ mod tests {
         assert!((rects[0].w - 80.0).abs() < 1e-3);
         assert!((rects[1].w - 20.0).abs() < 1e-3);
         assert!((rects[1].right() - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arrange_children_honors_min_width_exceeding_basis_for_px_and_auto() {
+        let style = LayoutStyle {
+            axis: Axis::Row,
+            ..Default::default()
+        };
+        for width in [Size::Px(24.0), Size::Auto] {
+            let children = [
+                LayoutStyle {
+                    width,
+                    min_width: 80.0,
+                    shrink_x: 1.0,
+                    ..Default::default()
+                },
+                LayoutStyle {
+                    width: Size::FILL,
+                    ..Default::default()
+                },
+            ];
+            let rects = run_arrange(
+                Rect::new(0.0, 0.0, 100.0, 30.0),
+                style,
+                &children,
+                &[Vec2::new(24.0, 30.0), Vec2::new(0.0, 30.0)],
+            );
+            assert!((rects[0].w - 80.0).abs() < 1e-3);
+            assert!((rects[1].w - 20.0).abs() < 1e-3);
+        }
     }
 }

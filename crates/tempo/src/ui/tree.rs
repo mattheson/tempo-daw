@@ -116,7 +116,8 @@ impl<S, I> Div<S, I> {
     }
 
     pub fn shrink(mut self) -> Self {
-        self.style.shrink = 1.0;
+        self.style.shrink_x = 1.0;
+        self.style.shrink_y = 1.0;
         self
     }
 
@@ -413,7 +414,9 @@ impl<S> Node<S> {
             NodeKind::Text { style, .. } => LayoutStyle {
                 width: Size::Auto,
                 height: Size::Auto,
-                shrink: if style.ellipsis { 1.0 } else { 0.0 },
+                // Ellipsis truncates horizontally only; never collapse line height in a column.
+                shrink_x: if style.ellipsis { 1.0 } else { 0.0 },
+                shrink_y: 0.0,
                 ..Default::default()
             },
             NodeKind::Canvas { style, .. } => *style,
@@ -537,8 +540,8 @@ impl<S> UiTree<S> {
             Axis::Col => (cross_max, main_sum + gaps),
         };
         let w = match style.width {
-            Size::Px(px) => px.max(0.0),
-            Size::Auto => content_w + style.padding.horizontal(),
+            Size::Px(px) => px.max(0.0).max(style.min_width),
+            Size::Auto => (content_w + style.padding.horizontal()).max(style.min_width),
             Size::Grow(_) => style.min_width,
         };
         let h = match style.height {
@@ -895,6 +898,30 @@ mod tests {
         );
         assert_eq!(tree.text_buf.capacity(), text_cap);
         assert!(!scene.text().instances().is_empty());
+    }
+
+    #[test]
+    fn ellipsis_text_does_not_shrink_vertically_in_tight_column() {
+        let mut tree = UiTree::<()>::default();
+        let mut inter = InteractionState::<()>::default();
+        let mut scene = Scene::new_headless();
+
+        tree.render(
+            &(),
+            Vec2::new(120.0, 20.0),
+            2.0,
+            &mut inter,
+            &mut scene,
+            |ui| {
+                ui.div(div().col().size(120.0, 20.0), |ui| {
+                    ui.text(text("Track 1").size(12.0).ellipsis());
+                    ui.leaf(div().size(120.0, 20.0));
+                });
+            },
+        );
+        // Node 1 = ellipsized Text, Node 2 = rigid 20pt sibling; label keeps full line height.
+        assert!(tree.nodes[1].bounds.h > 8.0);
+        assert!((tree.nodes[2].bounds.y - tree.nodes[1].bounds.h).abs() < 1e-3);
     }
 
     #[test]

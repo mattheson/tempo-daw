@@ -71,28 +71,34 @@ struct PendingUpload {
 }
 
 struct AtlasPage {
+    id: u64,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
+    used_this_frame: bool,
     needs_clear: bool,
     pending_uploads: Vec<PendingUpload>,
 }
 
 impl AtlasPage {
-    fn new() -> Self {
+    fn new(id: u64) -> Self {
         Self {
+            id,
             shelf_x: ATLAS_GUTTER,
             shelf_y: ATLAS_GUTTER,
             shelf_h: 0,
+            used_this_frame: false,
             needs_clear: false,
             pending_uploads: Vec::new(),
         }
     }
 
-    fn reset_for_reuse(&mut self) {
+    fn reset_for_reuse(&mut self, id: u64) {
+        self.id = id;
         self.shelf_x = ATLAS_GUTTER;
         self.shelf_y = ATLAS_GUTTER;
         self.shelf_h = 0;
+        self.used_this_frame = false;
         self.needs_clear = true;
         self.pending_uploads.clear();
     }
@@ -128,6 +134,7 @@ pub struct GlyphInstance {
 }
 
 struct TextGpuPage {
+    id: u64,
     tex: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
@@ -146,6 +153,7 @@ pub struct TextLayer {
     fonts: [Font; 4],
     cache: HashMap<GlyphKey, CachedGlyph>,
     pages: Vec<AtlasPage>,
+    next_page_id: u64,
     instances: Vec<GlyphInstance>,
     // Parallel to `instances`: atlas page index for each staged glyph.
     instance_pages: Vec<u16>,
@@ -199,7 +207,7 @@ impl TextLayer {
             ..Default::default()
         });
         let first_page =
-            create_gpu_page(cx.device, &bgl, instances.buffer(), &atlas_sampler);
+            create_gpu_page(cx.device, &bgl, instances.buffer(), &atlas_sampler, 0);
 
         Self::with_gpu(GpuSlot::new(TextGpu {
             pipeline,
@@ -229,7 +237,8 @@ impl TextLayer {
                 parse(GEIST_MONO_MEDIUM_BYTES),
             ],
             cache: HashMap::with_capacity(512),
-            pages: vec![AtlasPage::new()],
+            pages: vec![AtlasPage::new(0)],
+            next_page_id: 1,
             instances: Vec::with_capacity(INITIAL_INSTANCE_CAP),
             instance_pages: Vec::with_capacity(INITIAL_INSTANCE_CAP),
             gpu,
@@ -395,6 +404,7 @@ impl TextLayer {
                     clip_rect: clip.to_array(),
                 });
                 self.instance_pages.push(glyph.page);
+                self.pages[glyph.page as usize].used_this_frame = true;
             }
 
             pen_x_phys += glyph.advance_width;
@@ -426,12 +436,19 @@ impl TextLayer {
     pub(crate) fn clear(&mut self) {
         self.instances.clear();
         self.instance_pages.clear();
-        // Reclaim excess atlas pages only between frames (while zero instances are staged) so
-        // staged glyphs can never reference cleared or overwritten atlas texels.
-        if self.pages.len() > MAX_CACHED_PAGES {
+        // Reclaim excess atlas pages only between frames when at least one page went unused in the
+        // previous frame, so a steady multi-page scene does not thrash-rasterize every redraw.
+        if self.pages.len() > MAX_CACHED_PAGES
+            && self.pages.iter().any(|p| !p.used_this_frame)
+        {
             self.cache.clear();
             self.pages.truncate(1);
-            self.pages[0].reset_for_reuse();
+            let id = self.alloc_page_id();
+            self.pages[0].reset_for_reuse(id);
+        } else {
+            for page in &mut self.pages {
+                page.used_this_frame = false;
+            }
         }
     }
 
@@ -450,12 +467,13 @@ impl TextLayer {
             gpu.pages.truncate(self.pages.len());
         }
         let existing_pages = gpu.pages.len();
-        while gpu.pages.len() < self.pages.len() {
+        for cpu_page in &self.pages[existing_pages..] {
             gpu.pages.push(create_gpu_page(
                 device,
                 &gpu.bgl,
                 gpu.instances.buffer(),
                 &gpu.atlas_sampler,
+                cpu_page.id,
             ));
         }
         if buf_reallocated {
@@ -470,8 +488,14 @@ impl TextLayer {
             }
         }
 
-        for (cpu_page, gpu_page) in self.pages.iter_mut().zip(gpu.pages.iter()) {
-            if std::mem::replace(&mut cpu_page.needs_clear, false) {
+        for (cpu_page, gpu_page) in self.pages.iter_mut().zip(gpu.pages.iter_mut()) {
+            // If a slot was reclaimed and regrown before `upload`, clear its reused GPU texture so
+            // 1-texel glyph gutters never retain stale coverage from an older page generation.
+            let id_changed = gpu_page.id != cpu_page.id;
+            if id_changed {
+                gpu_page.id = cpu_page.id;
+            }
+            if std::mem::replace(&mut cpu_page.needs_clear, false) || id_changed {
                 let zeros = vec![0u8; (ATLAS_SIZE * ATLAS_SIZE) as usize];
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -615,12 +639,19 @@ impl TextLayer {
         cached
     }
 
+    fn alloc_page_id(&mut self) -> u64 {
+        let id = self.next_page_id;
+        self.next_page_id = self.next_page_id.wrapping_add(1);
+        id
+    }
+
     fn alloc_atlas_rect(&mut self, w: u32, h: u32) -> (usize, u32, u32) {
         let last_idx = self.pages.len() - 1;
         if let Some((x, y)) = self.pages[last_idx].alloc_rect(w, h) {
             return (last_idx, x, y);
         }
-        let mut page = AtlasPage::new();
+        let id = self.alloc_page_id();
+        let mut page = AtlasPage::new(id);
         let (x, y) = page
             .alloc_rect(w, h)
             .expect("glyph <= max_glyph_dim always fits in fresh atlas page");
@@ -634,6 +665,7 @@ fn create_gpu_page(
     bgl: &wgpu::BindGroupLayout,
     instance_buf: &wgpu::Buffer,
     atlas_sampler: &wgpu::Sampler,
+    id: u64,
 ) -> TextGpuPage {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("glyph_atlas"),
@@ -652,6 +684,7 @@ fn create_gpu_page(
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = create_bind_group(device, bgl, instance_buf, &view, atlas_sampler);
     TextGpuPage {
+        id,
         tex,
         view,
         bind_group,
@@ -747,15 +780,28 @@ mod tests {
         let total_uploads: usize = layer.pages.iter().map(|p| p.pending_uploads.len()).sum();
         assert_eq!(total_uploads, alphabet.len());
 
-        // Exceeding MAX_CACHED_PAGES reclaims back to 1 clean page only on frame `clear()`.
+        // A steady >MAX_CACHED_PAGES frame keeps its pages warm on `clear()` (no thrashing).
         for size in [132.0f32, 136.0, 140.0] {
             layer.push_text(0.0, 0.0, alphabet, size, FontFace::UiRegular, 2.0, white, clip);
         }
         assert!(layer.pages.len() > MAX_CACHED_PAGES);
+        let active_pages = layer.pages.len();
+        let old_page1_id = layer.pages[1].id;
+        layer.clear();
+        assert_eq!(layer.pages.len(), active_pages);
+        assert!(!layer.cache.is_empty());
+
+        // Once a frame leaves pages unused, `clear()` reclaims back to 1 fresh page with a new id.
+        layer.push_text(0.0, 0.0, "A", 14.0, FontFace::UiRegular, 2.0, white, clip);
         layer.clear();
         assert_eq!(layer.pages.len(), 1);
         assert!(layer.pages[0].needs_clear);
         assert!(layer.cache.is_empty());
+
+        // Regrowing past page 0 allocates a brand-new `page_id` so reused GPU slots know to clear.
+        layer.push_text(0.0, 0.0, alphabet, 128.0, FontFace::UiRegular, 2.0, white, clip);
+        assert!(layer.pages.len() > 1);
+        assert_ne!(layer.pages[1].id, old_page1_id);
     }
 
     #[test]
