@@ -6,12 +6,15 @@
 use std::ffi::c_void;
 
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::runtime::Sel;
+use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSWindow, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSMenu, NSMenuItem, NSWindow,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 use objc2_quartz_core::CAMetalLayer;
 
 use crate::gpu::GpuState;
@@ -21,6 +24,8 @@ pub(super) fn run() {
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    setup_menu(mtm, &app);
 
     let r = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800., 600.));
 
@@ -33,7 +38,8 @@ pub(super) fn run() {
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
-                | NSWindowStyleMask::Resizable,
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
             NSBackingStoreType::Buffered,
             false,
         );
@@ -42,6 +48,13 @@ pub(super) fn run() {
     };
 
     w.setTitle(ns_string!("Tempo"));
+    w.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    w.setTitlebarAppearsTransparent(true);
+    w.setMinSize(NSSize::new(720.0, 420.0));
+    // SAFETY: `NSAppearanceNameDarkAqua` is an immutable static AppKit `NSString`.
+    if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+        w.setAppearance(Some(&dark));
+    }
     w.center();
     w.makeKeyAndOrderFront(None);
 
@@ -73,4 +86,64 @@ pub(super) fn run() {
 
     app.activate();
     app.run();
+}
+
+fn setup_menu(mtm: MainThreadMarker, app: &NSApplication) {
+    let menubar = NSMenu::new(mtm);
+
+    let app_item = NSMenuItem::new(mtm);
+    let app_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Tempo"));
+    app_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Hide Tempo"),
+        sel!(hide:),
+        ns_string!("h"),
+    ));
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    app_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Quit Tempo"),
+        sel!(terminate:),
+        ns_string!("q"),
+    ));
+    app_item.setSubmenu(Some(&app_menu));
+    menubar.addItem(&app_item);
+
+    let window_item = NSMenuItem::new(mtm);
+    let window_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Window"));
+    window_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Minimize"),
+        sel!(performMiniaturize:),
+        ns_string!("m"),
+    ));
+    window_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Zoom"),
+        sel!(performZoom:),
+        ns_string!(""),
+    ));
+    window_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    window_menu.addItem(&menu_item(
+        mtm,
+        ns_string!("Close Window"),
+        sel!(performClose:),
+        ns_string!("w"),
+    ));
+    window_item.setSubmenu(Some(&window_menu));
+    menubar.addItem(&window_item);
+
+    app.setMainMenu(Some(&menubar));
+    app.setWindowsMenu(Some(&window_menu));
+}
+
+#[inline]
+fn menu_item(
+    mtm: MainThreadMarker,
+    title: &NSString,
+    action: Sel,
+    key: &NSString,
+) -> Retained<NSMenuItem> {
+    // SAFETY: we are on the main thread based on `mtm`
+    unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(action), key) }
 }
