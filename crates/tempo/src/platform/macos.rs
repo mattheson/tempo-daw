@@ -12,16 +12,19 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSMenu, NSMenuItem, NSView, NSViewLayerContentsRedrawPolicy, NSWindow,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSBackingStoreType, NSColor, NSMenu, NSMenuItem, NSView, NSViewLayerContentsRedrawPolicy,
+    NSWindow, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
+use objc2_core_graphics::CGColor;
 use objc2_foundation::{
     NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 use objc2_quartz_core::{CALayer, CALayerDelegate, CAMetalLayer, CATransaction};
 
-use crate::gpu::GpuState;
+use crate::gpu::{GpuState, RenderOutcome};
+use crate::quad::QuadInstance;
+use crate::theme::Theme;
 
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("on the main thread");
@@ -59,6 +62,9 @@ pub(super) fn run() {
     if let Some(dark) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
         w.setAppearance(Some(&dark));
     }
+    let (bg_r, bg_g, bg_b) = Theme::WELL.to_f64();
+    let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(bg_r, bg_g, bg_b, 1.0);
+    w.setBackgroundColor(Some(&bg_color));
     w.center();
 
     let scale = w.backingScaleFactor().max(1.0);
@@ -69,6 +75,8 @@ pub(super) fn run() {
     l.setOpaque(true);
     l.setContentsScale(scale);
     l.setDrawableSize(CGSize::new(phys_w, phys_h));
+    let bg_cg = CGColor::new_srgb(bg_r, bg_g, bg_b, 1.0);
+    l.setBackgroundColor(Some(&bg_cg));
 
     // SAFETY: `l` is a valid, initialized `CAMetalLayer` moved into `TempoViewIvars` after `gpu`
     // (so `gpu` drops before `l`) on the main thread.
@@ -77,6 +85,7 @@ pub(super) fn run() {
             Retained::as_ptr(&l) as *mut c_void,
             phys_w as u32,
             phys_h as u32,
+            scale as f32,
         )
     };
 
@@ -173,13 +182,27 @@ define_class!(
     unsafe impl CALayerDelegate for TempoView {
         #[unsafe(method(displayLayer:))]
         fn display_layer(&self, _layer: &CALayer) {
-            self.update_drawable_size(self.bounds().size);
+            let bounds = self.bounds().size;
+            self.update_drawable_size(bounds);
+
+            let quads = [
+                // Top transport-bar placeholder spanning full logical width.
+                QuadInstance::new(0.0, 0.0, bounds.width as f32, 44.0, Theme::PANEL.opaque()),
+                // Fixed-size card to verify logical coordinates stay un-stretched on resize.
+                QuadInstance::new(48.0, 80.0, 260.0, 96.0, Theme::ACCENT.opaque()),
+                // Translucent overlapping quad to verify linear alpha blending.
+                QuadInstance::new(220.0, 120.0, 180.0, 96.0, Theme::HOT.alpha(0.55)),
+            ];
+
             let layer = &self.ivars().metal_layer;
             // Synchronize Metal presentation with the active `CATransaction` so live-resize
             // frames commit atomically with the window's new bounds.
             layer.setPresentsWithTransaction(true);
-            self.ivars().gpu.borrow_mut().render();
+            let outcome = self.ivars().gpu.borrow_mut().render(&quads);
             layer.setPresentsWithTransaction(false);
+            if outcome == RenderOutcome::Retry {
+                layer.setNeedsDisplay();
+            }
         }
     }
 
@@ -300,7 +323,7 @@ impl TempoView {
         self.ivars()
             .gpu
             .borrow_mut()
-            .resize(phys_w as u32, phys_h as u32);
+            .resize(phys_w as u32, phys_h as u32, scale as f32);
         CATransaction::commit();
     }
 }
