@@ -14,15 +14,16 @@ fn main() {
 
     let w = unsafe {
         let w = NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm.clone()),
+            NSWindow::alloc(mtm),
             r,
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
                 | NSWindowStyleMask::Resizable,
             NSBackingStoreType::Buffered,
-            true,
+            false,
         );
+        // SAFETY: we avoid UAF/double free with this
         w.setReleasedWhenClosed(false);
         w
     };
