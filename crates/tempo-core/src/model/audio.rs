@@ -5,7 +5,21 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::{
+    CODEC_TYPE_FLAC, CODEC_TYPE_NULL, CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_F32BE,
+    CODEC_TYPE_PCM_F32BE_PLANAR, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F32LE_PLANAR,
+    CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64BE_PLANAR, CODEC_TYPE_PCM_F64LE,
+    CODEC_TYPE_PCM_F64LE_PLANAR, CODEC_TYPE_PCM_MULAW, CODEC_TYPE_PCM_S8, CODEC_TYPE_PCM_S8_PLANAR,
+    CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16BE_PLANAR, CODEC_TYPE_PCM_S16LE,
+    CODEC_TYPE_PCM_S16LE_PLANAR, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24BE_PLANAR,
+    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S24LE_PLANAR, CODEC_TYPE_PCM_S32BE,
+    CODEC_TYPE_PCM_S32BE_PLANAR, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_S32LE_PLANAR,
+    CODEC_TYPE_PCM_U8, CODEC_TYPE_PCM_U8_PLANAR, CODEC_TYPE_PCM_U16BE, CODEC_TYPE_PCM_U16BE_PLANAR,
+    CODEC_TYPE_PCM_U16LE, CODEC_TYPE_PCM_U16LE_PLANAR, CODEC_TYPE_PCM_U24BE,
+    CODEC_TYPE_PCM_U24BE_PLANAR, CODEC_TYPE_PCM_U24LE, CODEC_TYPE_PCM_U24LE_PLANAR,
+    CODEC_TYPE_PCM_U32BE, CODEC_TYPE_PCM_U32BE_PLANAR, CODEC_TYPE_PCM_U32LE,
+    CODEC_TYPE_PCM_U32LE_PLANAR, CodecType, DecoderOptions,
+};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
@@ -54,60 +68,126 @@ pub enum DecodeError {
     },
     #[error("no supported audio track in {path}")]
     NoAudioTrack { path: PathBuf },
-    #[error("failed to initialize decoder: {0}")]
-    DecoderInit(#[source] SymphoniaError),
     #[error("packet read error: {0}")]
     PacketRead(#[source] SymphoniaError),
     #[error("decode error: {0}")]
     Decode(#[source] SymphoniaError),
+    #[error("truncated audio in {path}: expected {expected} frames, decoded {decoded}")]
+    Truncated {
+        path: PathBuf,
+        expected: u64,
+        decoded: usize,
+    },
     #[error("decoded 0 frames from {path}")]
     Empty { path: PathBuf },
 }
 
 /// Immutable decoded PCM audio shared zero-copy across playback, bounce, and GPU waveforms.
 ///
-/// Decoded on background worker threads and shared via `Arc`; never mutated after construction so
-/// the CoreAudio RT thread can read sample slices lock-free.
+/// Enforces invariants at construction:
+/// - `sample_rate > 0`
+/// - `1 <= num_channels() <= 2`
+/// - Every channel plane and `mono_mix` has identical, non-zero length `frame_count()`
+/// - Every sample is finite and sanitized via [`sanitize_internal_sample`]
 #[derive(Debug)]
 pub struct AudioData {
-    /// Asset native sample rate in Hz (falls back to `48_000` Hz if container metadata omits it).
-    pub sample_rate: u32,
-    /// Planar `f32` channels (`channels[ch][frame]`), capped at 2 channels and pre-sanitized via
-    /// [`sanitize_internal_sample`], each of length [`AudioData::frame_count`].
-    pub channels: Vec<Vec<f32>>,
-    /// Mono `f32` mixdown (`0.5 * (L + R)` for stereo) for waveform display.
-    pub mono_mix: Vec<f32>,
+    sample_rate: u32,
+    channels: Vec<Vec<f32>>,
+    mono_mix: Vec<f32>,
 }
 
 impl AudioData {
+    /// Construct validated [`AudioData`] from 1 or 2 equal-length, non-empty planar `f32` channels.
+    ///
+    /// Sanitizes every sample via [`sanitize_internal_sample`] and builds `mono_mix`. Returns
+    /// `None` if `sample_rate == 0`, `channels` is empty or has > 2 planes, channels are empty, or
+    /// channel lengths differ.
+    pub fn from_planar(sample_rate: u32, mut channels: Vec<Vec<f32>>) -> Option<Self> {
+        if sample_rate == 0 || channels.is_empty() || channels.len() > 2 {
+            return None;
+        }
+        let frames = channels[0].len();
+        if frames == 0 || channels.iter().any(|ch| ch.len() != frames) {
+            return None;
+        }
+        for ch in &mut channels {
+            for s in ch.iter_mut() {
+                *s = sanitize_internal_sample(*s);
+            }
+        }
+        let mono_mix = if channels.len() == 1 {
+            channels[0].clone()
+        } else {
+            channels[0]
+                .iter()
+                .zip(channels[1].iter())
+                .map(|(&l, &r)| 0.5 * (l + r))
+                .collect()
+        };
+        Some(Self {
+            sample_rate,
+            channels,
+            mono_mix,
+        })
+    }
+
+    /// Native sample rate in Hz (guaranteed `> 0`).
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Read-only planar channels (`channels()[ch][frame]`), 1 or 2 planes of length `frame_count()`.
+    #[inline]
+    pub fn channels(&self) -> &[Vec<f32>] {
+        &self.channels
+    }
+
+    /// Read-only slice for channel `ch` (returns `None` if `ch >= num_channels()`).
+    #[inline]
+    pub fn channel(&self, ch: usize) -> Option<&[f32]> {
+        self.channels.get(ch).map(Vec::as_slice)
+    }
+
+    /// Mono `f32` mixdown (`0.5 * (L + R)` for stereo) of length `frame_count()`.
+    #[inline]
+    pub fn mono_mix(&self) -> &[f32] {
+        &self.mono_mix
+    }
+
+    #[inline]
     pub fn frame_count(&self) -> usize {
         self.mono_mix.len()
     }
 
+    #[inline]
     pub fn total_samples(&self) -> AssetSample {
         AssetSample(self.mono_mix.len() as u64)
     }
 
+    #[inline]
     pub fn num_channels(&self) -> usize {
         self.channels.len()
     }
 
     /// Total duration in seconds at this asset's native [`AudioData::sample_rate`].
     pub fn duration_seconds(&self) -> f64 {
-        self.frame_count() as f64 / self.sample_rate.max(1) as f64
+        self.frame_count() as f64 / self.sample_rate as f64
     }
 
     /// Decode a WAV, MP3, FLAC, or OGG file into planar `f32` channels and a mono mixdown.
     ///
-    /// Enables gapless trimming and sanitizes every sample via [`sanitize_internal_sample`].
+    /// Trims explicit gapless `delay`/`padding` metadata and sanitizes every sample via
+    /// [`sanitize_internal_sample`].
     pub fn decode_file(path: &Path) -> Result<Self, DecodeError> {
         Self::decode_file_cancellable(path, || false)
     }
 
     /// Decode a WAV, MP3, FLAC, or OGG file, cooperatively aborting when `is_cancelled()` is `true`.
     ///
-    /// Cancellation is polled before opening the file and before each packet read. All decoded
-    /// samples are passed through [`sanitize_internal_sample`] and capped to mono or stereo.
+    /// Cancellation is polled before opening the file and before each packet read. Selects the
+    /// first track supported by the enabled decoder registry, fails on corrupt packets or
+    /// truncated PCM/FLAC payloads, and caps output to mono or stereo.
     pub fn decode_file_cancellable(
         path: &Path,
         mut is_cancelled: impl FnMut() -> bool,
@@ -139,19 +219,28 @@ impl AudioData {
             })?;
 
         let mut format = probed.format;
-        let track = format
+        let codecs = symphonia::default::get_codecs();
+        // Pick the first track for which an enabled decoder can actually be constructed so
+        // multi-track containers (e.g. Ogg with Opus + Vorbis) select the playable stream.
+        let (track_id, codec, expected_n_frames, mut sample_rate, mut decoder) = format
             .tracks()
             .iter()
-            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .find_map(|t| {
+                let dec = codecs
+                    .make(&t.codec_params, &DecoderOptions::default())
+                    .ok()?;
+                Some((
+                    t.id,
+                    t.codec_params.codec,
+                    t.codec_params.n_frames,
+                    t.codec_params.sample_rate.filter(|&r| r > 0),
+                    dec,
+                ))
+            })
             .ok_or_else(|| DecodeError::NoAudioTrack {
                 path: path.to_path_buf(),
             })?;
-
-        let track_id = track.id;
-        let mut sample_rate = track.codec_params.sample_rate.filter(|&r| r > 0);
-        let mut decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(DecodeError::DecoderInit)?;
 
         let mut channels: Vec<Vec<f32>> = Vec::new();
         let mut mono_mix: Vec<f32> = Vec::new();
@@ -182,11 +271,7 @@ impl AudioData {
                 continue;
             }
 
-            let decoded = match decoder.decode(&packet) {
-                Ok(decoded) => decoded,
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(e) => return Err(DecodeError::Decode(e)),
-            };
+            let decoded = decoder.decode(&packet).map_err(DecodeError::Decode)?;
             if decoded.frames() == 0 {
                 continue;
             }
@@ -238,6 +323,18 @@ impl AudioData {
             }
         }
 
+        if has_authoritative_n_frames(codec) {
+            if let Some(expected) = expected_n_frames {
+                if (mono_mix.len() as u64) < expected {
+                    return Err(DecodeError::Truncated {
+                        path: path.to_path_buf(),
+                        expected,
+                        decoded: mono_mix.len(),
+                    });
+                }
+            }
+        }
+
         let (delay, padding) = format
             .tracks()
             .iter()
@@ -281,6 +378,51 @@ impl AudioData {
     }
 }
 
+fn has_authoritative_n_frames(codec: CodecType) -> bool {
+    matches!(
+        codec,
+        CODEC_TYPE_FLAC
+            | CODEC_TYPE_PCM_S32LE
+            | CODEC_TYPE_PCM_S32LE_PLANAR
+            | CODEC_TYPE_PCM_S32BE
+            | CODEC_TYPE_PCM_S32BE_PLANAR
+            | CODEC_TYPE_PCM_S24LE
+            | CODEC_TYPE_PCM_S24LE_PLANAR
+            | CODEC_TYPE_PCM_S24BE
+            | CODEC_TYPE_PCM_S24BE_PLANAR
+            | CODEC_TYPE_PCM_S16LE
+            | CODEC_TYPE_PCM_S16LE_PLANAR
+            | CODEC_TYPE_PCM_S16BE
+            | CODEC_TYPE_PCM_S16BE_PLANAR
+            | CODEC_TYPE_PCM_S8
+            | CODEC_TYPE_PCM_S8_PLANAR
+            | CODEC_TYPE_PCM_U32LE
+            | CODEC_TYPE_PCM_U32LE_PLANAR
+            | CODEC_TYPE_PCM_U32BE
+            | CODEC_TYPE_PCM_U32BE_PLANAR
+            | CODEC_TYPE_PCM_U24LE
+            | CODEC_TYPE_PCM_U24LE_PLANAR
+            | CODEC_TYPE_PCM_U24BE
+            | CODEC_TYPE_PCM_U24BE_PLANAR
+            | CODEC_TYPE_PCM_U16LE
+            | CODEC_TYPE_PCM_U16LE_PLANAR
+            | CODEC_TYPE_PCM_U16BE
+            | CODEC_TYPE_PCM_U16BE_PLANAR
+            | CODEC_TYPE_PCM_U8
+            | CODEC_TYPE_PCM_U8_PLANAR
+            | CODEC_TYPE_PCM_F32LE
+            | CODEC_TYPE_PCM_F32LE_PLANAR
+            | CODEC_TYPE_PCM_F32BE
+            | CODEC_TYPE_PCM_F32BE_PLANAR
+            | CODEC_TYPE_PCM_F64LE
+            | CODEC_TYPE_PCM_F64LE_PLANAR
+            | CODEC_TYPE_PCM_F64BE
+            | CODEC_TYPE_PCM_F64BE_PLANAR
+            | CODEC_TYPE_PCM_ALAW
+            | CODEC_TYPE_PCM_MULAW
+    )
+}
+
 fn format_options() -> FormatOptions {
     FormatOptions {
         // Keep Symphonia's built-in gapless packet trimmer disabled: on headerless VBR MP3s
@@ -296,10 +438,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn from_planar_enforces_invariants_and_sanitizes() {
+        assert!(AudioData::from_planar(0, vec![vec![0.5]]).is_none());
+        assert!(AudioData::from_planar(48_000, vec![]).is_none());
+        assert!(AudioData::from_planar(48_000, vec![vec![]]).is_none());
+        assert!(AudioData::from_planar(48_000, vec![vec![0.1, 0.2], vec![0.1]]).is_none());
+        assert!(
+            AudioData::from_planar(48_000, vec![vec![0.1], vec![0.2], vec![0.3]]).is_none()
+        );
+
+        let stereo = AudioData::from_planar(
+            48_000,
+            vec![vec![f32::NAN, 0.4], vec![1e35, 0.6]],
+        )
+        .expect("valid stereo");
+        assert_eq!(stereo.sample_rate(), 48_000);
+        assert_eq!(stereo.num_channels(), 2);
+        assert_eq!(stereo.frame_count(), 2);
+        assert_eq!(stereo.channel(0).unwrap(), &[0.0, 0.4]);
+        assert_eq!(stereo.channel(1).unwrap(), &[1000.0, 0.6]);
+        assert_eq!(stereo.mono_mix(), &[500.0, 0.5]);
+    }
+
+    #[test]
     fn decode_cancelled_returns_typed_error() {
         let err = AudioData::decode_file_cancellable(Path::new("nonexistent.wav"), || true)
             .expect_err("expected Cancelled error");
         assert!(matches!(err, DecodeError::Cancelled));
+    }
+
+    #[test]
+    fn decode_truncated_wav_returns_truncated_error() {
+        // Header claims 100 mono 16-bit frames (200 bytes), but only 20 frames (40 bytes) follow.
+        let declared_bytes = 200u32;
+        let actual_bytes = 40usize;
+        let mut wav = Vec::with_capacity(44 + actual_bytes);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + declared_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&declared_bytes.to_le_bytes());
+        wav.resize(44 + actual_bytes, 0);
+
+        let path = std::env::temp_dir().join(format!(
+            "tempo_core_truncated_wav_{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, &wav).unwrap();
+        let err = AudioData::decode_file(&path).expect_err("truncated wav must fail");
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(
+            err,
+            DecodeError::Truncated {
+                expected: 100,
+                decoded: 20,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -342,10 +545,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(
-            decoded.channels[0],
-            vec![0.0, 0.0, 0.0, 0.0, 1000.0, -1000.0, 0.5, -2.5]
+            decoded.channel(0).unwrap(),
+            &[0.0, 0.0, 0.0, 0.0, 1000.0, -1000.0, 0.5, -2.5]
         );
-        assert_eq!(decoded.mono_mix, decoded.channels[0]);
+        assert_eq!(decoded.mono_mix(), decoded.channel(0).unwrap());
     }
 
     #[test]
@@ -387,7 +590,7 @@ mod tests {
         let decoded = AudioData::decode_file(&path).expect("mp3 should decode");
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(decoded.sample_rate, 44_100);
+        assert_eq!(decoded.sample_rate(), 44_100);
         assert_eq!(decoded.frame_count(), 1780);
     }
 
@@ -420,7 +623,7 @@ mod tests {
         let decoded = AudioData::decode_file(&path).expect("headerless VBR mp3 should decode");
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(decoded.sample_rate, 44_100);
+        assert_eq!(decoded.sample_rate(), 44_100);
         assert_eq!(decoded.frame_count(), 6 * 1152);
     }
 }

@@ -92,13 +92,25 @@ impl Db {
 
     /// Convert decibels to a linear amplitude multiplier (`10^(db / 20)`).
     ///
-    /// Returns [`Gain::SILENCE`] for `NaN`, `-inf`, or `+inf` overflow.
+    /// Returns [`Gain::SILENCE`] for `NaN` or `-inf`, and saturates positive overflow to
+    /// `Gain(f32::MAX)`.
     #[inline]
     pub fn to_gain(self) -> Gain {
+        if self.0.is_nan() {
+            return Gain::SILENCE;
+        }
         if !self.0.is_finite() {
-            Gain::SILENCE
+            return if self.0.is_sign_positive() {
+                Gain(f32::MAX)
+            } else {
+                Gain::SILENCE
+            };
+        }
+        let lin = 10.0_f32.powf(self.0 * 0.05);
+        if lin.is_finite() {
+            Gain::from_linear(lin)
         } else {
-            Gain::from_linear(10.0_f32.powf(self.0 * 0.05))
+            Gain(f32::MAX)
         }
     }
 }
@@ -119,6 +131,11 @@ mod tests {
         assert!((Db(-20.0).to_gain().as_f32() - 0.1).abs() < 1e-6);
         assert_eq!(Db::NEG_INFINITY.to_gain(), Gain::SILENCE);
         assert_eq!(Db(f32::NAN).to_gain(), Gain::SILENCE);
+        assert_eq!(Db(f32::INFINITY).to_gain(), Gain::from_linear(f32::MAX));
+        assert_eq!(
+            Gain::from_linear(f32::MAX).to_db().to_gain(),
+            Gain::from_linear(f32::MAX)
+        );
 
         for db in [-60.0_f32, -24.0, -6.0, 0.0, 6.0] {
             let back = Db(db).to_gain().to_db().as_f32();

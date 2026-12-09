@@ -38,30 +38,33 @@ impl Tick {
     /// Return the 1-indexed `(bar, beat, sixteenth)` position in 4/4 time.
     ///
     /// Negative ticks clamp to [`Tick::ZERO`] (`(1, 1, 1)`).
-    pub fn bar_beat_sixteenth(self) -> (u32, u32, u32) {
+    pub fn bar_beat_sixteenth(self) -> (u64, u32, u32) {
         let ticks = self.0.max(0);
         let sixteenth_ticks = PPQN / 4;
         let total_sixteenths = (ticks / sixteenth_ticks) as u64;
-        let bar = (total_sixteenths / 16) as u32 + 1;
+        let bar = total_sixteenths / 16 + 1;
         let beat = ((total_sixteenths / 4) % 4) as u32 + 1;
         let sixteenth = (total_sixteenths % 4) as u32 + 1;
         (bar, beat, sixteenth)
     }
 
-    /// Snap this tick to the nearest multiple of `step` (halfway ties round away from zero).
+    /// Snap this tick to the nearest multiple of `step` (halfway ties round away from zero),
+    /// saturating to [`i64::MIN`]..=[`i64::MAX`].
     ///
     /// Returns `self` unchanged if `step <= Tick::ZERO`.
     pub fn snap_to(self, step: Tick) -> Self {
         if step.0 <= 0 {
             return self;
         }
-        let half = step.0 / 2;
-        let snapped = if self.0 >= 0 {
-            ((self.0 + half) / step.0) * step.0
+        let s = i128::from(step.0);
+        let half = s / 2;
+        let v = i128::from(self.0);
+        let snapped = if v >= 0 {
+            ((v + half) / s) * s
         } else {
-            ((self.0 - half) / step.0) * step.0
+            ((v - half) / s) * s
         };
-        Self(snapped)
+        Self(snapped.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
     }
 }
 
@@ -126,29 +129,54 @@ impl AssetSample {
     /// Shift this frame offset by signed `delta`, clamping cleanly to `[0, eof]`.
     #[inline]
     pub fn shifted_clamped(self, delta: i128, eof: Self) -> Self {
-        Self((i128::from(self.0) + delta).clamp(0, i128::from(eof.0)) as u64)
+        Self(i128::from(self.0).saturating_add(delta).clamp(0, i128::from(eof.0)) as u64)
     }
 }
+
+/// Minimum supported project tempo in BPM.
+pub const MIN_BPM: f64 = 20.0;
+/// Maximum supported project tempo in BPM.
+pub const MAX_BPM: f64 = 400.0;
 
 /// Converts between musical [`Tick`]s, wall-clock seconds, and sample counts ([`Sample`] /
 /// [`AssetSample`]).
 #[derive(Clone, Debug)]
 pub struct TempoMap {
-    /// Tempo in beats per minute (`20.0..=400.0` when constructed via [`TempoMap::constant`]).
-    pub bpm: f64,
+    bpm: f64,
 }
 
 impl TempoMap {
-    /// Create a constant-tempo map, clamping finite values to `20.0..=400.0` BPM.
+    /// Create a constant-tempo map, clamping finite values to [`MIN_BPM`]..=[`MAX_BPM`].
     ///
     /// Non-finite inputs fall back to `120.0` BPM.
     pub fn constant(bpm: f64) -> Self {
         let bpm = if bpm.is_finite() {
-            bpm.clamp(20.0, 400.0)
+            bpm.clamp(MIN_BPM, MAX_BPM)
         } else {
             120.0
         };
         Self { bpm }
+    }
+
+    /// Current tempo in beats per minute (guaranteed finite and in [`MIN_BPM`]..=[`MAX_BPM`]).
+    #[inline]
+    pub fn bpm(&self) -> f64 {
+        self.bpm
+    }
+
+    /// Update tempo in BPM (clamped to [`MIN_BPM`]..=[`MAX_BPM`]).
+    ///
+    /// Returns `false` if `bpm` is non-finite or unchanged within `1e-6` BPM.
+    pub fn set_bpm(&mut self, bpm: f64) -> bool {
+        if !bpm.is_finite() {
+            return false;
+        }
+        let clamped = bpm.clamp(MIN_BPM, MAX_BPM);
+        if (self.bpm - clamped).abs() < 1e-6 {
+            return false;
+        }
+        self.bpm = clamped;
+        true
     }
 
     pub fn tick_to_seconds(&self, tick: Tick) -> f64 {
@@ -245,5 +273,16 @@ mod tests {
             AssetSample(400).shifted_clamped(250, AssetSample(500)),
             AssetSample(500)
         );
+        // Extreme boundaries must not overflow in debug builds.
+        assert_eq!(
+            AssetSample(1).shifted_clamped(i128::MAX, AssetSample(500)),
+            AssetSample(500)
+        );
+        assert_eq!(Tick(i64::MAX).snap_to(Tick(2)), Tick(i64::MAX));
+        assert_eq!(Tick(i64::MIN).snap_to(Tick(2)), Tick(i64::MIN));
+        let (bar, beat, sixteenth) = Tick(i64::MAX).bar_beat_sixteenth();
+        assert!(bar > u64::from(u32::MAX));
+        assert!((1..=4).contains(&beat));
+        assert!((1..=4).contains(&sixteenth));
     }
 }

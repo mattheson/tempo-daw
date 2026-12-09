@@ -5,8 +5,8 @@ use std::ops::Range;
 use crate::gain::Gain;
 
 use super::project::{
-    AssetStore, AudioAssetId, AudioClip, ClipId, DEFAULT_SAMPLE_RATE, MIN_CLIP_LENGTH, Project,
-    TrackId,
+    AssetStore, AudioAssetId, AudioClip, ClipId, DEFAULT_SAMPLE_RATE, MAX_START_TICK,
+    MIN_CLIP_LENGTH, Project, TrackId,
 };
 use super::time::{AssetSample, TempoMap, Tick};
 
@@ -96,7 +96,7 @@ pub enum CommandOutcome {
 fn asset_info(assets: &AssetStore, asset_id: Option<AudioAssetId>) -> Option<(u32, AssetSample)> {
     assets
         .get(asset_id?)
-        .map(|a| (a.sample_rate, a.total_samples()))
+        .map(|a| (a.sample_rate(), a.total_samples()))
 }
 
 /// Advance a clip's [`AudioClip::source_offset`] across `[from, to]` in its asset's native sample
@@ -153,7 +153,13 @@ impl Project {
                     return CommandOutcome::NoOp;
                 };
                 if let Some(track) = self.track_mut(track_id) {
-                    if (track.gain.as_f32() - clamped.as_f32()).abs() < 1e-6 {
+                    // Always honor an explicit transition to exact silence even from tiny sub-1e-6 gains.
+                    let unchanged = if clamped == Gain::SILENCE {
+                        track.gain == Gain::SILENCE
+                    } else {
+                        (track.gain.as_f32() - clamped.as_f32()).abs() < 1e-6
+                    };
+                    if unchanged {
                         return CommandOutcome::NoOp;
                     }
                     track.gain = clamped;
@@ -163,15 +169,10 @@ impl Project {
                 }
             }
             Command::SetTempo(bpm) => {
-                if !bpm.is_finite() {
-                    return CommandOutcome::NoOp;
-                }
-                let clamped = bpm.clamp(20.0, 400.0);
-                if (self.tempo.bpm - clamped).abs() < 1e-6 {
-                    CommandOutcome::NoOp
-                } else {
-                    self.tempo.bpm = clamped;
+                if self.tempo.set_bpm(bpm) {
                     CommandOutcome::Applied
+                } else {
+                    CommandOutcome::NoOp
                 }
             }
             Command::ToggleLoop => {
@@ -179,7 +180,7 @@ impl Project {
                 CommandOutcome::Applied
             }
             Command::SetLoopRegion { span, enabled } => {
-                let start = span.start.max(Tick::ZERO);
+                let start = span.start.clamp(Tick::ZERO, MAX_START_TICK);
                 let end = span.end.max(start + MIN_CLIP_LENGTH);
                 let next_span = start..end;
                 let next_enabled = enabled.unwrap_or(self.loop_region.enabled);
@@ -205,7 +206,7 @@ impl Project {
                 }
                 let asset_len = self
                     .tempo
-                    .asset_samples_to_tick(asset.total_samples(), asset.sample_rate)
+                    .asset_samples_to_tick(asset.total_samples(), asset.sample_rate())
                     .max(Tick(1));
                 let min_len = MIN_CLIP_LENGTH.min(asset_len);
                 let clamped_len = length.max(min_len);
@@ -221,8 +222,9 @@ impl Project {
                 if self.track(track_id).is_none() {
                     return CommandOutcome::NoOp;
                 }
-                let clamped = start.max(Tick::ZERO);
                 if let Some(clip) = self.clip_mut(clip_id) {
+                    let max_start = (Tick(i64::MAX) - clip.length).max(Tick::ZERO);
+                    let clamped = start.clamp(Tick::ZERO, max_start);
                     if clip.track_id == track_id && clip.start == clamped {
                         return CommandOutcome::NoOp;
                     }
@@ -695,11 +697,9 @@ mod tests {
             let mut p = Project::empty(123.0);
             let mut assets = AssetStore::new();
             let t = p.add_track("stem", ColorRgb::new(74, 178, 238), Gain::clamped(0.8, 1.0), false);
-            let asset = assets.register(Arc::new(AudioData {
-                sample_rate: 44_100,
-                channels: vec![vec![0.0; frames]; 2],
-                mono_mix: vec![0.0; frames],
-            }));
+            let asset = assets.register(Arc::new(
+                AudioData::from_planar(44_100, vec![vec![0.0; frames]; 2]).unwrap(),
+            ));
             let CommandOutcome::CreatedClip(cid) = p.apply(
                 Command::AddAudioClip {
                     track_id: t,
@@ -813,11 +813,9 @@ mod tests {
         let mut p = Project::empty(123.0);
         let mut assets = AssetStore::new();
         let t0 = p.add_track("stem", ColorRgb::new(80, 180, 240), Gain::clamped(0.8, 1.0), false);
-        let asset = assets.register(Arc::new(AudioData {
-            sample_rate: 44_100,
-            channels: vec![vec![0.0; 8_000]; 2],
-            mono_mix: vec![0.0; 8_000],
-        }));
+        let asset = assets.register(Arc::new(
+            AudioData::from_planar(44_100, vec![vec![0.0; 8_000]; 2]).unwrap(),
+        ));
 
         // Stale anchor after moving clip from [4, 5) to [0, 1) must NoOp rather than produce negative length.
         let CommandOutcome::CreatedClip(cid) = p.apply(
@@ -1055,11 +1053,9 @@ mod tests {
             Gain::clamped(0.8, 1.0),
             false,
         );
-        let click_asset = assets.register(Arc::new(AudioData {
-            sample_rate: 48_000,
-            channels: vec![vec![0.5; 480]; 1],
-            mono_mix: vec![0.5; 480],
-        }));
+        let click_asset = assets.register(Arc::new(
+            AudioData::from_planar(48_000, vec![vec![0.5; 480]]).unwrap(),
+        ));
         let click_len = p_short.tempo.asset_samples_to_tick(AssetSample(480), 48_000);
         assert!(click_len < MIN_CLIP_LENGTH);
         let neighbor = p_short.add_clip(t_click, "kick", click_len, Tick::from_beats(2.0));
@@ -1082,11 +1078,9 @@ mod tests {
         // Asset-backed overlap respects native sample rate and clamps past EOF.
         let mut p3 = Project::empty(123.0);
         let t3 = p3.add_track("Stem", ColorRgb::new(80, 180, 240), Gain::clamped(0.8, 1.0), false);
-        let asset_44k = assets.register(Arc::new(AudioData {
-            sample_rate: 44_100,
-            channels: vec![vec![0.0; 40_000]; 2],
-            mono_mix: vec![0.0; 40_000],
-        }));
+        let asset_44k = assets.register(Arc::new(
+            AudioData::from_planar(44_100, vec![vec![0.0; 40_000]; 2]).unwrap(),
+        ));
         let CommandOutcome::CreatedClip(base_id) = p3.apply(
             Command::AddAudioClip {
                 track_id: t3,
@@ -1107,5 +1101,55 @@ mod tests {
         let expected_offset = p3.tempo.tick_to_asset_samples(Tick::from_beats(2.5), 44_100);
         assert!(expected_offset > AssetSample(40_000));
         assert_eq!(p3.clip(base_id).unwrap().source_offset, expected_offset);
+    }
+
+    #[test]
+    fn set_loop_region_caps_start_and_set_track_gain_honors_explicit_silence() {
+        let mut p = Project::empty(120.0);
+        let assets = AssetStore::new();
+        let t0 = p.add_track(
+            "Quiet",
+            ColorRgb::new(100, 100, 100),
+            Gain::from_linear(5e-7),
+            false,
+        );
+
+        // Explicit silence from 5e-7 must apply instead of being swallowed by epsilon tolerance.
+        assert_eq!(
+            p.apply(
+                Command::SetTrackGain {
+                    track_id: t0,
+                    gain: Gain::SILENCE,
+                },
+                &assets,
+            ),
+            CommandOutcome::Applied
+        );
+        assert_eq!(p.track(t0).unwrap().gain, Gain::SILENCE);
+        assert_eq!(
+            p.apply(
+                Command::SetTrackGain {
+                    track_id: t0,
+                    gain: Gain::SILENCE,
+                },
+                &assets,
+            ),
+            CommandOutcome::NoOp
+        );
+
+        // Saturating start near i64::MAX must never create an empty enabled loop.
+        assert_eq!(
+            p.apply(
+                Command::SetLoopRegion {
+                    span: Tick(i64::MAX)..Tick(i64::MAX),
+                    enabled: Some(true),
+                },
+                &assets,
+            ),
+            CommandOutcome::Applied
+        );
+        assert!(p.loop_region.enabled);
+        assert!(p.loop_region.len() >= MIN_CLIP_LENGTH);
+        assert!(p.loop_region.end() > p.loop_region.start());
     }
 }

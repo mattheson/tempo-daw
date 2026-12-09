@@ -19,6 +19,6 @@ pub use audio::{AudioData, DecodeError, INTERNAL_SAMPLE_CEILING, sanitize_intern
 pub use command::{Command, CommandOutcome, TrimAnchor};
 pub use project::{
     AssetStore, AudioAssetId, AudioClip, ClipId, ColorRgb, DEFAULT_SAMPLE_RATE, LoopRegion,
-    MIN_CLIP_LENGTH, Project, Track, TrackId,
+    MAX_START_TICK, MIN_CLIP_LENGTH, Project, Track, TrackId,
 };
-pub use time::{AssetSample, PPQN, Sample, TempoMap, Tick};
+pub use time::{AssetSample, MAX_BPM, MIN_BPM, PPQN, Sample, TempoMap, Tick};

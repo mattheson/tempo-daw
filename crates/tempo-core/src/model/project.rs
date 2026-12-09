@@ -16,6 +16,9 @@ use super::time::{AssetSample, PPQN, TempoMap, Tick};
 /// Naturally shorter asset-backed clips may keep their own asset duration down to `Tick(1)`.
 pub const MIN_CLIP_LENGTH: Tick = Tick(PPQN / 8);
 
+/// Largest valid start tick leaving room for at least [`MIN_CLIP_LENGTH`] without saturating `i64`.
+pub const MAX_START_TICK: Tick = Tick(i64::MAX - MIN_CLIP_LENGTH.0);
+
 /// Fallback sample rate (`48_000` Hz) used when converting tick deltas into
 /// [`AudioClip::source_offset`] for clips without an attached [`AudioData`] asset.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -377,13 +380,16 @@ impl Project {
         min_length: Tick,
     ) -> ClipId {
         let id = ClipId(self.alloc_id());
+        let start = start.clamp(Tick::ZERO, MAX_START_TICK);
+        let max_len = Tick(i64::MAX) - start;
+        let min_len = min_length.max(Tick(1)).min(max_len);
         self.clips.push(AudioClip {
             id,
             track_id,
             asset_id,
             name: name.into(),
-            start: start.max(Tick::ZERO),
-            length: length.max(min_length.max(Tick(1))),
+            start,
+            length: length.clamp(min_len, max_len),
             source_offset: AssetSample::ZERO,
             gain: Gain::UNITY,
         });
@@ -449,13 +455,7 @@ mod tests {
     #[test]
     fn asset_store_ids_are_monotonic_across_gc() {
         let mut store = AssetStore::new();
-        let make = || {
-            Arc::new(AudioData {
-                sample_rate: 48_000,
-                channels: vec![vec![0.0; 8]],
-                mono_mix: vec![0.0; 8],
-            })
-        };
+        let make = || Arc::new(AudioData::from_planar(48_000, vec![vec![0.0; 8]]).unwrap());
         let a = store.register(make());
         let b = store.register(make());
         assert_ne!(a, b);
