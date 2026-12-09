@@ -86,7 +86,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let p_logical = in.clip_pos.xy / s;
     if (p_logical.x < q.clip_rect.x || p_logical.y < q.clip_rect.y ||
-        p_logical.x > q.clip_rect.z || p_logical.y > q.clip_rect.w) {
+        p_logical.x >= q.clip_rect.z || p_logical.y >= q.clip_rect.w) {
         discard;
     }
 

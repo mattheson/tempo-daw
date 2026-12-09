@@ -42,7 +42,7 @@ const INITIAL_WINDOW_H: f64 = 760.0;
 const MIN_WINDOW_W: f64 = 720.0;
 const MIN_WINDOW_H: f64 = 420.0;
 
-pub(super) fn run(mut app: App, window_bg: Srgb) {
+pub(super) fn run(app: App, window_bg: Srgb) {
     let mtm = MainThreadMarker::new().expect("on the main thread");
 
     let ns_app = NSApplication::sharedApplication(mtm);
@@ -99,7 +99,7 @@ pub(super) fn run(mut app: App, window_bg: Srgb) {
 
     // SAFETY: `l` is a valid, initialized `CAMetalLayer` stored in `TempoViewIvars` after `host`
     // (which owns `GpuState`), so `GpuState` drops strictly before `l` on the main thread.
-    let mut gpu = unsafe {
+    let gpu = unsafe {
         GpuState::from_metal_layer(
             Retained::as_ptr(&l) as *mut c_void,
             phys_w as u32,
@@ -108,9 +108,13 @@ pub(super) fn run(mut app: App, window_bg: Srgb) {
             window_bg.opaque(),
         )
     };
-    gpu.init_layers(|cx, scene| app.init_gpu(cx, scene));
 
-    let host = HostState::new(gpu, app);
+    let host = HostState::new(
+        gpu,
+        app,
+        window_bg,
+        (phys_w as u32, phys_h as u32, scale as f32),
+    );
     let view = TempoView::new(mtm, r, l, host);
     w.setContentView(Some(&view));
     w.makeFirstResponder(Some(&view));
@@ -200,10 +204,17 @@ fn menu_item(
     unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(action), key) }
 }
 
+const MAX_LOST_RETRIES: u8 = 3;
+
 /// Per-window main-thread host pairing [`GpuState`], [`App`], and `CADisplayLink` pacing.
 struct HostState {
-    gpu: GpuState,
+    // Wrapped in `Option` only so `recreate_gpu` can drop the old surface strictly before creating
+    // a new one on the same `CAMetalLayer`.
+    gpu: Option<GpuState>,
     app: App,
+    window_bg: Srgb,
+    last_size: (u32, u32, f32),
+    lost_retries: u8,
     display_link: Option<Retained<CADisplayLink>>,
     occluded: bool,
     needs_redraw: bool,
@@ -211,10 +222,13 @@ struct HostState {
 }
 
 impl HostState {
-    fn new(gpu: GpuState, app: App) -> Self {
+    fn new(gpu: GpuState, app: App, window_bg: Srgb, initial_size: (u32, u32, f32)) -> Self {
         Self {
-            gpu,
+            gpu: Some(gpu),
             app,
+            window_bg,
+            last_size: initial_size,
+            lost_retries: 0,
             display_link: None,
             occluded: false,
             needs_redraw: true,
@@ -252,7 +266,11 @@ impl HostState {
     }
 
     fn resize(&mut self, phys_w: u32, phys_h: u32, scale: f64) {
-        self.gpu.resize(phys_w, phys_h, (scale as f32).max(1.0));
+        let scale = (scale as f32).max(1.0);
+        self.last_size = (phys_w, phys_h, scale);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.resize(phys_w, phys_h, scale);
+        }
     }
 
     fn sync_cursor(&mut self, force: bool) {
@@ -281,20 +299,60 @@ impl HostState {
         outcome
     }
 
-    fn render(&mut self) -> RenderOutcome {
+    fn render(&mut self, layer: &CAMetalLayer) -> RenderOutcome {
         self.needs_redraw = false;
         let app = &mut self.app;
         let outcome = self
             .gpu
+            .as_mut()
+            .expect("GpuState initialized")
             .render_frame(|logical_size, scale, scene| app.draw(logical_size, scale, scene));
-        match outcome {
-            RenderOutcome::Presented => self.occluded = false,
-            RenderOutcome::Occluded => self.occluded = true,
-            RenderOutcome::Retry => self.needs_redraw = true,
-        }
+        let final_outcome = match outcome {
+            RenderOutcome::Presented => {
+                self.occluded = false;
+                self.lost_retries = 0;
+                RenderOutcome::Presented
+            }
+            RenderOutcome::Occluded => {
+                self.occluded = true;
+                RenderOutcome::Occluded
+            }
+            RenderOutcome::Retry => {
+                self.needs_redraw = true;
+                RenderOutcome::Retry
+            }
+            RenderOutcome::Lost => {
+                assert!(
+                    self.lost_retries < MAX_LOST_RETRIES,
+                    "wgpu surface lost {MAX_LOST_RETRIES} times consecutively"
+                );
+                self.lost_retries += 1;
+                self.recreate_gpu(layer);
+                self.needs_redraw = true;
+                RenderOutcome::Retry
+            }
+        };
         self.sync_cursor(false);
         self.sync_display_link();
-        outcome
+        final_outcome
+    }
+
+    fn recreate_gpu(&mut self, layer: &CAMetalLayer) {
+        // Drop the old `wgpu::Surface` and device strictly before creating a replacement on `layer`.
+        self.gpu = None;
+        let (w, h, scale) = self.last_size;
+        // SAFETY: `layer` is `TempoViewIvars::metal_layer`, which outlives `HostState` on the main
+        // thread because `host` is declared before `metal_layer`.
+        let gpu = unsafe {
+            GpuState::from_metal_layer(
+                (layer as *const CAMetalLayer) as *mut c_void,
+                w,
+                h,
+                scale,
+                self.window_bg.opaque(),
+            )
+        };
+        self.gpu = Some(gpu);
     }
 
     fn shutdown(&mut self) {
@@ -328,7 +386,7 @@ define_class!(
             // Synchronize Metal presentation with the active `CATransaction` so live-resize
             // frames commit atomically with the window's new bounds.
             layer.setPresentsWithTransaction(true);
-            let outcome = self.ivars().host.borrow_mut().render();
+            let outcome = self.ivars().host.borrow_mut().render(layer);
             layer.setPresentsWithTransaction(false);
             if outcome == RenderOutcome::Retry {
                 layer.setNeedsDisplay();
@@ -459,7 +517,7 @@ define_class!(
                 return;
             }
             if host.wants_frame() {
-                let _ = host.render();
+                let _ = host.render(&self.ivars().metal_layer);
             } else {
                 host.sync_display_link();
             }

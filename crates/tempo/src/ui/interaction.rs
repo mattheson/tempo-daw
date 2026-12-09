@@ -5,8 +5,9 @@ use std::hash::Hash;
 
 use crate::color::Color;
 use crate::platform::{CursorHint, Modifiers};
-use crate::quad::{Direction, QuadInstance, QuadLayer};
-use crate::scene::{ClipRect, GpuLayer, Scene};
+use crate::quad::{Direction, QuadInstance};
+use crate::scene::{ClipRect, Scene};
+use crate::text::FontFace;
 use crate::ui::layout::Rect;
 use crate::util::fnv1a_hash;
 
@@ -81,13 +82,13 @@ pub(crate) type PinchHandler<S> = Box<dyn FnMut(PinchEvent, &mut S)>;
 
 /// Event callbacks and cursor hint registered for one [`ElementId`] during prepaint.
 pub struct ElementHandlers<S> {
-    pub on_mouse_down: Option<PointerHandler<S>>,
-    pub on_drag: Option<PointerHandler<S>>,
-    pub on_middle_drag: Option<PointerHandler<S>>,
-    pub on_click: Option<ClickHandler<S>>,
-    pub on_scroll: Option<ScrollHandler<S>>,
-    pub on_pinch: Option<PinchHandler<S>>,
-    pub cursor: CursorHint,
+    pub(crate) on_mouse_down: Option<PointerHandler<S>>,
+    pub(crate) on_drag: Option<PointerHandler<S>>,
+    pub(crate) on_middle_drag: Option<PointerHandler<S>>,
+    pub(crate) on_click: Option<ClickHandler<S>>,
+    pub(crate) on_scroll: Option<ScrollHandler<S>>,
+    pub(crate) on_pinch: Option<PinchHandler<S>>,
+    pub(crate) cursor: CursorHint,
 }
 
 impl<S> Default for ElementHandlers<S> {
@@ -154,10 +155,10 @@ const DRAG_THRESHOLD_PT: f32 = 3.0;
 ///
 /// Reuses its `hitboxes` and `handlers` allocations across frames via [`PrepaintCx`].
 pub struct InteractionState<S> {
-    pub cursor: Option<(f32, f32)>,
-    pub hovered: Option<ElementId>,
-    pub active: Option<ElementId>,
-    pub middle_active: Option<ElementId>,
+    cursor: Option<(f32, f32)>,
+    pub(crate) hovered: Option<ElementId>,
+    pub(crate) active: Option<ElementId>,
+    middle_active: Option<ElementId>,
     drag_origin: Option<(f32, f32)>,
     dragging: bool,
     active_bounds: Option<Rect>,
@@ -327,15 +328,28 @@ impl<S> InteractionState<S> {
 
         if let Some(id) = self.active {
             let has_drag = self.active_has_drag_handler();
+            let mut started_drag = false;
             if has_drag && !self.dragging {
                 if let Some((ox, oy)) = self.drag_origin {
                     let dist_sq = (pos.0 - ox) * (pos.0 - ox) + (pos.1 - oy) * (pos.1 - oy);
                     if dist_sq >= DRAG_THRESHOLD_PT * DRAG_THRESHOLD_PT {
                         self.dragging = true;
+                        started_drag = true;
                     }
                 }
             }
-            if self.dragging && moved {
+            if self.dragging && (moved || started_drag) {
+                // Deliver accumulated travel from `drag_origin` when crossing the threshold so
+                // total delivered drag distance does not depend on OS motion event coalescing.
+                let (drag_dx, drag_dy) = if started_drag {
+                    if let Some((ox, oy)) = self.drag_origin {
+                        (pos.0 - ox, pos.1 - oy)
+                    } else {
+                        (dx, dy)
+                    }
+                } else {
+                    (dx, dy)
+                };
                 let bounds = self
                     .bounds_of(id)
                     .or(self.active_bounds)
@@ -345,8 +359,8 @@ impl<S> InteractionState<S> {
                         PointerEvent {
                             x: pos.0,
                             y: pos.1,
-                            dx,
-                            dy,
+                            dx: drag_dx,
+                            dy: drag_dy,
                             modifiers,
                             bounds,
                         },
@@ -590,6 +604,11 @@ impl<S> PrepaintCx<'_, S> {
     }
 
     pub fn insert_hitbox(&mut self, id: ElementId, bounds: Rect) {
+        debug_assert!(
+            !self.hitboxes.iter().any(|h| h.id == id),
+            "duplicate ElementId ({:#x}) registered in the same frame",
+            id.0
+        );
         self.hitboxes.push(Hitbox {
             id,
             bounds,
@@ -688,15 +707,9 @@ impl<'a> PaintCx<'a> {
         self.clips.current()
     }
 
-    /// Emit custom primitives directly onto any registered [`GpuLayer`] with the active [`ClipRect`],
-    /// preserving exact painter's order relative to quads and other layers.
-    pub fn draw_on<L: GpuLayer>(&mut self, f: impl FnOnce(&mut L, ClipRect)) {
-        let clip = self.clips.current();
-        self.scene.draw_on::<L>(|layer| f(layer, clip));
-    }
-
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color) {
-        self.draw_on::<QuadLayer>(|q, clip| {
+        let clip = self.clips.current();
+        self.scene.draw_quads(|q| {
             q.push(QuadInstance::rect(x, y, w, h, fill).with_clip(clip));
         });
     }
@@ -716,7 +729,8 @@ impl<'a> PaintCx<'a> {
         border_width: f32,
         border_color: Color,
     ) {
-        self.draw_on::<QuadLayer>(|q, clip| {
+        let clip = self.clips.current();
+        self.scene.draw_quads(|q| {
             q.push(
                 QuadInstance::rect(x, y, w, h, fill)
                     .with_radius(radius)
@@ -727,8 +741,62 @@ impl<'a> PaintCx<'a> {
     }
 
     pub fn triangle(&mut self, x: f32, y: f32, w: f32, h: f32, dir: Direction, fill: Color) {
-        self.draw_on::<QuadLayer>(|q, clip| {
+        let clip = self.clips.current();
+        self.scene.draw_quads(|q| {
             q.push(QuadInstance::triangle(x, y, w, h, dir, fill).with_clip(clip));
+        });
+    }
+
+    /// Measure single-line `(width, height)` in logical points at the current `scale_factor`.
+    pub fn measure_text(&self, text: &str, size_logical: f32, face: FontFace) -> (f32, f32) {
+        self.scene
+            .text()
+            .measure_text(text, size_logical, face, self.scale_factor)
+    }
+
+    /// Emit clipped single-line text at top-left logical `(x, y)` into [`TextLayer`](crate::text::TextLayer).
+    pub fn text(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        size_logical: f32,
+        face: FontFace,
+        color: Color,
+    ) {
+        let clip = self.clips.current();
+        let scale = self.scale_factor;
+        self.scene.draw_text(|t| {
+            t.push_text(x, y, text, size_logical, face, scale, color, clip);
+        });
+    }
+
+    /// Emit clipped single-line text truncated with `'…'` to fit within `max_width` logical points.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_ellipsis(
+        &mut self,
+        x: f32,
+        y: f32,
+        max_width: f32,
+        text: &str,
+        size_logical: f32,
+        face: FontFace,
+        color: Color,
+    ) {
+        let clip = self.clips.current();
+        let scale = self.scale_factor;
+        self.scene.draw_text(|t| {
+            t.push_text_ellipsis(
+                x,
+                y,
+                max_width,
+                text,
+                size_logical,
+                face,
+                scale,
+                color,
+                clip,
+            );
         });
     }
 }
@@ -815,5 +883,46 @@ mod tests {
         }
         inter.on_left_release((10.0, 12.0), &mut state);
         assert_eq!(state, 1);
+    }
+
+    #[test]
+    fn drag_delivers_consistent_total_delta_across_event_coalescing() {
+        let run_drag = |steps: &[f32]| -> f32 {
+            let mut inter = InteractionState::<f32>::default();
+            let mut clips = ClipStack::new();
+            let mut total_dx = 0.0f32;
+            let id = ElementId::new("fader");
+
+            {
+                let (mut pp, saved) = inter.begin_prepaint(&mut clips);
+                pp.insert_hitbox(id, Rect::new(0.0, 0.0, 40.0, 20.0));
+                pp.on_drag(id, |ev, acc: &mut f32| *acc += ev.dx);
+                inter.finish_prepaint(saved);
+            }
+
+            assert!(inter.on_left_press((10.0, 10.0), Modifiers::default(), &mut total_dx));
+            for &x in steps {
+                inter.on_cursor_moved((x, 10.0), Modifiers::default(), &mut total_dx);
+            }
+            total_dx
+        };
+
+        let one_jump = run_drag(&[14.0]);
+        let four_steps = run_drag(&[11.0, 12.0, 13.0, 14.0]);
+        assert!((one_jump - 4.0).abs() < 1e-4);
+        assert!((four_steps - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "duplicate ElementId")]
+    fn duplicate_element_id_panics_in_debug() {
+        let mut inter = InteractionState::<()>::default();
+        let mut clips = ClipStack::new();
+        let (mut pp, saved) = inter.begin_prepaint(&mut clips);
+        let id = ElementId::new("dup");
+        pp.insert_hitbox(id, Rect::new(0.0, 0.0, 20.0, 20.0));
+        pp.insert_hitbox(id, Rect::new(30.0, 0.0, 20.0, 20.0));
+        inter.finish_prepaint(saved);
     }
 }

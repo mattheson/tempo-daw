@@ -1,12 +1,12 @@
-//! Instanced 2D SDF quad & directional-triangle [`GpuLayer`].
+//! Instanced 2D SDF quad & directional-triangle render layer (`shaders/quad.wgsl`).
 
-use std::any::Any;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::Color;
-use crate::scene::{ClipRect, GpuInitCx, GpuLayer};
+use crate::gpu::{GpuSlot, StorageBuffer, create_alpha_pipeline};
+use crate::scene::{ClipRect, GpuInitCx};
 
 const QUAD_SHADER_SRC: &str = include_str!("shaders/quad.wgsl");
 
@@ -90,27 +90,19 @@ impl QuadInstance {
 struct QuadGpu {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
-    instance_buf: wgpu::Buffer,
-    instance_cap: usize,
+    instances: StorageBuffer<QuadInstance>,
     bind_group: wgpu::BindGroup,
 }
 
-/// Self-contained vertex-pulled SDF quad [`GpuLayer`].
+/// Self-contained vertex-pulled SDF quad & directional-triangle render layer.
 pub struct QuadLayer {
     instances: Vec<QuadInstance>,
-    gpu: Option<QuadGpu>,
+    gpu: GpuSlot<QuadGpu>,
 }
 
 impl QuadLayer {
     /// Compile `shaders/quad.wgsl` and allocate an initial GPU storage buffer.
     pub fn new(cx: &GpuInitCx<'_>) -> Self {
-        let shader = cx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("quad_shader"),
-                source: wgpu::ShaderSource::Wgsl(QUAD_SHADER_SRC.into()),
-            });
-
         let bgl = cx
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -127,54 +119,16 @@ impl QuadLayer {
                 }],
             });
 
-        let layout = cx
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("quad_pipeline_layout"),
-                bind_group_layouts: &[Some(cx.frame_bgl), Some(&bgl)],
-                immediate_size: 0,
-            });
-
-        let pipeline = cx
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("quad_pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    // Vertex positions are pulled from the storage buffer using `vertex_index` + `instance_index`.
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: cx.surface_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-
-        let instance_cap = 64;
-        let instance_buf = create_instance_buffer(cx.device, instance_cap);
-        let bind_group = create_bind_group(cx.device, &bgl, &instance_buf);
+        let pipeline = create_alpha_pipeline(cx, "quad_pipeline", QUAD_SHADER_SRC, &bgl);
+        let instances = StorageBuffer::new(cx.device, "quad_instances", 64);
+        let bind_group = create_bind_group(cx.device, &bgl, instances.buffer());
 
         Self {
             instances: Vec::with_capacity(64),
-            gpu: Some(QuadGpu {
+            gpu: GpuSlot::new(QuadGpu {
                 pipeline,
                 bgl,
-                instance_buf,
-                instance_cap,
+                instances,
                 bind_group,
             }),
         }
@@ -185,12 +139,16 @@ impl QuadLayer {
     pub fn new_headless() -> Self {
         Self {
             instances: Vec::new(),
-            gpu: None,
+            gpu: GpuSlot::headless(),
         }
     }
 
-    /// Stage one [`QuadInstance`] for the current frame.
+    /// Stage one [`QuadInstance`] for the current frame, culling degenerate non-positive extents.
     pub fn push(&mut self, quad: QuadInstance) {
+        let [_, _, w, h] = quad.bounds;
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return;
+        }
         self.instances.push(quad);
     }
 
@@ -198,42 +156,26 @@ impl QuadLayer {
     pub fn instances(&self) -> &[QuadInstance] {
         &self.instances
     }
-}
 
-impl GpuLayer for QuadLayer {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.instances.clear();
     }
 
-    fn len(&self) -> u32 {
+    pub(crate) fn len(&self) -> u32 {
         self.instances.len() as u32
     }
 
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let Some(gpu) = &mut self.gpu else {
+    pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
-        if self.instances.is_empty() {
-            return;
+        if gpu.instances.upload(device, queue, &self.instances) {
+            gpu.bind_group = create_bind_group(device, &gpu.bgl, gpu.instances.buffer());
         }
-        if self.instances.len() > gpu.instance_cap {
-            gpu.instance_cap = self.instances.len().next_power_of_two();
-            gpu.instance_buf = create_instance_buffer(device, gpu.instance_cap);
-            gpu.bind_group = create_bind_group(device, &gpu.bgl, &gpu.instance_buf);
-        }
-        queue.write_buffer(&gpu.instance_buf, 0, bytemuck::cast_slice(&self.instances));
     }
 
-    fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<u32>) {
-        let Some(gpu) = &self.gpu else {
+    pub(crate) fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<u32>) {
+        let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
         if range.is_empty() {
@@ -243,15 +185,6 @@ impl GpuLayer for QuadLayer {
         pass.set_bind_group(1, &gpu.bind_group, &[]);
         pass.draw(0..6, range);
     }
-}
-
-fn create_instance_buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("quad_instances"),
-        size: (cap * std::mem::size_of::<QuadInstance>()) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
 }
 
 fn create_bind_group(
@@ -267,4 +200,25 @@ fn create_bind_group(
             resource: instance_buf.as_entire_binding(),
         }],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Srgb;
+
+    #[test]
+    fn quad_layer_culls_non_positive_and_non_finite_extents() {
+        let mut layer = QuadLayer::new_headless();
+        let white = Srgb::from_hex(0xFFFFFF).opaque();
+
+        layer.push(QuadInstance::triangle(0.0, 0.0, 0.0, 10.0, Direction::Right, white));
+        layer.push(QuadInstance::triangle(0.0, 0.0, 10.0, -2.0, Direction::Down, white));
+        layer.push(QuadInstance::rect(0.0, 0.0, f32::NAN, 10.0, white));
+        layer.push(QuadInstance::rect(0.0, 0.0, 10.0, f32::INFINITY, white));
+        assert!(layer.instances().is_empty());
+
+        layer.push(QuadInstance::triangle(0.0, 0.0, 10.0, 10.0, Direction::Right, white));
+        assert_eq!(layer.instances().len(), 1);
+    }
 }

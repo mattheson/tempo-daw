@@ -6,10 +6,11 @@
 use crate::platform::{
     CursorHint, EventOutcome, Key, MouseButton, PlatformEvent, TitlebarHit,
 };
-use crate::quad::{Direction, QuadLayer};
-use crate::scene::{GpuInitCx, Scene};
+use crate::quad::Direction;
+use crate::scene::Scene;
+use crate::text::FontFace;
 use crate::theme::Theme;
-use crate::ui::{Align, ElementId, InteractionState, Rect, Ui, UiTree, div};
+use crate::ui::{Align, ElementId, InteractionState, Rect, Ui, UiTree, div, text, text_style};
 
 const TITLEBAR_HEIGHT: f32 = 44.0;
 #[cfg(target_os = "macos")]
@@ -55,11 +56,6 @@ impl App {
             interaction: InteractionState::default(),
         }
     }
-    /// Register all [`GpuLayer`](crate::scene::GpuLayer)s needed by the UI.
-    pub fn init_gpu(&mut self, gpu: &GpuInitCx<'_>, scene: &mut Scene) {
-        scene.register(QuadLayer::new(gpu));
-    }
-
     /// Handle one platform input or focus event.
     pub fn on_event(&mut self, event: PlatformEvent) -> EventOutcome {
         match event {
@@ -261,6 +257,37 @@ fn build_ui(ui: &mut Ui<'_, AppState>, state: &AppState, scale: f32) {
                         });
                     },
                 );
+                ui.leaf(div().w(10.0));
+                ui.div(
+                    div()
+                        .row()
+                        .h(22.0)
+                        .align_items(Align::Center)
+                        .p_xy(8.0, 0.0)
+                        .gap(6.0)
+                        .rounded(5.0)
+                        .bg(Theme::WELL.opaque())
+                        .border(1.0, Theme::line2()),
+                    |ui| {
+                        ui.text(
+                            text(if playing { "PLAYING" } else { "STOPPED" })
+                                .mono_medium()
+                                .size(11.0)
+                                .color(if playing {
+                                    Theme::ACCENT.opaque()
+                                } else {
+                                    Theme::TEXT_SECONDARY.opaque()
+                                }),
+                        );
+                        ui.text_fmt(
+                            format_args!("x={:.0}", state.scroll_x),
+                            text_style()
+                                .mono()
+                                .size(11.0)
+                                .color(Theme::TEXT_TERTIARY.opaque()),
+                        );
+                    },
+                );
             },
         );
 
@@ -325,6 +352,22 @@ fn build_ui(ui: &mut Ui<'_, AppState>, state: &AppState, scale: f32) {
                         22.0,
                         Direction::Right,
                         icon_color,
+                    );
+                    cx.text(
+                        card.x + 58.0,
+                        card.y + 30.0,
+                        "Tempo",
+                        15.0,
+                        FontFace::UiMedium,
+                        Theme::TEXT_PRIMARY.opaque(),
+                    );
+                    cx.text(
+                        card.x + 58.0,
+                        card.y + 52.0,
+                        "Click or press Space",
+                        12.0,
+                        FontFace::UiRegular,
+                        Theme::TEXT_SECONDARY.opaque(),
                     );
                 },
             );

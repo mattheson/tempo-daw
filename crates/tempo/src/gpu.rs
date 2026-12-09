@@ -1,9 +1,9 @@
 //! Cross-platform `wgpu` surface, uniform management, and [`Scene`] frame execution.
 //!
 //! # Responsibilities & Boundaries
-//! Owns the `wgpu` surface, device, queue, shared [`FrameUniforms`] buffer, and [`Scene`].
-//! Deliberately knows nothing about concrete shader pipelines (quads, text, waveforms) — those
-//! register into [`Scene`] as [`GpuLayer`](crate::scene::GpuLayer)s via [`GpuState::init_layers`].
+//! Owns the `wgpu` surface, device, queue, shared [`FrameUniforms`] buffer (`@group(0)`), and
+//! [`Scene`]. Provides [`GpuSlot`], [`StorageBuffer`], and [`create_alpha_pipeline`] helpers for
+//! render layers without depending on UI or application state.
 //!
 //! # Thread Contract
 //! **Main thread only.** Surface creation, configuration, acquisition, and presentation must run
@@ -11,6 +11,7 @@
 
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
+use std::marker::PhantomData;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -34,19 +35,21 @@ pub enum RenderOutcome {
     Presented,
     /// Swapchain had no drawable because the window is occluded (pause redraws until visible).
     Occluded,
-    /// Surface timed out or was reconfigured after going outdated/lost; schedule another redraw.
+    /// Surface timed out or went outdated and was scheduled for reconfiguration; retry redraw.
     Retry,
+    /// Surface or device was lost; the platform host must recreate [`GpuState`] from the native layer.
+    Lost,
 }
 
 /// Live `wgpu` renderer targeting a native platform surface and executing a [`Scene`].
 pub struct GpuState {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    needs_configure: bool,
     scale_factor: f32,
     device: wgpu::Device,
     queue: wgpu::Queue,
     uniform_buf: wgpu::Buffer,
-    frame_bgl: wgpu::BindGroupLayout,
     frame_bg: wgpu::BindGroup,
     clear_color: wgpu::Color,
     scene: Scene,
@@ -112,11 +115,12 @@ impl GpuState {
             .find(wgpu::TextureFormat::is_srgb)
             .expect("surface supports an sRGB format");
 
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: width.max(1),
-            height: height.max(1),
+            width: width.clamp(1, max_dim),
+            height: height.clamp(1, max_dim),
             present_mode: wgpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 2,
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
@@ -155,28 +159,27 @@ impl GpuState {
             }],
         });
 
+        let scene = {
+            let cx = GpuInitCx {
+                device: &device,
+                surface_format: config.format,
+                frame_bgl: &frame_bgl,
+            };
+            Scene::new(&cx)
+        };
+
         Self {
             surface,
             config,
+            needs_configure: false,
             scale_factor: scale_factor.max(1.0),
             device,
             queue,
             uniform_buf,
-            frame_bgl,
             frame_bg,
             clear_color: clear_color.into(),
-            scene: Scene::default(),
+            scene,
         }
-    }
-
-    /// Register [`GpuLayer`](crate::scene::GpuLayer)s onto this renderer's [`Scene`].
-    pub fn init_layers(&mut self, init: impl FnOnce(&GpuInitCx<'_>, &mut Scene)) {
-        let cx = GpuInitCx {
-            device: &self.device,
-            surface_format: self.config.format,
-            frame_bgl: &self.frame_bgl,
-        };
-        init(&cx, &mut self.scene);
     }
 
     /// Acquire the next swapchain texture, let `draw` populate [`Scene`], upload all layers,
@@ -185,12 +188,20 @@ impl GpuState {
         &mut self,
         draw: impl FnOnce((f32, f32), f32, &mut Scene),
     ) -> RenderOutcome {
+        if self.needs_configure {
+            self.surface.configure(&self.device, &self.config);
+            self.needs_configure = false;
+        }
+
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.needs_configure = true;
                 return RenderOutcome::Retry;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                return RenderOutcome::Lost;
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
                 return RenderOutcome::Occluded;
@@ -247,10 +258,12 @@ impl GpuState {
         RenderOutcome::Presented
     }
 
-    /// Update physical pixel dimensions and HiDPI `scale_factor`, reconfiguring the surface if changed.
+    /// Record updated physical pixel dimensions (clamped to device limits) and HiDPI
+    /// `scale_factor`, deferring `Surface::configure` until the next [`GpuState::render_frame`].
     pub fn resize(&mut self, width: u32, height: u32, scale_factor: f32) -> bool {
-        let width = width.max(1);
-        let height = height.max(1);
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        let width = width.clamp(1, max_dim);
+        let height = height.clamp(1, max_dim);
         let scale_factor = scale_factor.max(1.0);
 
         if width == self.config.width
@@ -263,9 +276,162 @@ impl GpuState {
         self.config.width = width;
         self.config.height = height;
         self.scale_factor = scale_factor;
-
-        self.surface.configure(&self.device, &self.config);
+        self.needs_configure = true;
 
         true
     }
+}
+
+/// Holds live GPU resources unconditionally in normal builds and as `Option<T>` only under
+/// `#[cfg(test)]` so headless unit tests can instantiate render layers without a `wgpu::Device`.
+pub struct GpuSlot<T> {
+    #[cfg(not(test))]
+    inner: T,
+    #[cfg(test)]
+    inner: Option<T>,
+}
+
+impl<T> GpuSlot<T> {
+    pub fn new(inner: T) -> Self {
+        Self {
+            #[cfg(not(test))]
+            inner,
+            #[cfg(test)]
+            inner: Some(inner),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn headless() -> Self {
+        Self { inner: None }
+    }
+
+    #[inline]
+    pub fn as_ref(&self) -> Option<&T> {
+        #[cfg(not(test))]
+        {
+            Some(&self.inner)
+        }
+        #[cfg(test)]
+        {
+            self.inner.as_ref()
+        }
+    }
+
+    #[inline]
+    pub fn as_mut(&mut self) -> Option<&mut T> {
+        #[cfg(not(test))]
+        {
+            Some(&mut self.inner)
+        }
+        #[cfg(test)]
+        {
+            self.inner.as_mut()
+        }
+    }
+}
+
+/// Growable GPU read-only storage buffer for vertex-pulled instanced render layers.
+pub struct StorageBuffer<T: Pod> {
+    label: &'static str,
+    buffer: wgpu::Buffer,
+    cap: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T: Pod> StorageBuffer<T> {
+    /// Allocate an initial storage buffer with capacity for `initial_cap` elements (clamped `>= 1`).
+    pub fn new(device: &wgpu::Device, label: &'static str, initial_cap: usize) -> Self {
+        let cap = initial_cap.max(1);
+        let buffer = create_storage_buffer::<T>(device, label, cap);
+        Self {
+            label,
+            buffer,
+            cap,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    /// Upload `data` to the GPU, growing capacity to the next power of two if needed.
+    ///
+    /// Returns `true` if the underlying [`wgpu::Buffer`] was reallocated so callers know to rebuild
+    /// any `@group(1)` bind group referencing it.
+    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[T]) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let mut reallocated = false;
+        if data.len() > self.cap {
+            self.cap = data.len().next_power_of_two();
+            self.buffer = create_storage_buffer::<T>(device, self.label, self.cap);
+            reallocated = true;
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(data));
+        reallocated
+    }
+}
+
+fn create_storage_buffer<T: Pod>(device: &wgpu::Device, label: &str, cap: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (cap * std::mem::size_of::<T>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Build a vertex-pulled alpha-blended 2D render pipeline using `@group(0)` frame uniforms and
+/// `@group(1)` `layer_bgl`, with entry points `vs_main` and `fs_main`.
+pub fn create_alpha_pipeline(
+    cx: &GpuInitCx<'_>,
+    label: &str,
+    wgsl_src: &str,
+    layer_bgl: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = cx
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
+        });
+
+    let layout = cx
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(cx.frame_bgl), Some(layer_bgl)],
+            immediate_size: 0,
+        });
+
+    cx.device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                // Vertex positions are pulled from `@group(1)` storage buffers via `vertex_index` + `instance_index`.
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: cx.surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
 }

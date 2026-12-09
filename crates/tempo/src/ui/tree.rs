@@ -5,11 +5,14 @@
 //! (`first_child` / `last_child` / `next_sibling`). Calling `nodes.clear()` at frame start drops
 //! closures cleanly while keeping the backing heap capacity warm across frames.
 
+use std::fmt::{self, Write as _};
 use std::hash::Hash;
+use std::ops::Range;
 
-use crate::color::Color;
+use crate::color::{Color, Srgb};
 use crate::platform::CursorHint;
 use crate::scene::Scene;
+use crate::text::FontFace;
 use crate::ui::interaction::{
     ClipStack, ElementHandlers, ElementId, InteractionState, PaintCx, PinchEvent, PointerEvent,
     PrepaintCx, ScrollEvent,
@@ -268,11 +271,124 @@ impl<S> Div<S, ElementId> {
     }
 }
 
+/// Visual styling for a single-line text node.
+#[derive(Clone, Copy, Debug)]
+pub struct TextStyle {
+    pub font_size: f32,
+    pub face: FontFace,
+    pub color: Color,
+    pub ellipsis: bool,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font_size: 12.0,
+            face: FontFace::UiRegular,
+            color: Srgb::from_hex(0xECEDEF).opaque(),
+            ellipsis: false,
+        }
+    }
+}
+
+/// Start a default [`TextStyle`] (`12.0` pt [`FontFace::UiRegular`]).
+#[allow(dead_code)]
+pub fn text_style() -> TextStyle {
+    TextStyle::default()
+}
+
+#[allow(dead_code)]
+impl TextStyle {
+    pub fn size(mut self, pt: f32) -> Self {
+        self.font_size = pt;
+        self
+    }
+
+    pub fn medium(mut self) -> Self {
+        self.face = FontFace::UiMedium;
+        self
+    }
+
+    pub fn mono(mut self) -> Self {
+        self.face = FontFace::MonoRegular;
+        self
+    }
+
+    pub fn mono_medium(mut self) -> Self {
+        self.face = FontFace::MonoMedium;
+        self
+    }
+
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Allow shrinking (`shrink = 1.0`) below intrinsic width and truncate overflow with `'…'`.
+    pub fn ellipsis(mut self) -> Self {
+        self.ellipsis = true;
+        self
+    }
+}
+
+/// Stack-allocated single-line text builder (copied into [`UiTree`]'s text arena on push).
+pub struct Text<'a> {
+    content: &'a str,
+    style: TextStyle,
+}
+
+/// Start a single-line [`Text`] builder defaulting to `12.0` pt [`FontFace::UiRegular`].
+#[allow(dead_code)]
+pub fn text(content: &str) -> Text<'_> {
+    Text {
+        content,
+        style: TextStyle::default(),
+    }
+}
+
+#[allow(dead_code)]
+impl Text<'_> {
+    pub fn size(mut self, pt: f32) -> Self {
+        self.style = self.style.size(pt);
+        self
+    }
+
+    pub fn medium(mut self) -> Self {
+        self.style = self.style.medium();
+        self
+    }
+
+    pub fn mono(mut self) -> Self {
+        self.style = self.style.mono();
+        self
+    }
+
+    pub fn mono_medium(mut self) -> Self {
+        self.style = self.style.mono_medium();
+        self
+    }
+
+    pub fn color(mut self, color: Color) -> Self {
+        self.style = self.style.color(color);
+        self
+    }
+
+    /// Allow shrinking (`shrink = 1.0`) below intrinsic width and truncate overflow with `'…'`.
+    pub fn ellipsis(mut self) -> Self {
+        self.style = self.style.ellipsis();
+        self
+    }
+}
+
 type CanvasPrepaint<S> = Box<dyn FnMut(&S, Rect, &mut PrepaintCx<'_, S>)>;
-type CanvasPaint<S> = Box<dyn FnMut(&S, Rect, &mut PaintCx<'_>)>;
+type CanvasPaint<S> = Box<dyn Fn(&S, Rect, &mut PaintCx<'_>)>;
 
 enum NodeKind<S> {
     Div(Div<S, Option<ElementId>>),
+    Text {
+        range: Range<usize>,
+        style: TextStyle,
+    },
     Canvas {
         style: LayoutStyle,
         prepaint: Option<CanvasPrepaint<S>>,
@@ -293,14 +409,21 @@ impl<S> Node<S> {
     fn style(&self) -> LayoutStyle {
         match &self.kind {
             NodeKind::Div(d) => d.style,
+            NodeKind::Text { style, .. } => LayoutStyle {
+                width: Size::Auto,
+                height: Size::Auto,
+                shrink: if style.ellipsis { 1.0 } else { 0.0 },
+                ..Default::default()
+            },
             NodeKind::Canvas { style, .. } => *style,
         }
     }
 }
 
-/// Persistent flat arena holding one frame's UI tree plus reusable layout/paint scratch buffers.
+/// Persistent flat arena holding one frame's UI tree plus reusable text/layout/paint scratch buffers.
 pub struct UiTree<S> {
     nodes: Vec<Node<S>>,
+    text_buf: String,
     // Reusable scratch vectors for `arrange_children` (avoiding per-container Vec allocations).
     child_ids: Vec<usize>,
     child_styles: Vec<LayoutStyle>,
@@ -313,6 +436,7 @@ impl<S> Default for UiTree<S> {
     fn default() -> Self {
         Self {
             nodes: Vec::with_capacity(64),
+            text_buf: String::with_capacity(512),
             child_ids: Vec::with_capacity(16),
             child_styles: Vec::with_capacity(16),
             child_measured: Vec::with_capacity(16),
@@ -335,9 +459,11 @@ impl<S> UiTree<S> {
         build: impl FnOnce(&mut Ui<'_, S>),
     ) {
         self.nodes.clear();
+        self.text_buf.clear();
         let root = {
             let mut ui = Ui {
                 nodes: &mut self.nodes,
+                text_buf: &mut self.text_buf,
                 parent: None,
             };
             build(&mut ui);
@@ -355,7 +481,7 @@ impl<S> UiTree<S> {
         };
 
         // 1. Layout: bottom-up intrinsic measure, then top-down bounds assignment.
-        self.measure_node(root);
+        self.measure_node(root, scale_factor, scene);
         let window_rect = Rect::new(0.0, 0.0, viewport_size.0, viewport_size.1);
         self.arrange_node(root, window_rect);
 
@@ -372,10 +498,21 @@ impl<S> UiTree<S> {
             interaction.active,
             scale_factor,
         );
-        Self::paint_node(&mut self.nodes, root, state, &mut paint_cx);
+        Self::paint_node(&self.nodes, &self.text_buf, root, state, &mut paint_cx);
     }
 
-    fn measure_node(&mut self, idx: usize) -> (f32, f32) {
+    fn measure_node(&mut self, idx: usize, scale: f32, scene: &Scene) -> (f32, f32) {
+        if let NodeKind::Text { range, style } = &self.nodes[idx].kind {
+            let measured = scene.text().measure_text(
+                &self.text_buf[range.clone()],
+                style.font_size,
+                style.face,
+                scale,
+            );
+            self.nodes[idx].measured = measured;
+            return measured;
+        }
+
         let style = self.nodes[idx].style();
         let mut main_sum = 0.0f32;
         let mut cross_max = 0.0f32;
@@ -384,7 +521,7 @@ impl<S> UiTree<S> {
         let mut child = self.nodes[idx].first_child;
         while let Some(c) = child {
             let next = self.nodes[c].next_sibling;
-            let (cw, ch) = self.measure_node(c);
+            let (cw, ch) = self.measure_node(c, scale, scene);
             match style.axis {
                 Axis::Row => {
                     main_sum += cw;
@@ -474,6 +611,7 @@ impl<S> UiTree<S> {
                     }
                 }
             }
+            NodeKind::Text { .. } => {}
             NodeKind::Canvas { prepaint, .. } => {
                 if let Some(cb) = prepaint.as_mut() {
                     cb(state, bounds, cx);
@@ -495,12 +633,18 @@ impl<S> UiTree<S> {
         }
     }
 
-    fn paint_node(nodes: &mut [Node<S>], idx: usize, state: &S, cx: &mut PaintCx<'_>) {
+    fn paint_node(
+        nodes: &[Node<S>],
+        text_buf: &str,
+        idx: usize,
+        state: &S,
+        cx: &mut PaintCx<'_>,
+    ) {
         let bounds = nodes[idx].bounds;
         let first_child = nodes[idx].first_child;
         let mut clip_children = false;
 
-        match &mut nodes[idx].kind {
+        match &nodes[idx].kind {
             NodeKind::Div(d) => {
                 clip_children = d.clip_children;
                 let fill = match d.id {
@@ -521,6 +665,22 @@ impl<S> UiTree<S> {
                     );
                 }
             }
+            NodeKind::Text { range, style } => {
+                let s = &text_buf[range.clone()];
+                if style.ellipsis {
+                    cx.text_ellipsis(
+                        bounds.x,
+                        bounds.y,
+                        bounds.w,
+                        s,
+                        style.font_size,
+                        style.face,
+                        style.color,
+                    );
+                } else {
+                    cx.text(bounds.x, bounds.y, s, style.font_size, style.face, style.color);
+                }
+            }
             NodeKind::Canvas { paint, .. } => {
                 paint(state, bounds, cx);
             }
@@ -532,7 +692,7 @@ impl<S> UiTree<S> {
         let mut child = first_child;
         while let Some(c) = child {
             let next = nodes[c].next_sibling;
-            Self::paint_node(nodes, c, state, cx);
+            Self::paint_node(nodes, text_buf, c, state, cx);
             child = next;
         }
         if clip_children {
@@ -544,6 +704,7 @@ impl<S> UiTree<S> {
 /// Scoped frame builder writing nodes directly into [`UiTree`]'s flat `Vec<Node<S>>`.
 pub struct Ui<'a, S> {
     nodes: &'a mut Vec<Node<S>>,
+    text_buf: &'a mut String,
     parent: Option<usize>,
 }
 
@@ -588,11 +749,33 @@ impl<S> Ui<'_, S> {
         self.push_node(NodeKind::Div(config.into_stored()));
     }
 
+    /// Add a single-line [`Text`] leaf copied into [`UiTree`]'s reusable text arena.
+    pub fn text(&mut self, config: Text<'_>) {
+        let start = self.text_buf.len();
+        self.text_buf.push_str(config.content);
+        let end = self.text_buf.len();
+        self.push_node(NodeKind::Text {
+            range: start..end,
+            style: config.style,
+        });
+    }
+
+    /// Format a single-line text leaf directly into [`UiTree`]'s text arena with zero allocations.
+    pub fn text_fmt(&mut self, args: fmt::Arguments<'_>, style: TextStyle) {
+        let start = self.text_buf.len();
+        let _ = self.text_buf.write_fmt(args);
+        let end = self.text_buf.len();
+        self.push_node(NodeKind::Text {
+            range: start..end,
+            style,
+        });
+    }
+
     /// Add a fill-sized procedural canvas with both `prepaint` and `paint` callbacks.
     pub fn canvas(
         &mut self,
         prepaint: impl FnMut(&S, Rect, &mut PrepaintCx<'_, S>) + 'static,
-        paint: impl FnMut(&S, Rect, &mut PaintCx<'_>) + 'static,
+        paint: impl Fn(&S, Rect, &mut PaintCx<'_>) + 'static,
     ) {
         self.push_node(NodeKind::Canvas {
             style: LayoutStyle {
@@ -606,7 +789,7 @@ impl<S> Ui<'_, S> {
     }
 
     /// Add a fill-sized paint-only procedural canvas (no hitboxes or handlers).
-    pub fn paint_canvas(&mut self, paint: impl FnMut(&S, Rect, &mut PaintCx<'_>) + 'static) {
+    pub fn paint_canvas(&mut self, paint: impl Fn(&S, Rect, &mut PaintCx<'_>) + 'static) {
         self.push_node(NodeKind::Canvas {
             style: LayoutStyle {
                 width: Size::FILL,
@@ -624,14 +807,12 @@ mod tests {
     use super::*;
     use crate::color::Srgb;
     use crate::platform::Modifiers;
-    use crate::quad::QuadLayer;
 
     #[test]
     fn ui_tree_layouts_clips_dispatches_clicks_and_reuses_capacity() {
         let mut tree = UiTree::<i32>::default();
         let mut inter = InteractionState::<i32>::default();
-        let mut scene = Scene::default();
-        scene.register(QuadLayer::new_headless());
+        let mut scene = Scene::new_headless();
         let mut clicks = 0i32;
 
         let build = |ui: &mut Ui<'_, i32>| {
@@ -647,7 +828,7 @@ mod tests {
         };
 
         tree.render(&clicks, (200.0, 40.0), 2.0, &mut inter, &mut scene, build);
-        let quads = scene.layer::<QuadLayer>().instances();
+        let quads = scene.quads().instances();
         assert_eq!(quads.len(), 1);
         assert_eq!(quads[0].bounds, [10.0, 5.0, 60.0, 30.0]);
         assert_eq!(quads[0].clip_rect, [0.0, 0.0, 200.0, 40.0]);
@@ -661,7 +842,38 @@ mod tests {
         scene.clear();
         tree.render(&clicks, (200.0, 40.0), 2.0, &mut inter, &mut scene, build);
         assert_eq!(tree.nodes.capacity(), cap_after_first);
-        assert_eq!(scene.layer::<QuadLayer>().instances().len(), 1);
+        assert_eq!(scene.quads().instances().len(), 1);
+    }
+
+    #[test]
+    fn ui_tree_text_arena_measures_truncates_and_reuses_capacity() {
+        let mut tree = UiTree::<f32>::default();
+        let mut inter = InteractionState::<f32>::default();
+        let mut scene = Scene::new_headless();
+
+        let build = |ui: &mut Ui<'_, f32>, bpm: f32| {
+            ui.div(div().row().size(120.0, 28.0).gap(6.0), |ui| {
+                ui.text(text("BPM").medium().size(11.0));
+                ui.text_fmt(
+                    format_args!("{bpm:.1}"),
+                    text_style().mono_medium().size(12.0),
+                );
+                ui.text(text("VeryLongClipTitleThatShouldTruncate").ellipsis());
+            });
+        };
+
+        tree.render(&120.0, (120.0, 28.0), 2.0, &mut inter, &mut scene, |ui| {
+            build(ui, 120.0)
+        });
+        let text_cap = tree.text_buf.capacity();
+        assert!(!scene.text().instances().is_empty());
+
+        scene.clear();
+        tree.render(&128.5, (120.0, 28.0), 2.0, &mut inter, &mut scene, |ui| {
+            build(ui, 128.5)
+        });
+        assert_eq!(tree.text_buf.capacity(), text_cap);
+        assert!(!scene.text().instances().is_empty());
     }
 
     #[test]
@@ -669,8 +881,7 @@ mod tests {
     fn ui_tree_rejects_multiple_root_nodes() {
         let mut tree = UiTree::<()>::default();
         let mut inter = InteractionState::<()>::default();
-        let mut scene = Scene::default();
-        scene.register(QuadLayer::new_headless());
+        let mut scene = Scene::new_headless();
         tree.render(&(), (100.0, 100.0), 1.0, &mut inter, &mut scene, |ui| {
             ui.leaf(div());
             ui.leaf(div());

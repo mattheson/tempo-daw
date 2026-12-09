@@ -1,10 +1,9 @@
-//! Painter's-order multi-shader [`Scene`] and [`GpuLayer`] plugin trait.
+//! Painter's-order multi-shader [`Scene`] and shared [`ClipRect`] / [`GpuInitCx`] types.
 //!
 //! # Responsibilities & Boundaries
-//! Decouples UI painting ([`crate::ui::PaintCx`]) and [`crate::gpu::GpuState`] from concrete
-//! shader pipelines. Each visual primitive (quads, text, waveforms, scopes) implements
-//! [`GpuLayer`] in its own module, registers once during GPU startup via [`GpuInitCx`], and
-//! records batched draw runs into [`Scene`] in exact painter's order.
+//! Owns Tempo's concrete GPU render layers ([`QuadLayer`], [`TextLayer`]) and coalesced
+//! painter's-order [`DrawRun`]s for one frame. Uses static dispatch (`LayerId` enum) rather than
+//! `dyn Any` downcasting or runtime registration.
 //!
 //! # Thread Contract
 //! **Main thread only.**
@@ -12,14 +11,16 @@
 //! # Frame Pipeline
 //! ```text
 //! Scene::clear()
-//!   ─▶ UI / canvas callbacks push via Scene::draw_on::<L>(...)
-//!        └─ records & coalesces DrawRun { layer_idx, range }
+//!   ─▶ UI / canvas paint pushes via Scene::draw_quads / Scene::draw_text
+//!        └─ records & coalesces DrawRun { layer: LayerId, range }
 //!   ─▶ Scene::upload_all(&device, &queue)
 //!   ─▶ Scene::replay(&mut render_pass)  ──► exact painter's-order draw calls
 //! ```
 
-use std::any::{Any, TypeId, type_name};
 use std::ops::Range;
+
+use crate::quad::QuadLayer;
+use crate::text::TextLayer;
 
 /// Axis-aligned clip rectangle in logical points (`[min_x, max_x) x [min_y, max_y)`, top-left origin).
 #[derive(Clone, Copy, Debug)]
@@ -54,7 +55,7 @@ impl ClipRect {
     }
 }
 
-/// GPU resources provided when registering [`GpuLayer`]s at startup.
+/// GPU resources provided when initializing render layers at startup.
 pub struct GpuInitCx<'a> {
     pub device: &'a wgpu::Device,
     pub surface_format: wgpu::TextureFormat,
@@ -64,229 +65,154 @@ pub struct GpuInitCx<'a> {
     pub frame_bgl: &'a wgpu::BindGroupLayout,
 }
 
-/// Self-contained GPU primitive owning its WGSL pipeline, per-frame CPU batch, and GPU buffers.
-pub trait GpuLayer: Any {
-    fn as_any(&self) -> &dyn Any;
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-
-    /// Clear per-frame CPU instance staging before a new frame is recorded.
-    fn clear(&mut self);
-
-    /// Number of instances currently staged for this frame.
-    fn len(&self) -> u32;
-
-    /// Stream staged CPU instances (and any dirty caches like glyph atlases) to the GPU.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue);
-
-    /// Emit draw call(s) for staged instances `range` inside the active render pass.
-    ///
-    /// `@group(0)` is already bound to the frame uniforms; layers bind their own resources at `@group(1)`.
-    fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<u32>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayerId {
+    Quad,
+    Text,
 }
 
-struct LayerEntry {
-    type_id: TypeId,
-    layer: Box<dyn GpuLayer>,
-}
-
-/// Contiguous slice of instances within one registered [`GpuLayer`] to draw in painter's order.
+/// Contiguous slice of instances within one render layer to draw in painter's order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DrawRun {
-    layer_idx: usize,
+    layer: LayerId,
     range: Range<u32>,
 }
 
-/// Ordered collection of registered [`GpuLayer`]s and painter's-order draw runs for one frame.
-#[derive(Default)]
+/// Concrete collection of render layers and coalesced painter's-order draw runs for one frame.
 pub struct Scene {
-    layers: Vec<LayerEntry>,
+    quads: QuadLayer,
+    text: TextLayer,
     runs: Vec<DrawRun>,
 }
 
 impl Scene {
-    /// Register a concrete [`GpuLayer`] once (panics if the same layer type is already registered).
-    pub fn register<L: GpuLayer>(&mut self, layer: L) {
-        let type_id = TypeId::of::<L>();
-        assert!(
-            !self.layers.iter().any(|e| e.type_id == type_id),
-            "duplicate GpuLayer registration: {}",
-            type_name::<L>(),
-        );
-        self.layers.push(LayerEntry {
-            type_id,
-            layer: Box::new(layer),
-        });
-    }
-
-    /// Clear all recorded draw runs and every registered layer's per-frame staging buffer.
-    pub fn clear(&mut self) {
-        self.runs.clear();
-        for entry in &mut self.layers {
-            entry.layer.clear();
+    /// Initialize all GPU render layers against `cx`.
+    pub fn new(cx: &GpuInitCx<'_>) -> Self {
+        Self {
+            quads: QuadLayer::new(cx),
+            text: TextLayer::new(cx),
+            runs: Vec::with_capacity(32),
         }
     }
 
-    /// Borrow a registered [`GpuLayer`] immutably (panics if unregistered).
-    #[allow(dead_code)]
-    pub fn layer<L: GpuLayer>(&self) -> &L {
-        let idx = self.layer_index::<L>();
-        self.layers[idx]
-            .layer
-            .as_any()
-            .downcast_ref::<L>()
-            .expect("TypeId matched GpuLayer downcast")
+    /// Construct a CPU-only [`Scene`] without GPU resources for headless unit tests.
+    #[cfg(test)]
+    pub fn new_headless() -> Self {
+        Self {
+            quads: QuadLayer::new_headless(),
+            text: TextLayer::new_headless(),
+            runs: Vec::with_capacity(32),
+        }
     }
 
-    /// Borrow a registered [`GpuLayer`] mutably without recording a draw run (e.g. for text
-    /// measurement or cache maintenance). Panics if unregistered.
-    #[allow(dead_code)]
-    pub fn layer_mut<L: GpuLayer>(&mut self) -> &mut L {
-        let idx = self.layer_index::<L>();
-        self.layers[idx]
-            .layer
-            .as_any_mut()
-            .downcast_mut::<L>()
-            .expect("TypeId matched GpuLayer downcast")
+    /// Clear all recorded draw runs and every layer's per-frame staging buffer.
+    pub fn clear(&mut self) {
+        self.runs.clear();
+        self.quads.clear();
+        self.text.clear();
     }
 
-    /// Append one or more instances to layer `L` and record/coalesce a painter's-order draw run.
-    ///
-    /// Panics if `L` was not registered via [`Scene::register`] or if `f` shrinks `L`'s batch.
-    pub fn draw_on<L: GpuLayer>(&mut self, f: impl FnOnce(&mut L)) {
-        let layer_idx = self.layer_index::<L>();
-        let layer = self.layers[layer_idx]
-            .layer
-            .as_any_mut()
-            .downcast_mut::<L>()
-            .expect("TypeId matched GpuLayer downcast");
+    #[cfg(test)]
+    pub fn quads(&self) -> &QuadLayer {
+        &self.quads
+    }
 
-        let start = layer.len();
-        f(layer);
-        let end = layer.len();
+    /// Borrow [`TextLayer`] immutably (for text measurement and ellipsis fitting).
+    pub fn text(&self) -> &TextLayer {
+        &self.text
+    }
+
+    /// Stage one or more quad/triangle instances and record/coalesce a painter's-order run.
+    pub fn draw_quads(&mut self, f: impl FnOnce(&mut QuadLayer)) {
+        let start = self.quads.len();
+        f(&mut self.quads);
+        let end = self.quads.len();
+        self.record_run(LayerId::Quad, start, end);
+    }
+
+    /// Stage one or more text glyph instances and record/coalesce a painter's-order run.
+    pub fn draw_text(&mut self, f: impl FnOnce(&mut TextLayer)) {
+        let start = self.text.len();
+        f(&mut self.text);
+        let end = self.text.len();
+        self.record_run(LayerId::Text, start, end);
+    }
+
+    fn record_run(&mut self, layer: LayerId, start: u32, end: u32) {
         assert!(
             end >= start,
-            "GpuLayer::draw_on callback shrunk batch ({} -> {}) for {}",
-            start,
-            end,
-            type_name::<L>(),
+            "Scene layer callback shrunk batch ({start} -> {end}) for {layer:?}",
         );
         if end == start {
             return;
         }
-
         if let Some(last) = self.runs.last_mut() {
-            if last.layer_idx == layer_idx && last.range.end == start {
+            if last.layer == layer && last.range.end == start {
                 last.range.end = end;
                 return;
             }
         }
         self.runs.push(DrawRun {
-            layer_idx,
+            layer,
             range: start..end,
         });
     }
 
-    /// Upload staged data for every registered layer with non-empty instances (or dirty caches).
+    /// Upload staged data and dirty caches for every render layer.
     pub(crate) fn upload_all(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        for entry in &mut self.layers {
-            entry.layer.upload(device, queue);
-        }
+        self.quads.upload(device, queue);
+        self.text.upload(device, queue);
     }
 
     /// Replay all recorded draw runs into `pass` in exact painter's order.
     pub(crate) fn replay(&self, pass: &mut wgpu::RenderPass<'_>) {
         for run in &self.runs {
-            self.layers[run.layer_idx]
-                .layer
-                .draw_range(pass, run.range.clone());
+            match run.layer {
+                LayerId::Quad => self.quads.draw_range(pass, run.range.clone()),
+                LayerId::Text => self.text.draw_range(pass, run.range.clone()),
+            }
         }
-    }
-
-    fn layer_index<L: GpuLayer>(&self) -> usize {
-        let target = TypeId::of::<L>();
-        self.layers
-            .iter()
-            .position(|e| e.type_id == target)
-            .unwrap_or_else(|| panic!("unregistered GpuLayer: {}", type_name::<L>()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[derive(Default)]
-    struct LayerA(Vec<u32>);
-    #[derive(Default)]
-    struct LayerB(Vec<u32>);
-
-    macro_rules! impl_mock_layer {
-        ($ty:ty) => {
-            impl GpuLayer for $ty {
-                fn as_any(&self) -> &dyn Any {
-                    self
-                }
-                fn as_any_mut(&mut self) -> &mut dyn Any {
-                    self
-                }
-                fn clear(&mut self) {
-                    self.0.clear();
-                }
-                fn len(&self) -> u32 {
-                    self.0.len() as u32
-                }
-                fn upload(&mut self, _: &wgpu::Device, _: &wgpu::Queue) {}
-                fn draw_range(&self, _: &mut wgpu::RenderPass<'_>, _: Range<u32>) {}
-            }
-        };
-    }
-
-    impl_mock_layer!(LayerA);
-    impl_mock_layer!(LayerB);
+    use crate::color::Srgb;
+    use crate::quad::QuadInstance;
+    use crate::text::FontFace;
 
     #[test]
     fn scene_coalesces_adjacent_runs_and_preserves_interleaved_painters_order() {
-        let mut scene = Scene::default();
-        scene.register(LayerA::default());
-        scene.register(LayerB::default());
+        let mut scene = Scene::new_headless();
+        let white = Srgb::from_hex(0xFFFFFF).opaque();
+        let rect = QuadInstance::rect(0.0, 0.0, 20.0, 10.0, white);
 
-        // Consecutive draws to LayerA coalesce into 0..2; empty callback records no run.
-        scene.draw_on::<LayerA>(|a| a.0.push(1));
-        scene.draw_on::<LayerA>(|_| {});
-        scene.draw_on::<LayerA>(|a| a.0.push(2));
-        // Interleaved LayerB starts a new run; returning to LayerA starts a third run.
-        scene.draw_on::<LayerB>(|b| b.0.extend([10, 20, 30]));
-        scene.draw_on::<LayerA>(|a| a.0.push(3));
+        // Consecutive quad draws coalesce into 0..2; empty callback records no run.
+        scene.draw_quads(|q| q.push(rect));
+        scene.draw_quads(|_| {});
+        scene.draw_quads(|q| q.push(rect));
+        // Interleaved text starts a new run; returning to quads starts a third run.
+        scene.draw_text(|t| {
+            t.push_text(0.0, 0.0, "Hi", 12.0, FontFace::UiRegular, 2.0, white, ClipRect::UNCLIPPED);
+        });
+        scene.draw_quads(|q| q.push(rect));
 
+        let text_len = scene.text().len();
+        assert_eq!(text_len, 2);
         assert_eq!(
             scene.runs,
             vec![
-                DrawRun { layer_idx: 0, range: 0..2 },
-                DrawRun { layer_idx: 1, range: 0..3 },
-                DrawRun { layer_idx: 0, range: 2..3 },
+                DrawRun { layer: LayerId::Quad, range: 0..2 },
+                DrawRun { layer: LayerId::Text, range: 0..2 },
+                DrawRun { layer: LayerId::Quad, range: 2..3 },
             ]
         );
-        assert_eq!(scene.layer::<LayerA>().0, vec![1, 2, 3]);
-        assert_eq!(scene.layer::<LayerB>().0, vec![10, 20, 30]);
+        assert_eq!(scene.quads().instances().len(), 3);
 
         scene.clear();
         assert!(scene.runs.is_empty());
-        assert!(scene.layer::<LayerA>().0.is_empty());
-        assert!(scene.layer::<LayerB>().0.is_empty());
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate GpuLayer registration")]
-    fn scene_rejects_duplicate_layer_registration() {
-        let mut scene = Scene::default();
-        scene.register(LayerA::default());
-        scene.register(LayerA::default());
-    }
-
-    #[test]
-    #[should_panic(expected = "unregistered GpuLayer")]
-    fn scene_panics_on_unregistered_layer() {
-        let mut scene = Scene::default();
-        scene.draw_on::<LayerA>(|a| a.0.push(1));
+        assert_eq!(scene.quads().len(), 0);
+        assert_eq!(scene.text().len(), 0);
     }
 }
