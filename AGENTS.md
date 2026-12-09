@@ -31,10 +31,11 @@ Every crate root (`lib.rs`, `main.rs`) and major subsystem root (`model`, `dsp`,
   - Half-open intervals `[start, end)`, linear amplitude vs dBFS, linear light vs sRGB vs OKLab.
 - **Always state thread/RT contracts** on types crossing thread boundaries (`TripleBufferTx`/`Rx`, `Telemetry`, `AudioEngine`, `JobRunner`, `ImportManager`).
 - **Skip doc-spam** on self-evident getters, trivial setters, or obvious struct fields unless there is a non-obvious default, clamp, or invariant (e.g. fallback to `DEFAULT_SAMPLE_RATE`).
+- **Never document call sites or consumers:** describe what an item does and its own invariants/contract — never list where or by whom it is called (e.g. avoid `"used by X"`, `"called from Y"`), because callers change and comments go stale.
 
 ### 3. Inline Comments (`//`)
 - **Explain *why*, never *what*:** keep inline comments for non-obvious invariants, math tricks (telescoping endpoint deltas, IEEE-754 `fetch_max`, OKLab mixing), platform/GPU quirks (`setWantsLayer` before `DuringViewResize`, `presentsWithTransaction`, `setReleasedWhenClosed(false)`), and ordering constraints.
-- **Delete narrating or stale comments:** remove comments that merely restate the next line of Rust or reference deleted mechanisms.
+- **Delete narrating, caller-listing, or stale comments:** remove comments that restate the next line of Rust, name specific call sites/consumers, or reference deleted mechanisms.
 - **Mandatory `// SAFETY:` on every `unsafe` block:** state the exact invariant justifying soundness (memory ordering, SPSC exclusivity, AppKit main-thread / Objective-C selector contract).
 
 ### 4. Verification
