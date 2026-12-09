@@ -1,13 +1,24 @@
 # Tempo — Agent & Contributor Guidelines
 
 Tempo is a native macOS DAW in Rust 2024:
-- `crates/`: the active Tempo workspace, currently being written from scratch by hand by the user.
+- `crates/`: the active Tempo workspace (`crates/tempo-core` + `crates/tempo`).
 - `prototype/`: read-only v0 reference implementation (`prototype/crates/tempo-core` + `prototype/crates/tempo`) kept for architecture, DSP, AppKit, and Metal reference (`cargo run --manifest-path prototype/Cargo.toml`).
 
 ## General Rules
 - Call the project **Tempo** (never "Tempo DAW").
 - Leave `prototype/` and `old/` untouched unless explicitly asked.
 - Keep `cargo test --workspace --offline`, `cargo build --offline`, and `cargo doc --workspace --no-deps --document-private-items --offline` warning-free (0 compiler and 0 rustdoc warnings).
+
+## Engineering & Review Standard
+- **Treat `prototype/` as reference only:** never port code verbatim without re-auditing its boundary assumptions and invariants.
+- **Encode invariants in types from draft 1:**
+  - Prefer explicit concrete types and enums over `dyn` / `Any` / sentinel floats.
+  - Keep struct fields private behind checked constructors whenever invariants exist (e.g. non-empty sanitized PCM, clamped BPM, monotonic IDs).
+  - Use a single authoritative source of truth for shared clamps, conversions, and half-open intervals (`Range<T>`).
+  - Use `thiserror` error enums in `tempo-core` and typed unit newtypes (`Tick`, `Sample`, `AssetSample`, `Gain`, `Db`) across boundaries.
+- **Verify subtle external crate contracts in pinned source:** check `~/.cargo/registry/src/` before relying on edge behavior of `wgpu`, `symphonia`, `cpal`, or `objc2`.
+- **Adversarial tests before calling a module done:** test `0`/`1`/`MIN`/`MAX`/`NaN`/`±Inf`, empty/inverted bounds (`min > max`), single-step == multi-step equivalence, opposing layout axes, and steady-state redraws/re-runs.
+- **Default Codex review & detailed commits:** run a read-only Codex review (`codex exec --sandbox read-only`) on non-trivial changes, and write detailed, structured commit messages explaining each change and design decision.
 
 ---
 
