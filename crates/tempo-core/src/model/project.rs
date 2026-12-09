@@ -11,7 +11,9 @@ use crate::gain::Gain;
 use super::audio::AudioData;
 use super::time::{AssetSample, PPQN, TempoMap, Tick};
 
-/// Minimum allowed clip and loop-region length (1/32nd note, `PPQN / 8` ticks).
+/// Minimum editing length for clips, overlap remainders, and loop regions (1/32nd note, `PPQN / 8` ticks).
+///
+/// Naturally shorter asset-backed clips may keep their own asset duration down to `Tick(1)`.
 pub const MIN_CLIP_LENGTH: Tick = Tick(PPQN / 8);
 
 /// Fallback sample rate (`48_000` Hz) used when converting tick deltas into
@@ -169,7 +171,8 @@ pub struct AudioClip {
     pub name: String,
     /// Inclusive timeline start of this clip's half-open `[start, end)` span.
     pub start: Tick,
-    /// Duration of this clip in [`Tick`]s (at least [`MIN_CLIP_LENGTH`] when created normally).
+    /// Duration of this clip in [`Tick`]s (at least [`MIN_CLIP_LENGTH`] for unbacked clips, or
+    /// the asset's own duration down to `Tick(1)` for naturally shorter assets).
     pub length: Tick,
     /// Playback start offset into the referenced [`AudioData`] in frames at the **asset's native
     /// sample rate** (falling back to [`DEFAULT_SAMPLE_RATE`] for unbacked clips).
@@ -302,7 +305,7 @@ impl Project {
         for (name, track_idx, start_beats, len_beats) in clip_defs {
             if name == "808.wav" {
                 if let Some((asset_id, dur_ticks)) = asset_808 {
-                    let len = dur_ticks.min(Tick::from_beats(len_beats)).max(MIN_CLIP_LENGTH);
+                    let len = dur_ticks.min(Tick::from_beats(len_beats)).max(Tick(1));
                     p.add_audio_clip(
                         track_ids[track_idx],
                         name,
@@ -362,6 +365,7 @@ impl Project {
         asset_id: Option<AudioAssetId>,
         start: Tick,
         length: Tick,
+        min_length: Tick,
     ) -> ClipId {
         let id = ClipId(self.alloc_id());
         self.clips.push(AudioClip {
@@ -370,7 +374,7 @@ impl Project {
             asset_id,
             name: name.into(),
             start: start.max(Tick::ZERO),
-            length: length.max(MIN_CLIP_LENGTH),
+            length: length.max(min_length.max(Tick(1))),
             source_offset: AssetSample::ZERO,
             gain: Gain::UNITY,
         });
@@ -387,10 +391,10 @@ impl Project {
         start: Tick,
         length: Tick,
     ) -> ClipId {
-        self.insert_clip(track_id, name, None, start, length)
+        self.insert_clip(track_id, name, None, start, length, MIN_CLIP_LENGTH)
     }
 
-    /// Insert an asset-backed clip clamped to `start >= Tick::ZERO` and `length >= MIN_CLIP_LENGTH`.
+    /// Insert an asset-backed clip clamped to `start >= Tick::ZERO` and `length >= Tick(1)`.
     ///
     /// Does not resolve overlaps; apply [`super::Command::AddAudioClip`] to punch out overlaps.
     pub fn add_audio_clip(
@@ -401,7 +405,7 @@ impl Project {
         start: Tick,
         length: Tick,
     ) -> ClipId {
-        self.insert_clip(track_id, name, Some(asset_id), start, length)
+        self.insert_clip(track_id, name, Some(asset_id), start, length, Tick(1))
     }
 
     pub fn track(&self, id: TrackId) -> Option<&Track> {

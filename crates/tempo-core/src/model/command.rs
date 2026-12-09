@@ -62,8 +62,8 @@ pub enum Command {
         new_start: Tick,
         anchor: Option<TrimAnchor>,
     },
-    /// Resize a clip's right edge to `new_length`, clamping to [`MIN_CLIP_LENGTH`] and remaining
-    /// asset frames when asset-backed.
+    /// Resize a clip's right edge to `new_length`, clamping to [`MIN_CLIP_LENGTH`] (or asset
+    /// length when shorter) and remaining asset frames when asset-backed.
     TrimClipRight {
         clip_id: ClipId,
         new_length: Tick,
@@ -196,10 +196,19 @@ impl Project {
                 start,
                 length,
             } => {
-                if self.track(track_id).is_none() || assets.get(asset_id).is_none() {
+                let Some(asset) = assets.get(asset_id) else {
+                    return CommandOutcome::NoOp;
+                };
+                if self.track(track_id).is_none() {
                     return CommandOutcome::NoOp;
                 }
-                let id = self.add_audio_clip(track_id, name, asset_id, start, length);
+                let asset_len = self
+                    .tempo
+                    .asset_samples_to_tick(asset.total_samples(), asset.sample_rate)
+                    .max(Tick(1));
+                let min_len = MIN_CLIP_LENGTH.min(asset_len);
+                let clamped_len = length.max(min_len);
+                let id = self.add_audio_clip(track_id, name, asset_id, start, clamped_len);
                 self.resolve_clip_overlaps(id, assets);
                 CommandOutcome::CreatedClip(id)
             }
@@ -905,6 +914,39 @@ mod tests {
         let surviving = p2.clip(base).unwrap();
         assert_eq!(surviving.span(), Tick::from_beats(2.0)..Tick::from_beats(4.0));
         assert_eq!(surviving.source_offset, AssetSample(48_000));
+
+        // Importing a short 10 ms click touching a neighbor keeps its actual asset span without
+        // bloating to MIN_CLIP_LENGTH and erasing frames from the neighbor.
+        let mut p_short = Project::empty(120.0);
+        let t_click = p_short.add_track(
+            "Clicks",
+            ColorRgb::new(100, 100, 200),
+            Gain::clamped(0.8, 1.0),
+            false,
+        );
+        let click_asset = assets.register(Arc::new(AudioData {
+            sample_rate: 48_000,
+            channels: vec![vec![0.5; 480]; 1],
+            mono_mix: vec![0.5; 480],
+        }));
+        let click_len = p_short.tempo.asset_samples_to_tick(AssetSample(480), 48_000);
+        assert!(click_len < MIN_CLIP_LENGTH);
+        let neighbor = p_short.add_clip(t_click, "kick", click_len, Tick::from_beats(2.0));
+        let CommandOutcome::CreatedClip(click_id) = p_short.apply(
+            Command::AddAudioClip {
+                track_id: t_click,
+                name: "click.wav".to_string(),
+                asset_id: click_asset,
+                start: Tick::ZERO,
+                length: click_len,
+            },
+            &assets,
+        ) else {
+            panic!("expected CreatedClip");
+        };
+        assert_eq!(p_short.clip(click_id).unwrap().span(), Tick::ZERO..click_len);
+        assert_eq!(p_short.clip(neighbor).unwrap().start, click_len);
+        assert_eq!(p_short.clip(neighbor).unwrap().source_offset, AssetSample::ZERO);
 
         // Asset-backed overlap respects native sample rate and clamps past EOF.
         let mut p3 = Project::empty(123.0);
