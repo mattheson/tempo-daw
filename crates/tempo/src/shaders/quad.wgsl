@@ -1,8 +1,8 @@
-// Instanced solid-color quad shader (vertex-pulled, zero vertex buffers).
+// Instanced 2D SDF quad & directional-triangle shader (vertex-pulled, zero vertex buffers).
 //
 // Coordinate spaces:
 // - `QuadInstance.bounds`: `[x, y, w, h]` in logical points, top-left origin, Y-down.
-// - Clip space (NDC): `x in [-1, 1]` left-to-right, `y in [-1, 1]` bottom-to-top.
+// - `QuadInstance.clip_rect`: `[min_x, min_y, max_x, max_y]` in logical points.
 // - Colors: linear RGBA (surface format is `*Srgb`, so hardware encodes to sRGB on store).
 
 struct FrameUniforms {
@@ -13,7 +13,12 @@ struct FrameUniforms {
 
 struct QuadInstance {
     bounds: vec4<f32>,
-    color: vec4<f32>,
+    fill_color: vec4<f32>,
+    border_color: vec4<f32>,
+    clip_rect: vec4<f32>,
+    // `[corner_radius, border_width, shape_kind, shape_param]`
+    // `shape_kind`: 0 = rounded/sharp rect, 1 = directional triangle (`param`: 0=R, 1=D, 2=L, 3=U).
+    style: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -21,7 +26,7 @@ struct QuadInstance {
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) color: vec4<f32>,
+    @location(0) @interpolate(flat) inst_idx: u32,
 };
 
 @vertex
@@ -29,7 +34,8 @@ fn vs_main(
     @builtin(vertex_index) vid: u32,
     @builtin(instance_index) iid: u32,
 ) -> VsOut {
-    // Two triangles covering unit square `[0, 1] x [0, 1]`.
+    let q = quads[iid];
+
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0),
         vec2<f32>(1.0, 0.0),
@@ -39,19 +45,97 @@ fn vs_main(
         vec2<f32>(0.0, 1.0),
     );
 
-    let quad = quads[iid];
-    let pos_logical = quad.bounds.xy + corners[vid] * quad.bounds.zw;
+    // Pad by 1 logical point per side so anti-aliasing fringes never clip against triangle edges.
+    let pad = 1.0;
+    let logical_pos = q.bounds.xy - vec2<f32>(pad) + corners[vid] * (q.bounds.zw + vec2<f32>(2.0 * pad));
 
-    let ndc_x = (pos_logical.x / frame.logical_size.x) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (pos_logical.y / frame.logical_size.y) * 2.0;
+    let ndc_x = (logical_pos.x / frame.logical_size.x) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (logical_pos.y / frame.logical_size.y) * 2.0;
 
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.color = quad.color;
+    out.inst_idx = iid;
     return out;
+}
+
+fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
+    let e0 = p1 - p0;
+    let e1 = p2 - p1;
+    let e2 = p0 - p2;
+    let v0 = p - p0;
+    let v1 = p - p1;
+    let v2 = p - p2;
+    let pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 0.000001), 0.0, 1.0);
+    let pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 0.000001), 0.0, 1.0);
+    let pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 0.000001), 0.0, 1.0);
+    let s = sign(e0.x * e2.y - e0.y * e2.x);
+    let d = min(
+        min(
+            vec2<f32>(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+            vec2<f32>(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x)),
+        ),
+        vec2<f32>(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)),
+    );
+    return -sqrt(d.x) * sign(d.y);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return in.color;
+    let q = quads[in.inst_idx];
+    let s = frame.scale_factor;
+
+    let p_logical = in.clip_pos.xy / s;
+    if (p_logical.x < q.clip_rect.x || p_logical.y < q.clip_rect.y ||
+        p_logical.x > q.clip_rect.z || p_logical.y > q.clip_rect.w) {
+        discard;
+    }
+
+    // Evaluate SDF in physical pixels for crisp 1px anti-aliasing across display scales.
+    let half_size = q.bounds.zw * 0.5 * s;
+    let center = (q.bounds.xy + q.bounds.zw * 0.5) * s;
+    let local = in.clip_pos.xy - center;
+    let kind = u32(round(q.style.z));
+    let param = u32(round(q.style.w));
+
+    var d = 0.0;
+    if (kind == 1u) {
+        let hx = half_size.x;
+        let hy = half_size.y;
+        if (param == 0u) {
+            d = sd_triangle(local, vec2<f32>(-hx, -hy), vec2<f32>(hx, 0.0), vec2<f32>(-hx, hy));
+        } else if (param == 1u) {
+            d = sd_triangle(local, vec2<f32>(-hx, -hy), vec2<f32>(hx, -hy), vec2<f32>(0.0, hy));
+        } else if (param == 2u) {
+            d = sd_triangle(local, vec2<f32>(hx, -hy), vec2<f32>(hx, hy), vec2<f32>(-hx, 0.0));
+        } else {
+            d = sd_triangle(local, vec2<f32>(0.0, -hy), vec2<f32>(hx, hy), vec2<f32>(-hx, hy));
+        }
+    } else {
+        let radius = clamp(q.style.x * s, 0.0, min(half_size.x, half_size.y));
+        let inner_half = half_size - vec2<f32>(radius);
+        let q_vec = abs(local) - inner_half;
+        d = length(max(q_vec, vec2<f32>(0.0))) + min(max(q_vec.x, q_vec.y), 0.0) - radius;
+    }
+
+    let outer_alpha = 1.0 - smoothstep(-0.5, 0.5, d);
+    if (outer_alpha <= 0.0001) {
+        discard;
+    }
+
+    // Optional inner border band: `-bw <= d <= 0`.
+    let bw = q.style.y * s;
+    let border_mix = select(0.0, smoothstep(-0.5, 0.5, d + bw), bw > 0.0);
+
+    // Mix fill and border in premultiplied linear RGBA to avoid fringes around transparent fills.
+    let fill_pm = vec4<f32>(q.fill_color.rgb * q.fill_color.a, q.fill_color.a);
+    let border_pm = vec4<f32>(q.border_color.rgb * q.border_color.a, q.border_color.a);
+    let mixed_pm = mix(fill_pm, border_pm, border_mix);
+
+    let out_a = mixed_pm.a * outer_alpha;
+    if (out_a <= 0.0001) {
+        discard;
+    }
+
+    let out_rgb = mixed_pm.rgb / max(mixed_pm.a, 0.0001);
+    return vec4<f32>(out_rgb, out_a);
 }

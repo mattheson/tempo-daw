@@ -23,7 +23,7 @@ use objc2_foundation::{
 use objc2_quartz_core::{CALayer, CALayerDelegate, CAMetalLayer, CATransaction};
 
 use crate::gpu::{GpuState, RenderOutcome};
-use crate::quad::QuadInstance;
+use crate::quad::{ClipRect, Direction, QuadInstance};
 use crate::theme::Theme;
 
 pub(super) fn run() {
@@ -185,13 +185,27 @@ define_class!(
             let bounds = self.bounds().size;
             self.update_drawable_size(bounds);
 
+            let card_clip = ClipRect::new(48.0, 80.0, 260.0, 96.0);
             let quads = [
                 // Top transport-bar placeholder spanning full logical width.
-                QuadInstance::new(0.0, 0.0, bounds.width as f32, 44.0, Theme::PANEL.opaque()),
-                // Fixed-size card to verify logical coordinates stay un-stretched on resize.
-                QuadInstance::new(48.0, 80.0, 260.0, 96.0, Theme::ACCENT.opaque()),
-                // Translucent overlapping quad to verify linear alpha blending.
-                QuadInstance::new(220.0, 120.0, 180.0, 96.0, Theme::HOT.alpha(0.55)),
+                QuadInstance::rect(0.0, 0.0, bounds.width as f32, 44.0, Theme::PANEL.opaque()),
+                // Rounded card with a crisp 1pt border.
+                QuadInstance::rect(48.0, 80.0, 260.0, 96.0, Theme::RAISED.opaque())
+                    .with_radius(8.0)
+                    .with_border(1.0, Theme::line3()),
+                // Translucent accent overlay clipped to the card's bounds.
+                QuadInstance::rect(200.0, 110.0, 180.0, 96.0, Theme::HOT.alpha(0.55))
+                    .with_radius(6.0)
+                    .with_clip(card_clip),
+                // Directional play triangle inside the card.
+                QuadInstance::triangle(
+                    76.0,
+                    114.0,
+                    18.0,
+                    22.0,
+                    Direction::Right,
+                    Theme::ACCENT.opaque(),
+                ),
             ];
 
             let layer = &self.ivars().metal_layer;

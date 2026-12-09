@@ -6,22 +6,113 @@ use crate::color::Color;
 
 const QUAD_SHADER_SRC: &str = include_str!("shaders/quad.wgsl");
 
-/// GPU-packed quad instance matching `QuadInstance` in `shaders/quad.wgsl` (32 bytes).
+/// Axis-aligned clip rectangle in logical points (`[min_x, max_x) x [min_y, max_y)`, top-left origin).
+#[derive(Clone, Copy, Debug)]
+pub struct ClipRect {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+impl ClipRect {
+    /// Unbounded clip rect covering all finite logical coordinates.
+    pub const UNCLIPPED: Self = Self {
+        min_x: -1.0e9,
+        min_y: -1.0e9,
+        max_x: 1.0e9,
+        max_y: 1.0e9,
+    };
+
+    /// Build a clip rect from top-left `(x, y)` and non-negative size `(w, h)` in logical points.
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            min_x: x,
+            min_y: y,
+            max_x: x + w.max(0.0),
+            max_y: y + h.max(0.0),
+        }
+    }
+
+    pub fn to_array(self) -> [f32; 4] {
+        [self.min_x, self.min_y, self.max_x, self.max_y]
+    }
+}
+
+/// Cardinal orientation for directional triangle quads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Direction {
+    Right,
+    Down,
+    Left,
+    Up,
+}
+
+impl Direction {
+    fn as_f32(self) -> f32 {
+        match self {
+            Self::Right => 0.0,
+            Self::Down => 1.0,
+            Self::Left => 2.0,
+            Self::Up => 3.0,
+        }
+    }
+}
+
+/// GPU-packed quad instance matching `QuadInstance` in `shaders/quad.wgsl` (80 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct QuadInstance {
     /// `[x, y, width, height]` in logical points (top-left origin, Y-down).
     pub bounds: [f32; 4],
     /// Linear RGBA fill color.
-    pub color: [f32; 4],
+    pub fill_color: [f32; 4],
+    /// Linear RGBA inner border color.
+    pub border_color: [f32; 4],
+    /// `[min_x, min_y, max_x, max_y]` clip rect in logical points.
+    pub clip_rect: [f32; 4],
+    /// `[corner_radius, border_width, shape_kind, shape_param]`.
+    pub style: [f32; 4],
 }
 
 impl QuadInstance {
-    pub fn new(x: f32, y: f32, w: f32, h: f32, color: Color) -> Self {
+    /// Sharp, borderless, unclipped rectangle at `(x, y, w, h)` in logical points.
+    pub fn rect(x: f32, y: f32, w: f32, h: f32, fill: Color) -> Self {
         Self {
             bounds: [x, y, w, h],
-            color: color.to_array(),
+            fill_color: fill.to_array(),
+            border_color: Color::TRANSPARENT.to_array(),
+            clip_rect: ClipRect::UNCLIPPED.to_array(),
+            style: [0.0, 0.0, 0.0, 0.0],
         }
+    }
+
+    /// Anti-aliased directional triangle inscribed in `(x, y, w, h)` in logical points.
+    pub fn triangle(x: f32, y: f32, w: f32, h: f32, dir: Direction, fill: Color) -> Self {
+        Self {
+            bounds: [x, y, w, h],
+            fill_color: fill.to_array(),
+            border_color: Color::TRANSPARENT.to_array(),
+            clip_rect: ClipRect::UNCLIPPED.to_array(),
+            style: [0.0, 0.0, 1.0, dir.as_f32()],
+        }
+    }
+
+    pub fn with_radius(mut self, radius: f32) -> Self {
+        self.style[0] = radius;
+        self
+    }
+
+    pub fn with_border(mut self, width: f32, color: Color) -> Self {
+        self.style[1] = width;
+        self.border_color = color.to_array();
+        self
+    }
+
+    pub fn with_clip(mut self, clip: ClipRect) -> Self {
+        self.clip_rect = clip.to_array();
+        self
     }
 }
 
@@ -61,7 +152,7 @@ impl QuadPipeline {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
