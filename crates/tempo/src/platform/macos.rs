@@ -261,13 +261,11 @@ impl HostState {
         self.sync_display_link();
     }
 
-    fn resize(&mut self, logical_w: f64, logical_h: f64, scale: f64) -> bool {
+    fn resize(&mut self, logical_w: f64, logical_h: f64, phys_w: u32, phys_h: u32, scale: f64) {
         let scale_f32 = (scale as f32).max(1.0);
-        let phys_w = (logical_w * scale).round().max(1.0) as u32;
-        let phys_h = (logical_h * scale).round().max(1.0) as u32;
         self.logical_size = ((logical_w as f32).max(1.0), (logical_h as f32).max(1.0));
         self.scale_factor = scale_f32;
-        self.gpu.resize(phys_w, phys_h, scale_f32)
+        self.gpu.resize(phys_w, phys_h, scale_f32);
     }
 
     fn sync_cursor(&mut self, force: bool) {
@@ -304,8 +302,8 @@ impl HostState {
         let outcome = self.gpu.render(&self.quads);
         match outcome {
             RenderOutcome::Presented => self.occluded = false,
+            RenderOutcome::Occluded => self.occluded = true,
             RenderOutcome::Retry => self.needs_redraw = true,
-            RenderOutcome::Skipped => {}
         }
         self.sync_cursor(false);
         self.sync_display_link();
@@ -541,87 +539,31 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            let pos = self.convert_window_point(event.locationInWindow());
-            let modifiers = modifiers_from_flags(event.modifierFlags());
-            let _ = self
-                .ivars()
-                .host
-                .borrow_mut()
-                .dispatch(PlatformEvent::MouseUp {
-                    pos,
-                    button: MouseButton::Left,
-                    modifiers,
-                });
+            self.dispatch_mouse_button(event, MouseButton::Left, false);
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            let pos = self.convert_window_point(event.locationInWindow());
-            let modifiers = modifiers_from_flags(event.modifierFlags());
-            let click_count = event.clickCount().max(1) as u32;
-            let _ = self
-                .ivars()
-                .host
-                .borrow_mut()
-                .dispatch(PlatformEvent::MouseDown {
-                    pos,
-                    button: MouseButton::Right,
-                    click_count,
-                    modifiers,
-                });
+            self.dispatch_mouse_button(event, MouseButton::Right, true);
         }
 
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
-            let pos = self.convert_window_point(event.locationInWindow());
-            let modifiers = modifiers_from_flags(event.modifierFlags());
-            let _ = self
-                .ivars()
-                .host
-                .borrow_mut()
-                .dispatch(PlatformEvent::MouseUp {
-                    pos,
-                    button: MouseButton::Right,
-                    modifiers,
-                });
+            self.dispatch_mouse_button(event, MouseButton::Right, false);
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
-            if event.buttonNumber() != 2 {
-                return;
+            if event.buttonNumber() == 2 {
+                self.dispatch_mouse_button(event, MouseButton::Middle, true);
             }
-            let pos = self.convert_window_point(event.locationInWindow());
-            let modifiers = modifiers_from_flags(event.modifierFlags());
-            let click_count = event.clickCount().max(1) as u32;
-            let _ = self
-                .ivars()
-                .host
-                .borrow_mut()
-                .dispatch(PlatformEvent::MouseDown {
-                    pos,
-                    button: MouseButton::Middle,
-                    click_count,
-                    modifiers,
-                });
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
-            if event.buttonNumber() != 2 {
-                return;
+            if event.buttonNumber() == 2 {
+                self.dispatch_mouse_button(event, MouseButton::Middle, false);
             }
-            let pos = self.convert_window_point(event.locationInWindow());
-            let modifiers = modifiers_from_flags(event.modifierFlags());
-            let _ = self
-                .ivars()
-                .host
-                .borrow_mut()
-                .dispatch(PlatformEvent::MouseUp {
-                    pos,
-                    button: MouseButton::Middle,
-                    modifiers,
-                });
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -725,11 +667,13 @@ impl TempoView {
         view.setWantsLayer(true);
         view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
 
+        // AppKit does not deliver `cursorUpdate:` when `CursorUpdate` is combined with
+        // `ActiveAlways`; use `ActiveInKeyWindow` so cursor updates remain active.
         let tracking_opts = NSTrackingAreaOptions::InVisibleRect
             | NSTrackingAreaOptions::MouseEnteredAndExited
             | NSTrackingAreaOptions::MouseMoved
             | NSTrackingAreaOptions::CursorUpdate
-            | NSTrackingAreaOptions::ActiveAlways;
+            | NSTrackingAreaOptions::ActiveInKeyWindow;
         // SAFETY: `mtm` proves main-thread execution; `view` owns the tracking area via
         // `addTrackingArea:`, so `owner` remains valid for the tracking area's lifetime.
         let tracking = unsafe {
@@ -744,6 +688,26 @@ impl TempoView {
         view.addTrackingArea(&tracking);
 
         view
+    }
+
+    fn dispatch_mouse_button(&self, event: &NSEvent, button: MouseButton, down: bool) {
+        let pos = self.convert_window_point(event.locationInWindow());
+        let modifiers = modifiers_from_flags(event.modifierFlags());
+        let ev = if down {
+            PlatformEvent::MouseDown {
+                pos,
+                button,
+                click_count: event.clickCount().max(1) as u32,
+                modifiers,
+            }
+        } else {
+            PlatformEvent::MouseUp {
+                pos,
+                button,
+                modifiers,
+            }
+        };
+        let _ = self.ivars().host.borrow_mut().dispatch(ev);
     }
 
     fn dispatch_mouse_moved(&self, event: &NSEvent) {
@@ -787,10 +751,13 @@ impl TempoView {
         {
             layer.setDrawableSize(CGSize::new(phys_w, phys_h));
         }
-        self.ivars()
-            .host
-            .borrow_mut()
-            .resize(size.width, size.height, scale);
+        self.ivars().host.borrow_mut().resize(
+            size.width,
+            size.height,
+            phys_w as u32,
+            phys_h as u32,
+            scale,
+        );
         CATransaction::commit();
     }
 }

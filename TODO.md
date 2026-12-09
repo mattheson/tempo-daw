@@ -11,7 +11,7 @@ See [prototype/docs/graphics-and-architecture-notes.md](prototype/docs/graphics-
 - [ ] **Redesign track header (`crates/tempo/src/arrangement/track_headers.rs`):** rethink and redo the look, layout, and feel of the track header (track name, gain control, meter, mute/solo pills, track hue indicator).
 - [ ] **Revisit clip body click behavior (`crates/tempo/src/arrangement/clip.rs`):** decide whether clicking the waveform area below the clip title bar should only place the insert marker (without selecting the clip) and how `Cmd+E` split should target clips when unselected.
 - [ ] **Multi-file Finder drag-and-drop import:** extend `macos/view.rs` + `app/import.rs` to preview and drop multiple files at once (stack vertically across tracks by default, with a modifier key to lay them out end-to-end on one track).
-- [ ] **Per-frame bump arena for UI allocations (`crates/tempo/src/ui/`):** keep a reusable frame arena (reset each frame) for `Element` nodes, child lists, and boxed handlers — plus reuse `PrepaintCx`'s hitbox/handler buffers via `.clear()` — to eliminate per-frame heap churn once the widget tree grows (mixer, piano roll, browser).
+- [ ] **UI arena alternative (Zed-style drop-aware `ArenaBox<dyn Element>`):** current `crates/tempo/src/ui/` uses a safe flat-`Vec<Node<S>>` closed-enum `UiTree` with intrusive child links + reused `InteractionState`/layout scratch buffers. If we ever want open `trait Element` + return-value `.child(...)` composition without per-element heap allocs (and without `bumpalo`'s `Drop`-leak footgun), revisit a chunked drop-tracking slab arena like GPUI's `ElementArena` (also covers boxed `on_click`/`canvas` closures).
 
 ---
 

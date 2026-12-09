@@ -32,10 +32,10 @@ struct FrameUniforms {
 pub enum RenderOutcome {
     /// Frame was rendered and queued for presentation.
     Presented,
-    /// Surface was reconfigured after going outdated/lost; caller should schedule another redraw.
+    /// Swapchain had no drawable because the window is occluded (pause redraws until visible).
+    Occluded,
+    /// Surface timed out or was reconfigured after going outdated/lost; schedule another redraw.
     Retry,
-    /// Swapchain had no drawable ready (e.g. window occluded or timed out).
-    Skipped,
 }
 
 /// Live `wgpu` renderer targeting a native platform surface.
@@ -148,8 +148,11 @@ impl GpuState {
                 self.surface.configure(&self.device, &self.config);
                 return RenderOutcome::Retry;
             }
-            wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => {
-                return RenderOutcome::Skipped;
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                return RenderOutcome::Occluded;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                return RenderOutcome::Retry;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 panic!("wgpu surface validation error");

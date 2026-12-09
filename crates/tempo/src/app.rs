@@ -1,108 +1,165 @@
-//! Platform-agnostic Tempo application state and frame emitter.
+//! Platform-agnostic Tempo application state and declarative UI assembly.
 //!
-//! Receives normalized [`PlatformEvent`]s in top-left logical points and emits [`QuadInstance`]s
-//! without knowing anything about AppKit or OS event loops.
+//! Pairs domain state ([`AppState`]) with a persistent [`UiTree`] and [`InteractionState`],
+//! translating [`PlatformEvent`]s into UI interactions and emitting [`QuadInstance`]s each frame.
 
 use crate::platform::{
     CursorHint, EventOutcome, Key, MouseButton, PlatformApp, PlatformEvent, TitlebarHit,
 };
-use crate::quad::{ClipRect, Direction, QuadInstance};
+use crate::quad::{Direction, QuadInstance};
 use crate::theme::Theme;
+use crate::ui::{Align, ElementId, InteractionState, Rect, Ui, UiTree, div};
 
 const TITLEBAR_HEIGHT: f32 = 44.0;
-const CARD_X: f32 = 48.0;
-const CARD_Y: f32 = 80.0;
-const CARD_W: f32 = 260.0;
-const CARD_H: f32 = 96.0;
+#[cfg(target_os = "macos")]
+const TRAFFIC_LIGHT_SPACER: f32 = 76.0;
+#[cfg(not(target_os = "macos"))]
+const TRAFFIC_LIGHT_SPACER: f32 = 12.0;
 
-/// Top-level platform-agnostic application state.
-pub struct App {
-    cursor: Option<(f32, f32)>,
-    card_hovered: bool,
+/// Mutable application state passed to UI event handlers and read during frame building.
+pub struct AppState {
     playing: bool,
-    scroll_offset_x: f32,
+    scroll_x: f32,
+}
+
+impl AppState {
+    fn new() -> Self {
+        Self {
+            playing: false,
+            scroll_x: 0.0,
+        }
+    }
+
+    fn toggle_playback(&mut self) {
+        self.playing = !self.playing;
+    }
+
+    fn scroll(&mut self, delta: f32) {
+        self.scroll_x = (self.scroll_x + delta).clamp(0.0, 400.0);
+    }
+}
+
+/// Top-level platform-agnostic host owning [`AppState`], [`UiTree`], and [`InteractionState`].
+pub struct App {
+    state: AppState,
+    ui: UiTree<AppState>,
+    interaction: InteractionState<AppState>,
 }
 
 impl App {
     pub fn new() -> Self {
         Self {
-            cursor: None,
-            card_hovered: false,
-            playing: false,
-            scroll_offset_x: 0.0,
+            state: AppState::new(),
+            ui: UiTree::default(),
+            interaction: InteractionState::default(),
         }
-    }
-
-    fn card_contains(&self, pos: (f32, f32)) -> bool {
-        let x = CARD_X + self.scroll_offset_x;
-        pos.0 >= x && pos.0 < x + CARD_W && pos.1 >= CARD_Y && pos.1 < CARD_Y + CARD_H
     }
 }
 
 impl PlatformApp for App {
     fn on_event(&mut self, event: PlatformEvent) -> EventOutcome {
         match event {
-            PlatformEvent::MouseMoved { pos, .. } => {
-                self.cursor = Some(pos);
-                let hovered = self.card_contains(pos);
-                let redraw = hovered != self.card_hovered;
-                self.card_hovered = hovered;
+            PlatformEvent::MouseMoved { pos, modifiers } => {
+                let redraw = self
+                    .interaction
+                    .on_cursor_moved(pos, modifiers, &mut self.state);
                 EventOutcome {
                     handled: true,
                     redraw,
                     titlebar: TitlebarHit::None,
                 }
             }
-            PlatformEvent::MouseExited | PlatformEvent::FocusLost => {
-                self.cursor = None;
-                let redraw = self.card_hovered;
-                self.card_hovered = false;
-                EventOutcome {
-                    handled: true,
-                    redraw,
-                    titlebar: TitlebarHit::None,
-                }
-            }
+            PlatformEvent::MouseExited => EventOutcome {
+                handled: true,
+                redraw: self.interaction.on_cursor_left(),
+                titlebar: TitlebarHit::None,
+            },
+            PlatformEvent::FocusLost => EventOutcome {
+                handled: true,
+                redraw: self.interaction.cancel_active(),
+                titlebar: TitlebarHit::None,
+            },
             PlatformEvent::MouseDown {
                 pos,
                 button: MouseButton::Left,
                 click_count,
-                ..
+                modifiers,
             } => {
-                if self.card_contains(pos) {
-                    self.playing = !self.playing;
-                    return EventOutcome {
+                let hit = self
+                    .interaction
+                    .on_left_press(pos, modifiers, &mut self.state);
+                if hit {
+                    EventOutcome {
                         handled: true,
                         redraw: true,
                         titlebar: TitlebarHit::None,
-                    };
-                }
-                let titlebar = if pos.1 < TITLEBAR_HEIGHT {
-                    if click_count >= 2 {
-                        TitlebarHit::DoubleClick
-                    } else {
-                        TitlebarHit::Drag
+                    }
+                } else if pos.1 < TITLEBAR_HEIGHT {
+                    EventOutcome {
+                        handled: true,
+                        redraw: false,
+                        titlebar: if click_count >= 2 {
+                            TitlebarHit::DoubleClick
+                        } else {
+                            TitlebarHit::Drag
+                        },
                     }
                 } else {
-                    TitlebarHit::None
-                };
-                EventOutcome {
-                    handled: titlebar != TitlebarHit::None,
-                    redraw: false,
-                    titlebar,
+                    EventOutcome::default()
                 }
             }
-            PlatformEvent::Scroll { dx, dy, .. } => {
-                let delta = if dx.abs() > 0.01 { dx } else { dy };
-                let next = (self.scroll_offset_x + delta).clamp(0.0, 400.0);
-                let redraw = (next - self.scroll_offset_x).abs() > 0.01;
-                self.scroll_offset_x = next;
-                if let Some(pos) = self.cursor {
-                    self.card_hovered = self.card_contains(pos);
-                }
+            PlatformEvent::MouseUp {
+                pos,
+                button: MouseButton::Left,
+                ..
+            } => EventOutcome {
+                handled: true,
+                redraw: self.interaction.on_left_release(pos, &mut self.state),
+                titlebar: TitlebarHit::None,
+            },
+            PlatformEvent::MouseDown {
+                pos,
+                button: MouseButton::Middle,
+                ..
+            } => EventOutcome {
+                handled: self.interaction.on_middle_press(pos),
+                redraw: false,
+                titlebar: TitlebarHit::None,
+            },
+            PlatformEvent::MouseUp {
+                button: MouseButton::Middle,
+                ..
+            } => EventOutcome {
+                handled: true,
+                redraw: self.interaction.on_middle_release(),
+                titlebar: TitlebarHit::None,
+            },
+            PlatformEvent::Scroll {
+                pos,
+                dx,
+                dy,
+                modifiers,
+            } => {
+                let handled =
+                    self.interaction
+                        .on_scroll(pos, dx, dy, modifiers, &mut self.state);
                 EventOutcome {
-                    handled: true,
-                    redraw,
+                    handled,
+                    redraw: handled,
+                    titlebar: TitlebarHit::None,
+                }
+            }
+            PlatformEvent::Pinch {
+                pos,
+                delta,
+                modifiers,
+            } => {
+                let handled =
+                    self.interaction
+                        .on_pinch(pos, delta, modifiers, &mut self.state);
+                EventOutcome {
+                    handled,
+                    redraw: handled,
                     titlebar: TitlebarHit::None,
                 }
             }
@@ -110,7 +167,7 @@ impl PlatformApp for App {
                 key: Key::Space,
                 modifiers,
             } if !modifiers.command() && !modifiers.alt => {
-                self.playing = !self.playing;
+                self.state.toggle_playback();
                 EventOutcome {
                     handled: true,
                     redraw: true,
@@ -127,79 +184,144 @@ impl PlatformApp for App {
         scale_factor: f32,
         quads: &mut Vec<QuadInstance>,
     ) {
-        let px1 = 1.0 / scale_factor;
-        let card_x = CARD_X + self.scroll_offset_x;
-        let card_clip = ClipRect::new(card_x, CARD_Y, CARD_W, CARD_H);
-
-        // Unified titlebar / transport bar strip + 1 physical-pixel bottom divider.
-        quads.push(QuadInstance::rect(
-            0.0,
-            0.0,
-            logical_size.0,
-            TITLEBAR_HEIGHT,
-            Theme::PANEL.opaque(),
-        ));
-        quads.push(QuadInstance::rect(
-            0.0,
-            TITLEBAR_HEIGHT,
-            logical_size.0,
-            px1,
-            Theme::line2(),
-        ));
-
-        // Interactive rounded card demonstrating hover, click/Space toggle, and scroll.
-        let card_fill = if self.card_hovered {
-            Theme::CONTROL.opaque()
-        } else {
-            Theme::RAISED.opaque()
-        };
-        let card_border = if self.playing {
-            Theme::ACCENT.opaque()
-        } else if self.card_hovered {
-            Theme::line3()
-        } else {
-            Theme::line2()
-        };
-        quads.push(
-            QuadInstance::rect(card_x, CARD_Y, CARD_W, CARD_H, card_fill)
-                .with_radius(8.0)
-                .with_border(1.0, card_border),
+        let state = &self.state;
+        self.ui.render(
+            state,
+            logical_size,
+            scale_factor,
+            &mut self.interaction,
+            quads,
+            |ui| build_ui(ui, state, scale_factor),
         );
-
-        // Clipped translucent accent overlay inside the card.
-        quads.push(
-            QuadInstance::rect(
-                card_x + 152.0,
-                CARD_Y + 30.0,
-                180.0,
-                96.0,
-                Theme::HOT.alpha(0.45),
-            )
-            .with_radius(6.0)
-            .with_clip(card_clip),
-        );
-
-        // Play triangle icon toggling between neutral and ice-blue accent.
-        let icon_color = if self.playing {
-            Theme::ACCENT.opaque()
-        } else {
-            Theme::TEXT_SECONDARY.opaque()
-        };
-        quads.push(QuadInstance::triangle(
-            card_x + 28.0,
-            CARD_Y + 36.0,
-            18.0,
-            22.0,
-            Direction::Right,
-            icon_color,
-        ));
     }
 
     fn cursor_hint(&self) -> CursorHint {
-        if self.card_hovered {
-            CursorHint::Pointer
-        } else {
-            CursorHint::Default
-        }
+        self.interaction.cursor_hint()
     }
+}
+
+fn build_ui(ui: &mut Ui<'_, AppState>, state: &AppState, scale: f32) {
+    let px1 = 1.0 / scale;
+    let playing = state.playing;
+
+    ui.div(div().col().fill(), |ui| {
+        // Unified titlebar / transport bar.
+        ui.div(
+            div()
+                .row()
+                .h(TITLEBAR_HEIGHT)
+                .fill_w()
+                .align_items(Align::Center)
+                .p_xy(12.0, 0.0)
+                .bg(Theme::PANEL.opaque()),
+            |ui| {
+                ui.leaf(div().w(TRAFFIC_LIGHT_SPACER));
+                ui.div(
+                    div()
+                        .row()
+                        .size(28.0, 22.0)
+                        .center()
+                        .rounded(5.0)
+                        .bg(if playing {
+                            Theme::ACCENT.opaque()
+                        } else {
+                            Theme::CONTROL.opaque()
+                        })
+                        .hover_bg(if playing {
+                            Theme::ACCENT.opaque()
+                        } else {
+                            Theme::CONTROL_HOVER.opaque()
+                        })
+                        .active_bg(Theme::RAISED.opaque())
+                        .id("transport_play")
+                        .on_click(|s: &mut AppState| s.toggle_playback()),
+                    |ui| {
+                        ui.div(div().size(10.0, 12.0), |ui| {
+                            ui.paint_canvas(move |s, bounds, cx| {
+                                let icon_color = if s.playing {
+                                    Theme::ACCENT_INK.opaque()
+                                } else {
+                                    Theme::TEXT_PRIMARY.opaque()
+                                };
+                                cx.triangle(
+                                    bounds.x,
+                                    bounds.y,
+                                    bounds.w,
+                                    bounds.h,
+                                    Direction::Right,
+                                    icon_color,
+                                );
+                            });
+                        });
+                    },
+                );
+            },
+        );
+
+        // 1 physical-pixel divider under the transport bar.
+        ui.leaf(div().h(px1).fill_w().bg(Theme::line2()));
+
+        // Main workspace canvas area.
+        ui.div(div().col().fill().clip().bg(Theme::LANE.opaque()), |ui| {
+            ui.canvas(
+                |s, bounds, cx| {
+                    let bg_id = ElementId::new("workspace_bg");
+                    cx.insert_hitbox(bg_id, bounds);
+                    cx.on_scroll(bg_id, |ev, app| {
+                        let delta = if ev.dx.abs() > 0.01 { ev.dx } else { ev.dy };
+                        app.scroll(delta);
+                    });
+
+                    let card = Rect::new(bounds.x + 48.0 + s.scroll_x, bounds.y + 36.0, 260.0, 96.0);
+                    let card_id = ElementId::new("demo_card");
+                    cx.insert_hitbox(card_id, card);
+                    cx.set_cursor(card_id, CursorHint::Pointer);
+                    cx.on_click(card_id, |app| app.toggle_playback());
+                },
+                |s, bounds, cx| {
+                    let card = Rect::new(bounds.x + 48.0 + s.scroll_x, bounds.y + 36.0, 260.0, 96.0);
+                    let card_id = ElementId::new("demo_card");
+                    let hovered = cx.is_hovered(card_id);
+                    let fill = if hovered {
+                        Theme::CONTROL.opaque()
+                    } else {
+                        Theme::RAISED.opaque()
+                    };
+                    let border = if s.playing {
+                        Theme::ACCENT.opaque()
+                    } else if hovered {
+                        Theme::line3()
+                    } else {
+                        Theme::line2()
+                    };
+                    cx.rounded_rect(card.x, card.y, card.w, card.h, 8.0, fill, 1.0, border);
+
+                    cx.push_clip(card);
+                    cx.fill_rounded_rect(
+                        card.x + 152.0,
+                        card.y + 30.0,
+                        180.0,
+                        96.0,
+                        6.0,
+                        Theme::HOT.alpha(0.45),
+                    );
+                    cx.pop_clip();
+
+                    let icon_color = if s.playing {
+                        Theme::ACCENT.opaque()
+                    } else {
+                        Theme::TEXT_SECONDARY.opaque()
+                    };
+                    cx.triangle(
+                        card.x + 28.0,
+                        card.y + 36.0,
+                        18.0,
+                        22.0,
+                        Direction::Right,
+                        icon_color,
+                    );
+                },
+            );
+        });
+    });
 }
