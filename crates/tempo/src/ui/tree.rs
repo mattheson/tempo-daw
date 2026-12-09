@@ -16,8 +16,34 @@ use crate::ui::interaction::{
 };
 use crate::ui::layout::{Align, Axis, Edges, Justify, LayoutStyle, Rect, Size, arrange_children};
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for () {}
+    impl Sealed for super::ElementId {}
+}
+
+/// Typestate marker for [`Div`]'s identity: `()` (anonymous) or [`ElementId`] (interactive).
+pub trait DivId: sealed::Sealed {
+    fn into_optional_id(self) -> Option<ElementId>;
+}
+
+impl DivId for () {
+    fn into_optional_id(self) -> Option<ElementId> {
+        None
+    }
+}
+
+impl DivId for ElementId {
+    fn into_optional_id(self) -> Option<ElementId> {
+        Some(self)
+    }
+}
+
 /// Stack-allocated configuration builder for a flex container / rounded-rectangle node.
-pub struct Div<S> {
+///
+/// Interactive modifiers (`hover_bg`, `active_bg`, `cursor`, `on_click`, ...) require calling
+/// [`Div::id`] first, transitioning `Div<S, ()>` to `Div<S, ElementId>`.
+pub struct Div<S, I = ()> {
     style: LayoutStyle,
     bg: Option<Color>,
     hover_bg: Option<Color>,
@@ -26,12 +52,12 @@ pub struct Div<S> {
     border_color: Color,
     corner_radius: f32,
     clip_children: bool,
-    id: Option<ElementId>,
+    id: I,
     // Boxed lazily so non-interactive layout `Div`s stay compact in `UiTree::nodes`.
     handlers: Option<Box<ElementHandlers<S>>>,
 }
 
-/// Start a default [`Div`] configuration (row flex, auto size, transparent).
+/// Start a default anonymous [`Div`] configuration (row flex, auto size, transparent).
 pub fn div<S>() -> Div<S> {
     Div {
         style: LayoutStyle::default(),
@@ -42,13 +68,13 @@ pub fn div<S>() -> Div<S> {
         border_color: Color::TRANSPARENT,
         corner_radius: 0.0,
         clip_children: false,
-        id: None,
+        id: (),
         handlers: None,
     }
 }
 
 #[allow(dead_code)]
-impl<S> Div<S> {
+impl<S, I> Div<S, I> {
     pub fn row(mut self) -> Self {
         self.style.axis = Axis::Row;
         self
@@ -147,16 +173,6 @@ impl<S> Div<S> {
         self
     }
 
-    pub fn hover_bg(mut self, color: Color) -> Self {
-        self.hover_bg = Some(color);
-        self
-    }
-
-    pub fn active_bg(mut self, color: Color) -> Self {
-        self.active_bg = Some(color);
-        self
-    }
-
     pub fn rounded(mut self, radius: f32) -> Self {
         self.corner_radius = radius;
         self
@@ -168,8 +184,52 @@ impl<S> Div<S> {
         self
     }
 
-    pub fn id(mut self, key: impl Hash) -> Self {
-        self.id = Some(ElementId::new(key));
+    fn into_stored(self) -> Div<S, Option<ElementId>>
+    where
+        I: DivId,
+    {
+        Div {
+            style: self.style,
+            bg: self.bg,
+            hover_bg: self.hover_bg,
+            active_bg: self.active_bg,
+            border_width: self.border_width,
+            border_color: self.border_color,
+            corner_radius: self.corner_radius,
+            clip_children: self.clip_children,
+            id: self.id.into_optional_id(),
+            handlers: self.handlers,
+        }
+    }
+}
+
+impl<S> Div<S, ()> {
+    /// Assign a stable [`ElementId`], unlocking interactive state and event handler builders.
+    pub fn id(self, key: impl Hash) -> Div<S, ElementId> {
+        Div {
+            style: self.style,
+            bg: self.bg,
+            hover_bg: self.hover_bg,
+            active_bg: self.active_bg,
+            border_width: self.border_width,
+            border_color: self.border_color,
+            corner_radius: self.corner_radius,
+            clip_children: self.clip_children,
+            id: ElementId::new(key),
+            handlers: self.handlers,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<S> Div<S, ElementId> {
+    pub fn hover_bg(mut self, color: Color) -> Self {
+        self.hover_bg = Some(color);
+        self
+    }
+
+    pub fn active_bg(mut self, color: Color) -> Self {
+        self.active_bg = Some(color);
         self
     }
 
@@ -212,7 +272,7 @@ type CanvasPrepaint<S> = Box<dyn FnMut(&S, Rect, &mut PrepaintCx<'_, S>)>;
 type CanvasPaint<S> = Box<dyn FnMut(&S, Rect, &mut PaintCx<'_>)>;
 
 enum NodeKind<S> {
-    Div(Div<S>),
+    Div(Div<S, Option<ElementId>>),
     Canvas {
         style: LayoutStyle,
         prepaint: Option<CanvasPrepaint<S>>,
@@ -246,7 +306,7 @@ pub struct UiTree<S> {
     child_styles: Vec<LayoutStyle>,
     child_measured: Vec<(f32, f32)>,
     child_rects: Vec<Rect>,
-    paint_clips: ClipStack,
+    clips: ClipStack,
 }
 
 impl<S> Default for UiTree<S> {
@@ -257,7 +317,7 @@ impl<S> Default for UiTree<S> {
             child_styles: Vec::with_capacity(16),
             child_measured: Vec::with_capacity(16),
             child_rects: Vec::with_capacity(16),
-            paint_clips: ClipStack::new(),
+            clips: ClipStack::new(),
         }
     }
 }
@@ -289,7 +349,7 @@ impl<S> UiTree<S> {
         };
 
         let Some(root) = root else {
-            let (_, saved) = interaction.begin_prepaint();
+            let (_, saved) = interaction.begin_prepaint(&mut self.clips);
             interaction.finish_prepaint(saved);
             return;
         };
@@ -300,14 +360,14 @@ impl<S> UiTree<S> {
         self.arrange_node(root, window_rect);
 
         // 2. Prepaint: collect hitboxes and local event handlers in paint order.
-        let (mut pp, saved) = interaction.begin_prepaint();
+        let (mut pp, saved) = interaction.begin_prepaint(&mut self.clips);
         Self::prepaint_node(&mut self.nodes, root, state, &mut pp);
         interaction.finish_prepaint(saved);
 
         // 3. Paint: emit clipped painter's-order primitives into `scene`.
         let mut paint_cx = PaintCx::new(
             scene,
-            &mut self.paint_clips,
+            &mut self.clips,
             interaction.hovered,
             interaction.active,
             scale_factor,
@@ -515,8 +575,8 @@ impl<S> Ui<'_, S> {
     }
 
     /// Add a [`Div`] container and populate its children inside `children`.
-    pub fn div(&mut self, config: Div<S>, children: impl FnOnce(&mut Ui<'_, S>)) {
-        let idx = self.push_node(NodeKind::Div(config));
+    pub fn div<I: DivId>(&mut self, config: Div<S, I>, children: impl FnOnce(&mut Ui<'_, S>)) {
+        let idx = self.push_node(NodeKind::Div(config.into_stored()));
         let prev = self.parent;
         self.parent = Some(idx);
         children(self);
@@ -524,8 +584,8 @@ impl<S> Ui<'_, S> {
     }
 
     /// Add a childless [`Div`] leaf (e.g. a spacer, divider, or simple button).
-    pub fn leaf(&mut self, config: Div<S>) {
-        self.push_node(NodeKind::Div(config));
+    pub fn leaf<I: DivId>(&mut self, config: Div<S, I>) {
+        self.push_node(NodeKind::Div(config.into_stored()));
     }
 
     /// Add a fill-sized procedural canvas with both `prepaint` and `paint` callbacks.

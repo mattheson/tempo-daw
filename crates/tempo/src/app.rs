@@ -4,7 +4,7 @@
 //! translating [`PlatformEvent`]s into UI interactions and populating [`Scene`] each frame.
 
 use crate::platform::{
-    CursorHint, EventOutcome, Key, MouseButton, PlatformApp, PlatformEvent, TitlebarHit,
+    CursorHint, EventOutcome, Key, MouseButton, PlatformEvent, TitlebarHit,
 };
 use crate::quad::{Direction, QuadLayer};
 use crate::scene::{GpuInitCx, Scene};
@@ -55,14 +55,13 @@ impl App {
             interaction: InteractionState::default(),
         }
     }
-}
-
-impl PlatformApp for App {
-    fn init_gpu(&mut self, gpu: &GpuInitCx<'_>, scene: &mut Scene) {
+    /// Register all [`GpuLayer`](crate::scene::GpuLayer)s needed by the UI.
+    pub fn init_gpu(&mut self, gpu: &GpuInitCx<'_>, scene: &mut Scene) {
         scene.register(QuadLayer::new(gpu));
     }
 
-    fn on_event(&mut self, event: PlatformEvent) -> EventOutcome {
+    /// Handle one platform input or focus event.
+    pub fn on_event(&mut self, event: PlatformEvent) -> EventOutcome {
         match event {
             PlatformEvent::MouseMoved { pos, modifiers } => {
                 let redraw = self
@@ -183,7 +182,8 @@ impl PlatformApp for App {
         }
     }
 
-    fn draw(&mut self, logical_size: (f32, f32), scale_factor: f32, scene: &mut Scene) {
+    /// Populate `scene` for `logical_size` in top-left logical points at HiDPI `scale_factor`.
+    pub fn draw(&mut self, logical_size: (f32, f32), scale_factor: f32, scene: &mut Scene) {
         let state = &self.state;
         self.ui.render(
             state,
@@ -195,8 +195,14 @@ impl PlatformApp for App {
         );
     }
 
-    fn cursor_hint(&self) -> CursorHint {
+    /// Current cursor icon hint for the pointer location.
+    pub fn cursor_hint(&self) -> CursorHint {
         self.interaction.cursor_hint()
+    }
+
+    /// Return `true` while continuous display-synced frames are needed (e.g. playback or meters).
+    pub fn wants_animation(&self) -> bool {
+        false
     }
 }
 
@@ -218,6 +224,7 @@ fn build_ui(ui: &mut Ui<'_, AppState>, state: &AppState, scale: f32) {
                 ui.leaf(div().w(TRAFFIC_LIGHT_SPACER));
                 ui.div(
                     div()
+                        .id("transport_play")
                         .row()
                         .size(28.0, 22.0)
                         .center()
@@ -233,7 +240,6 @@ fn build_ui(ui: &mut Ui<'_, AppState>, state: &AppState, scale: f32) {
                             Theme::CONTROL_HOVER.opaque()
                         })
                         .active_bg(Theme::RAISED.opaque())
-                        .id("transport_play")
                         .on_click(|s: &mut AppState| s.toggle_playback()),
                     |ui| {
                         ui.div(div().size(10.0, 12.0), |ui| {

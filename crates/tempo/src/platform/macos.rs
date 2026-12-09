@@ -29,11 +29,12 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CADisplayLink, CALayer, CALayerDelegate, CAMetalLayer, CATransaction};
 
+use crate::app::App;
 use crate::color::Srgb;
 use crate::gpu::{GpuState, RenderOutcome};
 
 use super::{
-    CursorHint, EventOutcome, Key, Modifiers, MouseButton, PlatformApp, PlatformEvent, TitlebarHit,
+    CursorHint, EventOutcome, Key, Modifiers, MouseButton, PlatformEvent, TitlebarHit,
 };
 
 const INITIAL_WINDOW_W: f64 = 1280.0;
@@ -41,7 +42,7 @@ const INITIAL_WINDOW_H: f64 = 760.0;
 const MIN_WINDOW_W: f64 = 720.0;
 const MIN_WINDOW_H: f64 = 420.0;
 
-pub(super) fn run(app_impl: Box<dyn PlatformApp>, window_bg: Srgb) {
+pub(super) fn run(mut app: App, window_bg: Srgb) {
     let mtm = MainThreadMarker::new().expect("on the main thread");
 
     let ns_app = NSApplication::sharedApplication(mtm);
@@ -104,12 +105,12 @@ pub(super) fn run(app_impl: Box<dyn PlatformApp>, window_bg: Srgb) {
             phys_w as u32,
             phys_h as u32,
             scale as f32,
+            window_bg.opaque(),
         )
     };
-    let mut app_impl = app_impl;
-    gpu.init_layers(|cx, scene| app_impl.init_gpu(cx, scene));
+    gpu.init_layers(|cx, scene| app.init_gpu(cx, scene));
 
-    let host = HostState::new(gpu, app_impl);
+    let host = HostState::new(gpu, app);
     let view = TempoView::new(mtm, r, l, host);
     w.setContentView(Some(&view));
     w.makeFirstResponder(Some(&view));
@@ -199,10 +200,10 @@ fn menu_item(
     unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(action), key) }
 }
 
-/// Per-window main-thread host pairing [`GpuState`], [`PlatformApp`], and `CADisplayLink` pacing.
+/// Per-window main-thread host pairing [`GpuState`], [`App`], and `CADisplayLink` pacing.
 struct HostState {
     gpu: GpuState,
-    app: Box<dyn PlatformApp>,
+    app: App,
     display_link: Option<Retained<CADisplayLink>>,
     occluded: bool,
     needs_redraw: bool,
@@ -210,7 +211,7 @@ struct HostState {
 }
 
 impl HostState {
-    fn new(gpu: GpuState, app: Box<dyn PlatformApp>) -> Self {
+    fn new(gpu: GpuState, app: App) -> Self {
         Self {
             gpu,
             app,

@@ -33,4 +33,4 @@ pub use interaction::{
 #[allow(unused_imports)]
 pub use layout::{Align, Axis, Edges, Justify, LayoutStyle, Rect, Size};
 #[allow(unused_imports)]
-pub use tree::{Div, Ui, UiTree, div};
+pub use tree::{Div, DivId, Ui, UiTree, div};

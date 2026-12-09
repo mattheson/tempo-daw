@@ -5,8 +5,8 @@ use std::hash::Hash;
 
 use crate::color::Color;
 use crate::platform::{CursorHint, Modifiers};
-use crate::quad::{ClipRect, Direction, QuadInstance, QuadLayer};
-use crate::scene::{GpuLayer, Scene};
+use crate::quad::{Direction, QuadInstance, QuadLayer};
+use crate::scene::{ClipRect, GpuLayer, Scene};
 use crate::ui::layout::Rect;
 use crate::util::fnv1a_hash;
 
@@ -164,7 +164,6 @@ pub struct InteractionState<S> {
     middle_bounds: Option<Rect>,
     hitboxes: Vec<Hitbox>,
     handlers: HashMap<ElementId, ElementHandlers<S>>,
-    clip_scratch: ClipStack,
 }
 
 impl<S> Default for InteractionState<S> {
@@ -180,17 +179,19 @@ impl<S> Default for InteractionState<S> {
             middle_bounds: None,
             hitboxes: Vec::with_capacity(64),
             handlers: HashMap::with_capacity(64),
-            clip_scratch: ClipStack::new(),
         }
     }
 }
 
 #[allow(dead_code)]
 impl<S> InteractionState<S> {
-    /// Prepare for a new prepaint pass, reusing `hitboxes` and `handlers` buffers while saving
+    /// Prepare for a new prepaint pass, reusing `hitboxes`, `handlers`, and `clips` while saving
     /// only active drag handlers (never `on_click` / `on_mouse_down`) in case a dragged element is
     /// culled off-screen this frame.
-    pub(crate) fn begin_prepaint(&mut self) -> (PrepaintCx<'_, S>, SavedDragCapture<S>) {
+    pub(crate) fn begin_prepaint<'a>(
+        &'a mut self,
+        clips: &'a mut ClipStack,
+    ) -> (PrepaintCx<'a, S>, SavedDragCapture<S>) {
         let saved_active = self.active.and_then(|id| {
             let h = self.handlers.get_mut(&id)?;
             Some((id, h.on_drag.take()?, h.cursor))
@@ -201,11 +202,11 @@ impl<S> InteractionState<S> {
         });
         self.hitboxes.clear();
         self.handlers.clear();
-        self.clip_scratch.reset();
+        clips.reset();
         let cx = PrepaintCx {
             hitboxes: &mut self.hitboxes,
             handlers: &mut self.handlers,
-            clips: &mut self.clip_scratch,
+            clips,
         };
         (
             cx,
@@ -739,11 +740,12 @@ mod tests {
     #[test]
     fn active_drag_survives_frame_culling() {
         let mut inter = InteractionState::<i32>::default();
+        let mut clips = ClipStack::new();
         let mut state = 0i32;
         let id = ElementId::new("drag_target");
 
         {
-            let (mut pp, saved) = inter.begin_prepaint();
+            let (mut pp, saved) = inter.begin_prepaint(&mut clips);
             pp.insert_hitbox(id, Rect::new(0.0, 0.0, 40.0, 20.0));
             pp.on_drag(id, |ev, s: &mut i32| *s += ev.dx as i32);
             inter.finish_prepaint(saved);
@@ -754,7 +756,7 @@ mod tests {
         assert_eq!(state, 10);
 
         // Next frame culls the element completely (empty prepaint).
-        let (_, saved) = inter.begin_prepaint();
+        let (_, saved) = inter.begin_prepaint(&mut clips);
         inter.finish_prepaint(saved);
         inter.on_cursor_moved((35.0, 10.0), Modifiers::default(), &mut state);
         assert_eq!(state, 25);
@@ -763,12 +765,13 @@ mod tests {
     #[test]
     fn click_tolerates_jitter_suppresses_hover_bleed_and_cancels_on_focus_loss() {
         let mut inter = InteractionState::<i32>::default();
+        let mut clips = ClipStack::new();
         let mut state = 0i32;
         let btn = ElementId::new("btn");
         let other = ElementId::new("other");
 
         {
-            let (mut pp, saved) = inter.begin_prepaint();
+            let (mut pp, saved) = inter.begin_prepaint(&mut clips);
             pp.insert_hitbox(btn, Rect::new(0.0, 0.0, 40.0, 24.0));
             pp.on_click(btn, |s: &mut i32| *s += 1);
             pp.insert_hitbox(other, Rect::new(50.0, 0.0, 40.0, 24.0));
@@ -790,7 +793,7 @@ mod tests {
 
         // Focus loss cancels both left and middle captures even when both are held simultaneously.
         {
-            let (mut pp, saved) = inter.begin_prepaint();
+            let (mut pp, saved) = inter.begin_prepaint(&mut clips);
             pp.insert_hitbox(btn, Rect::new(0.0, 0.0, 40.0, 24.0));
             pp.on_click(btn, |s: &mut i32| *s += 1);
             pp.on_middle_drag(btn, |ev, s: &mut i32| *s += ev.dx as i32);
@@ -806,7 +809,7 @@ mod tests {
         // Removing a button's `on_click` handler mid-press must NOT fire the stale click on release.
         assert!(inter.on_left_press((10.0, 12.0), Modifiers::default(), &mut state));
         {
-            let (mut pp, saved) = inter.begin_prepaint();
+            let (mut pp, saved) = inter.begin_prepaint(&mut clips);
             pp.insert_hitbox(btn, Rect::new(0.0, 0.0, 40.0, 24.0));
             inter.finish_prepaint(saved);
         }

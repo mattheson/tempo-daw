@@ -14,8 +14,8 @@ use std::ffi::c_void;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::color::Color;
 use crate::scene::{GpuInitCx, Scene};
-use crate::theme::Theme;
 use crate::util::block_on;
 
 /// Per-frame viewport uniforms bound at `@group(0) @binding(0)` (16-byte aligned).
@@ -46,12 +46,13 @@ pub struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     uniform_buf: wgpu::Buffer,
+    clear_color: wgpu::Color,
     scene: Scene,
 }
 
 impl GpuState {
-    /// Initialize `wgpu` on an existing `CAMetalLayer` with physical size `(width, height)` in pixels
-    /// and HiDPI `scale_factor` (`physical_px / logical_pt`, clamped `>= 1.0`).
+    /// Initialize `wgpu` on an existing `CAMetalLayer` with physical size `(width, height)` in pixels,
+    /// HiDPI `scale_factor` (`physical_px / logical_pt`, clamped `>= 1.0`), and linear `clear_color`.
     ///
     /// # Safety
     /// - `layer` must be a non-null pointer to an initialized `CAMetalLayer`.
@@ -63,6 +64,7 @@ impl GpuState {
         width: u32,
         height: u32,
         scale_factor: f32,
+        clear_color: Color,
     ) -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
 
@@ -74,7 +76,7 @@ impl GpuState {
                 .expect("create wgpu surface")
         };
 
-        Self::from_surface(instance, surface, width, height, scale_factor)
+        Self::from_surface(instance, surface, width, height, scale_factor, clear_color)
     }
 
     /// Initialize adapter, device, queue, sRGB swapchain, and shared uniform buffer on `surface`.
@@ -84,6 +86,7 @@ impl GpuState {
         width: u32,
         height: u32,
         scale_factor: f32,
+        clear_color: Color,
     ) -> Self {
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -134,6 +137,7 @@ impl GpuState {
             device,
             queue,
             uniform_buf,
+            clear_color: clear_color.into(),
             scene: Scene::default(),
         }
     }
@@ -200,7 +204,7 @@ impl GpuState {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(Theme::WELL.opaque().into()),
+                        load: wgpu::LoadOp::Clear(self.clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],

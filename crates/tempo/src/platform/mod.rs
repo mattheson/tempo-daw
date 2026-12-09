@@ -2,18 +2,18 @@
 //!
 //! # Responsibilities & Boundaries
 //! Defines the cross-platform event types ([`PlatformEvent`], [`Key`], [`Modifiers`],
-//! [`CursorHint`]) and [`PlatformApp`] trait implemented by the application layer. All
+//! [`CursorHint`]) and launches the native OS windowing shell driving [`App`]. All
 //! OS-specific windowing, menu bar, display pacing, and native input translation live beneath
 //! this module.
 //!
 //! # Thread Contract
-//! **Main thread only.** [`run`] and all [`PlatformApp`] callbacks execute on the OS main thread.
+//! **Main thread only.** [`run`] and all OS shell callbacks execute on the OS main thread.
 
 #[cfg(target_os = "macos")]
 mod macos;
 
+use crate::app::App;
 use crate::color::Srgb;
-use crate::scene::{GpuInitCx, Scene};
 
 /// Keyboard modifier flags decoupled from OS event types.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,7 +117,7 @@ pub enum PlatformEvent {
     FocusLost,
 }
 
-/// Result returned from [`PlatformApp::on_event`].
+/// Result returned from [`App::on_event`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EventOutcome {
     /// Whether the event was consumed (unhandled key shortcuts fall through to OS menu bars).
@@ -128,33 +128,10 @@ pub struct EventOutcome {
     pub titlebar: TitlebarHit,
 }
 
-/// Platform-agnostic application interface driven by the native OS shell.
-pub trait PlatformApp {
-    /// Register any [`GpuLayer`](crate::scene::GpuLayer)s needed by this application at startup.
-    fn init_gpu(&mut self, gpu: &GpuInitCx<'_>, scene: &mut Scene);
-
-    /// Handle one OS input or focus event.
-    fn on_event(&mut self, event: PlatformEvent) -> EventOutcome;
-
-    /// Populate `scene` (pre-cleared by the renderer) for `logical_size` in top-left logical
-    /// points at HiDPI `scale_factor`.
-    fn draw(&mut self, logical_size: (f32, f32), scale_factor: f32, scene: &mut Scene);
-
-    /// Current cursor icon hint for the pointer location.
-    fn cursor_hint(&self) -> CursorHint {
-        CursorHint::Default
-    }
-
-    /// Return `true` while continuous display-synced frames are needed (e.g. playback or meters).
-    fn wants_animation(&self) -> bool {
-        false
-    }
-}
-
 /// Launch the native platform window with initial `window_bg` and run the OS event loop.
-pub fn run<A: PlatformApp + 'static>(app: A, window_bg: Srgb) {
+pub fn run(app: App, window_bg: Srgb) {
     #[cfg(target_os = "macos")]
-    macos::run(Box::new(app), window_bg);
+    macos::run(app, window_bg);
 
     #[cfg(not(target_os = "macos"))]
     {

@@ -6,42 +6,9 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::Color;
-use crate::scene::{GpuInitCx, GpuLayer};
+use crate::scene::{ClipRect, GpuInitCx, GpuLayer};
 
 const QUAD_SHADER_SRC: &str = include_str!("shaders/quad.wgsl");
-
-/// Axis-aligned clip rectangle in logical points (`[min_x, max_x) x [min_y, max_y)`, top-left origin).
-#[derive(Clone, Copy, Debug)]
-pub struct ClipRect {
-    pub min_x: f32,
-    pub min_y: f32,
-    pub max_x: f32,
-    pub max_y: f32,
-}
-
-impl ClipRect {
-    /// Unbounded clip rect covering all finite logical coordinates.
-    pub const UNCLIPPED: Self = Self {
-        min_x: -1.0e9,
-        min_y: -1.0e9,
-        max_x: 1.0e9,
-        max_y: 1.0e9,
-    };
-
-    /// Build a clip rect from top-left `(x, y)` and non-negative size `(w, h)` in logical points.
-    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self {
-            min_x: x,
-            min_y: y,
-            max_x: x + w.max(0.0),
-            max_y: y + h.max(0.0),
-        }
-    }
-
-    pub fn to_array(self) -> [f32; 4] {
-        [self.min_x, self.min_y, self.max_x, self.max_y]
-    }
-}
 
 /// Cardinal orientation for directional triangle quads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

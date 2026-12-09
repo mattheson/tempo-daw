@@ -1,6 +1,6 @@
 //! Lightweight flexbox-style 2D layout engine in logical points (top-left origin).
 
-use crate::quad::ClipRect;
+use crate::scene::ClipRect;
 
 /// Axis-aligned rectangle in logical points (top-left origin, half-open `[x, right) x [y, bottom)`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
