@@ -1,12 +1,13 @@
 //! Platform-agnostic Tempo application state and declarative UI assembly.
 //!
 //! Pairs domain state ([`AppState`]) with a persistent [`UiTree`] and [`InteractionState`],
-//! translating [`PlatformEvent`]s into UI interactions and emitting [`QuadInstance`]s each frame.
+//! translating [`PlatformEvent`]s into UI interactions and populating [`Scene`] each frame.
 
 use crate::platform::{
     CursorHint, EventOutcome, Key, MouseButton, PlatformApp, PlatformEvent, TitlebarHit,
 };
-use crate::quad::{Direction, QuadInstance};
+use crate::quad::{Direction, QuadLayer};
+use crate::scene::{GpuInitCx, Scene};
 use crate::theme::Theme;
 use crate::ui::{Align, ElementId, InteractionState, Rect, Ui, UiTree, div};
 
@@ -57,6 +58,10 @@ impl App {
 }
 
 impl PlatformApp for App {
+    fn init_gpu(&mut self, gpu: &GpuInitCx<'_>, scene: &mut Scene) {
+        scene.register(QuadLayer::new(gpu));
+    }
+
     fn on_event(&mut self, event: PlatformEvent) -> EventOutcome {
         match event {
             PlatformEvent::MouseMoved { pos, modifiers } => {
@@ -178,19 +183,14 @@ impl PlatformApp for App {
         }
     }
 
-    fn draw(
-        &mut self,
-        logical_size: (f32, f32),
-        scale_factor: f32,
-        quads: &mut Vec<QuadInstance>,
-    ) {
+    fn draw(&mut self, logical_size: (f32, f32), scale_factor: f32, scene: &mut Scene) {
         let state = &self.state;
         self.ui.render(
             state,
             logical_size,
             scale_factor,
             &mut self.interaction,
-            quads,
+            scene,
             |ui| build_ui(ui, state, scale_factor),
         );
     }

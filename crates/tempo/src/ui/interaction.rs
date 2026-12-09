@@ -5,7 +5,8 @@ use std::hash::Hash;
 
 use crate::color::Color;
 use crate::platform::{CursorHint, Modifiers};
-use crate::quad::{ClipRect, Direction, QuadInstance};
+use crate::quad::{ClipRect, Direction, QuadInstance, QuadLayer};
+use crate::scene::{GpuLayer, Scene};
 use crate::ui::layout::Rect;
 use crate::util::fnv1a_hash;
 
@@ -636,9 +637,9 @@ impl<S> PrepaintCx<'_, S> {
     }
 }
 
-/// Context passed during the paint pass to emit clipped [`QuadInstance`]s in logical points.
+/// Context passed during the paint pass to emit clipped primitives into [`Scene`] in logical points.
 pub struct PaintCx<'a> {
-    quads: &'a mut Vec<QuadInstance>,
+    scene: &'a mut Scene,
     clips: &'a mut ClipStack,
     hovered: Option<ElementId>,
     active: Option<ElementId>,
@@ -650,7 +651,7 @@ pub struct PaintCx<'a> {
 #[allow(dead_code)]
 impl<'a> PaintCx<'a> {
     pub(crate) fn new(
-        quads: &'a mut Vec<QuadInstance>,
+        scene: &'a mut Scene,
         clips: &'a mut ClipStack,
         hovered: Option<ElementId>,
         active: Option<ElementId>,
@@ -658,7 +659,7 @@ impl<'a> PaintCx<'a> {
     ) -> Self {
         clips.reset();
         Self {
-            quads,
+            scene,
             clips,
             hovered,
             active,
@@ -686,9 +687,17 @@ impl<'a> PaintCx<'a> {
         self.clips.current()
     }
 
+    /// Emit custom primitives directly onto any registered [`GpuLayer`] with the active [`ClipRect`],
+    /// preserving exact painter's order relative to quads and other layers.
+    pub fn draw_on<L: GpuLayer>(&mut self, f: impl FnOnce(&mut L, ClipRect)) {
+        let clip = self.clips.current();
+        self.scene.draw_on::<L>(|layer| f(layer, clip));
+    }
+
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Color) {
-        self.quads
-            .push(QuadInstance::rect(x, y, w, h, fill).with_clip(self.clips.current()));
+        self.draw_on::<QuadLayer>(|q, clip| {
+            q.push(QuadInstance::rect(x, y, w, h, fill).with_clip(clip));
+        });
     }
 
     pub fn fill_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: Color) {
@@ -706,17 +715,20 @@ impl<'a> PaintCx<'a> {
         border_width: f32,
         border_color: Color,
     ) {
-        self.quads.push(
-            QuadInstance::rect(x, y, w, h, fill)
-                .with_radius(radius)
-                .with_border(border_width, border_color)
-                .with_clip(self.clips.current()),
-        );
+        self.draw_on::<QuadLayer>(|q, clip| {
+            q.push(
+                QuadInstance::rect(x, y, w, h, fill)
+                    .with_radius(radius)
+                    .with_border(border_width, border_color)
+                    .with_clip(clip),
+            );
+        });
     }
 
     pub fn triangle(&mut self, x: f32, y: f32, w: f32, h: f32, dir: Direction, fill: Color) {
-        self.quads
-            .push(QuadInstance::triangle(x, y, w, h, dir, fill).with_clip(self.clips.current()));
+        self.draw_on::<QuadLayer>(|q, clip| {
+            q.push(QuadInstance::triangle(x, y, w, h, dir, fill).with_clip(clip));
+        });
     }
 }
 

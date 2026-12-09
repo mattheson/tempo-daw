@@ -1,9 +1,9 @@
-//! Cross-platform `wgpu` surface and frame rendering for Tempo.
+//! Cross-platform `wgpu` surface, uniform management, and [`Scene`] frame execution.
 //!
 //! # Responsibilities & Boundaries
-//! Owns the `wgpu` surface, device, queue, and swapchain configuration. Core rendering and
-//! pipelines are 100% platform-agnostic; only the thin surface-creation wrapper (e.g.
-//! [`GpuState::from_metal_layer`] on macOS) is OS-specific.
+//! Owns the `wgpu` surface, device, queue, shared [`FrameUniforms`] buffer, and [`Scene`].
+//! Deliberately knows nothing about concrete shader pipelines (quads, text, waveforms) — those
+//! register into [`Scene`] as [`GpuLayer`](crate::scene::GpuLayer)s via [`GpuState::init_layers`].
 //!
 //! # Thread Contract
 //! **Main thread only.** Surface creation, configuration, acquisition, and presentation must run
@@ -14,7 +14,7 @@ use std::ffi::c_void;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::quad::{QuadInstance, QuadPipeline};
+use crate::scene::{GpuInitCx, Scene};
 use crate::theme::Theme;
 use crate::util::block_on;
 
@@ -27,7 +27,7 @@ struct FrameUniforms {
     _pad: f32,
 }
 
-/// Result of attempting to acquire and present a surface frame in [`GpuState::render`].
+/// Result of attempting to acquire and present a surface frame in [`GpuState::render_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderOutcome {
     /// Frame was rendered and queued for presentation.
@@ -38,7 +38,7 @@ pub enum RenderOutcome {
     Retry,
 }
 
-/// Live `wgpu` renderer targeting a native platform surface.
+/// Live `wgpu` renderer targeting a native platform surface and executing a [`Scene`].
 pub struct GpuState {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -46,7 +46,7 @@ pub struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     uniform_buf: wgpu::Buffer,
-    quads: QuadPipeline,
+    scene: Scene,
 }
 
 impl GpuState {
@@ -77,7 +77,7 @@ impl GpuState {
         Self::from_surface(instance, surface, width, height, scale_factor)
     }
 
-    /// Initialize adapter, device, queue, and sRGB swapchain on an already-created `wgpu::Surface`.
+    /// Initialize adapter, device, queue, sRGB swapchain, and shared uniform buffer on `surface`.
     fn from_surface(
         instance: wgpu::Instance,
         surface: wgpu::Surface<'static>,
@@ -126,7 +126,6 @@ impl GpuState {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let quads = QuadPipeline::new(&device, format, &uniform_buf);
 
         Self {
             surface,
@@ -135,12 +134,26 @@ impl GpuState {
             device,
             queue,
             uniform_buf,
-            quads,
+            scene: Scene::default(),
         }
     }
 
-    /// Acquire the next swapchain texture, clear it, draw `quads`, and queue presentation.
-    pub fn render(&mut self, quads: &[QuadInstance]) -> RenderOutcome {
+    /// Register [`GpuLayer`](crate::scene::GpuLayer)s onto this renderer's [`Scene`].
+    pub fn init_layers(&mut self, init: impl FnOnce(&GpuInitCx<'_>, &mut Scene)) {
+        let cx = GpuInitCx {
+            device: &self.device,
+            surface_format: self.config.format,
+            uniform_buf: &self.uniform_buf,
+        };
+        init(&cx, &mut self.scene);
+    }
+
+    /// Acquire the next swapchain texture, let `draw` populate [`Scene`], upload all layers,
+    /// replay draw runs in painter's order, and queue presentation.
+    pub fn render_frame(
+        &mut self,
+        draw: impl FnOnce((f32, f32), f32, &mut Scene),
+    ) -> RenderOutcome {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -159,19 +172,23 @@ impl GpuState {
             }
         };
 
-        // Derive logical size from the acquired texture so uniforms always match the render target.
+        // Derive logical size from the acquired texture so uniforms and layout always match the target.
+        let logical_size = (
+            (frame.texture.width() as f32 / self.scale_factor).max(1.0),
+            (frame.texture.height() as f32 / self.scale_factor).max(1.0),
+        );
+        self.scene.clear();
+        draw(logical_size, self.scale_factor, &mut self.scene);
+
         let uniforms = FrameUniforms {
-            logical_size: [
-                (frame.texture.width() as f32 / self.scale_factor).max(1.0),
-                (frame.texture.height() as f32 / self.scale_factor).max(1.0),
-            ],
+            logical_size: [logical_size.0, logical_size.1],
             scale_factor: self.scale_factor,
             _pad: 0.0,
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-        self.quads
-            .upload(&self.device, &self.queue, &self.uniform_buf, quads);
+        self.scene
+            .upload_all(&self.device, &self.queue, &self.uniform_buf);
 
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -192,7 +209,7 @@ impl GpuState {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.quads.draw(&mut pass, quads.len() as u32);
+            self.scene.replay(&mut pass);
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);

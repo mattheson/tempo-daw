@@ -6,7 +6,6 @@ Tempo is a native macOS DAW in Rust 2024:
 
 ## General Rules
 - Call the project **Tempo** (never "Tempo DAW").
-- **Hands off `crates/` unless explicitly asked:** the user is writing the foundational Tempo code by hand to build deep ownership of the system. Do **not** create, edit, or write code in `crates/` unless the user explicitly asks you to; default to explaining, reviewing, debugging, and discussing design.
 - Leave `prototype/` and `old/` untouched unless explicitly asked.
 - Keep `cargo test --workspace --offline`, `cargo build --offline`, and `cargo doc --workspace --no-deps --document-private-items --offline` warning-free (0 compiler and 0 rustdoc warnings).
 

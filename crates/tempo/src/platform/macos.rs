@@ -31,7 +31,6 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CALayerDelegate, CAMetalLayer, C
 
 use crate::color::Srgb;
 use crate::gpu::{GpuState, RenderOutcome};
-use crate::quad::QuadInstance;
 
 use super::{
     CursorHint, EventOutcome, Key, Modifiers, MouseButton, PlatformApp, PlatformEvent, TitlebarHit,
@@ -99,7 +98,7 @@ pub(super) fn run(app_impl: Box<dyn PlatformApp>, window_bg: Srgb) {
 
     // SAFETY: `l` is a valid, initialized `CAMetalLayer` stored in `TempoViewIvars` after `host`
     // (which owns `GpuState`), so `GpuState` drops strictly before `l` on the main thread.
-    let gpu = unsafe {
+    let mut gpu = unsafe {
         GpuState::from_metal_layer(
             Retained::as_ptr(&l) as *mut c_void,
             phys_w as u32,
@@ -107,8 +106,10 @@ pub(super) fn run(app_impl: Box<dyn PlatformApp>, window_bg: Srgb) {
             scale as f32,
         )
     };
+    let mut app_impl = app_impl;
+    gpu.init_layers(|cx, scene| app_impl.init_gpu(cx, scene));
 
-    let host = HostState::new(gpu, app_impl, (r.size.width as f32, r.size.height as f32), scale as f32);
+    let host = HostState::new(gpu, app_impl);
     let view = TempoView::new(mtm, r, l, host);
     w.setContentView(Some(&view));
     w.makeFirstResponder(Some(&view));
@@ -198,14 +199,10 @@ fn menu_item(
     unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(action), key) }
 }
 
-/// Per-window main-thread host pairing [`GpuState`], [`PlatformApp`], reused quad buffer, and
-/// `CADisplayLink` pacing.
+/// Per-window main-thread host pairing [`GpuState`], [`PlatformApp`], and `CADisplayLink` pacing.
 struct HostState {
     gpu: GpuState,
     app: Box<dyn PlatformApp>,
-    quads: Vec<QuadInstance>,
-    logical_size: (f32, f32),
-    scale_factor: f32,
     display_link: Option<Retained<CADisplayLink>>,
     occluded: bool,
     needs_redraw: bool,
@@ -213,18 +210,10 @@ struct HostState {
 }
 
 impl HostState {
-    fn new(
-        gpu: GpuState,
-        app: Box<dyn PlatformApp>,
-        logical_size: (f32, f32),
-        scale_factor: f32,
-    ) -> Self {
+    fn new(gpu: GpuState, app: Box<dyn PlatformApp>) -> Self {
         Self {
             gpu,
             app,
-            quads: Vec::with_capacity(64),
-            logical_size,
-            scale_factor: scale_factor.max(1.0),
             display_link: None,
             occluded: false,
             needs_redraw: true,
@@ -261,11 +250,8 @@ impl HostState {
         self.sync_display_link();
     }
 
-    fn resize(&mut self, logical_w: f64, logical_h: f64, phys_w: u32, phys_h: u32, scale: f64) {
-        let scale_f32 = (scale as f32).max(1.0);
-        self.logical_size = ((logical_w as f32).max(1.0), (logical_h as f32).max(1.0));
-        self.scale_factor = scale_f32;
-        self.gpu.resize(phys_w, phys_h, scale_f32);
+    fn resize(&mut self, phys_w: u32, phys_h: u32, scale: f64) {
+        self.gpu.resize(phys_w, phys_h, (scale as f32).max(1.0));
     }
 
     fn sync_cursor(&mut self, force: bool) {
@@ -296,10 +282,10 @@ impl HostState {
 
     fn render(&mut self) -> RenderOutcome {
         self.needs_redraw = false;
-        self.quads.clear();
-        self.app
-            .draw(self.logical_size, self.scale_factor, &mut self.quads);
-        let outcome = self.gpu.render(&self.quads);
+        let app = &mut self.app;
+        let outcome = self
+            .gpu
+            .render_frame(|logical_size, scale, scene| app.draw(logical_size, scale, scene));
         match outcome {
             RenderOutcome::Presented => self.occluded = false,
             RenderOutcome::Occluded => self.occluded = true,
@@ -751,13 +737,10 @@ impl TempoView {
         {
             layer.setDrawableSize(CGSize::new(phys_w, phys_h));
         }
-        self.ivars().host.borrow_mut().resize(
-            size.width,
-            size.height,
-            phys_w as u32,
-            phys_h as u32,
-            scale,
-        );
+        self.ivars()
+            .host
+            .borrow_mut()
+            .resize(phys_w as u32, phys_h as u32, scale);
         CATransaction::commit();
     }
 }

@@ -13,7 +13,7 @@
 mod macos;
 
 use crate::color::Srgb;
-use crate::quad::QuadInstance;
+use crate::scene::{GpuInitCx, Scene};
 
 /// Keyboard modifier flags decoupled from OS event types.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,12 +130,15 @@ pub struct EventOutcome {
 
 /// Platform-agnostic application interface driven by the native OS shell.
 pub trait PlatformApp {
+    /// Register any [`GpuLayer`](crate::scene::GpuLayer)s needed by this application at startup.
+    fn init_gpu(&mut self, gpu: &GpuInitCx<'_>, scene: &mut Scene);
+
     /// Handle one OS input or focus event.
     fn on_event(&mut self, event: PlatformEvent) -> EventOutcome;
 
-    /// Emit the frame's quad instances into `quads` (pre-cleared by the host) for `logical_size`
-    /// in top-left logical points at HiDPI `scale_factor`.
-    fn draw(&mut self, logical_size: (f32, f32), scale_factor: f32, quads: &mut Vec<QuadInstance>);
+    /// Populate `scene` (pre-cleared by the renderer) for `logical_size` in top-left logical
+    /// points at HiDPI `scale_factor`.
+    fn draw(&mut self, logical_size: (f32, f32), scale_factor: f32, scene: &mut Scene);
 
     /// Current cursor icon hint for the pointer location.
     fn cursor_hint(&self) -> CursorHint {

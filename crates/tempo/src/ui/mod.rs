@@ -14,11 +14,11 @@
 //!
 //! # Frame Lifecycle
 //! ```text
-//! UiTree::render(&state, viewport_size, scale, &mut interaction, &mut quads, |ui| ...)
+//! UiTree::render(&state, viewport_size, scale, &mut interaction, &mut scene, |ui| ...)
 //!   1. Build    ──► writes flat `Vec<Node<S>>` via intrusive child indices (reusing capacity)
 //!   2. Layout   ──► bottom-up intrinsic measure, top-down `arrange_children` into `Node::bounds`
 //!   3. Prepaint ──► collects hitboxes + handlers into `InteractionState` (reusing buffers)
-//!   4. Paint    ──► emits clipped `QuadInstance`s into `quads`
+//!   4. Paint    ──► emits clipped primitives into registered `GpuLayer`s on `Scene`
 //! ```
 
 mod interaction;

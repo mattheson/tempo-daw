@@ -9,7 +9,7 @@ use std::hash::Hash;
 
 use crate::color::Color;
 use crate::platform::CursorHint;
-use crate::quad::QuadInstance;
+use crate::scene::Scene;
 use crate::ui::interaction::{
     ClipStack, ElementHandlers, ElementId, InteractionState, PaintCx, PinchEvent, PointerEvent,
     PrepaintCx, ScrollEvent,
@@ -264,14 +264,14 @@ impl<S> Default for UiTree<S> {
 
 impl<S> UiTree<S> {
     /// Build a UI tree with `build`, run layout (`measure` + `arrange`), prepaint hitboxes/handlers
-    /// into `interaction`, and paint clipped [`QuadInstance`]s into `quads`.
+    /// into `interaction`, and paint clipped primitives into `scene`.
     pub fn render(
         &mut self,
         state: &S,
         viewport_size: (f32, f32),
         scale_factor: f32,
         interaction: &mut InteractionState<S>,
-        quads: &mut Vec<QuadInstance>,
+        scene: &mut Scene,
         build: impl FnOnce(&mut Ui<'_, S>),
     ) {
         self.nodes.clear();
@@ -304,9 +304,9 @@ impl<S> UiTree<S> {
         Self::prepaint_node(&mut self.nodes, root, state, &mut pp);
         interaction.finish_prepaint(saved);
 
-        // 3. Paint: emit clipped painter's-order quads.
+        // 3. Paint: emit clipped painter's-order primitives into `scene`.
         let mut paint_cx = PaintCx::new(
-            quads,
+            scene,
             &mut self.paint_clips,
             interaction.hovered,
             interaction.active,
@@ -564,12 +564,14 @@ mod tests {
     use super::*;
     use crate::color::Srgb;
     use crate::platform::Modifiers;
+    use crate::quad::QuadLayer;
 
     #[test]
     fn ui_tree_layouts_clips_dispatches_clicks_and_reuses_capacity() {
         let mut tree = UiTree::<i32>::default();
         let mut inter = InteractionState::<i32>::default();
-        let mut quads = Vec::new();
+        let mut scene = Scene::default();
+        scene.register(QuadLayer::new_headless());
         let mut clicks = 0i32;
 
         let build = |ui: &mut Ui<'_, i32>| {
@@ -584,7 +586,8 @@ mod tests {
             });
         };
 
-        tree.render(&clicks, (200.0, 40.0), 2.0, &mut inter, &mut quads, build);
+        tree.render(&clicks, (200.0, 40.0), 2.0, &mut inter, &mut scene, build);
+        let quads = scene.layer::<QuadLayer>().instances();
         assert_eq!(quads.len(), 1);
         assert_eq!(quads[0].bounds, [10.0, 5.0, 60.0, 30.0]);
         assert_eq!(quads[0].clip_rect, [0.0, 0.0, 200.0, 40.0]);
@@ -595,10 +598,10 @@ mod tests {
         assert!(inter.on_left_release((25.0, 15.0), &mut clicks));
         assert_eq!(clicks, 1);
 
-        quads.clear();
-        tree.render(&clicks, (200.0, 40.0), 2.0, &mut inter, &mut quads, build);
+        scene.clear();
+        tree.render(&clicks, (200.0, 40.0), 2.0, &mut inter, &mut scene, build);
         assert_eq!(tree.nodes.capacity(), cap_after_first);
-        assert_eq!(quads.len(), 1);
+        assert_eq!(scene.layer::<QuadLayer>().instances().len(), 1);
     }
 
     #[test]
@@ -606,8 +609,9 @@ mod tests {
     fn ui_tree_rejects_multiple_root_nodes() {
         let mut tree = UiTree::<()>::default();
         let mut inter = InteractionState::<()>::default();
-        let mut quads = Vec::new();
-        tree.render(&(), (100.0, 100.0), 1.0, &mut inter, &mut quads, |ui| {
+        let mut scene = Scene::default();
+        scene.register(QuadLayer::new_headless());
+        tree.render(&(), (100.0, 100.0), 1.0, &mut inter, &mut scene, |ui| {
             ui.leaf(div());
             ui.leaf(div());
         });

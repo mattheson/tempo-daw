@@ -4,8 +4,9 @@
 //! - [`platform`]: platform-neutral event/host seam and OS windowing shell
 //! - [`ui`]: arena-backed immediate-tree / retained-interaction UI framework
 //! - [`app`]: platform-agnostic application state and declarative UI assembly
-//! - [`gpu`]: cross-platform `wgpu` surface configuration and frame rendering
-//! - [`quad`]: instanced 2D quad primitive and `wgpu` render pipeline
+//! - [`scene`]: painter's-order multi-shader [`scene::Scene`] and [`scene::GpuLayer`] plugin trait
+//! - [`gpu`]: cross-platform `wgpu` surface configuration and frame execution
+//! - [`quad`]: instanced 2D SDF quad & triangle [`quad::QuadLayer`]
 //! - [`color`] / [`theme`]: sRGB/linear color types and centralized graphite design tokens
 
 #![warn(rustdoc::broken_intra_doc_links)]
@@ -15,6 +16,7 @@ mod color;
 mod gpu;
 mod platform;
 mod quad;
+mod scene;
 mod theme;
 mod ui;
 mod util;
