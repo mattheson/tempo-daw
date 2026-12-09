@@ -31,6 +31,7 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CALayerDelegate, CAMetalLayer, C
 
 use crate::app::App;
 use crate::color::Srgb;
+use crate::geom::Vec2;
 use crate::gpu::{GpuState, RenderOutcome};
 
 use super::{
@@ -617,10 +618,10 @@ define_class!(
             let modifiers = modifiers_from_flags(event.modifierFlags());
             // Trackpads report logical points directly; discrete mouse wheels report line detents,
             // scaled to 40 logical points per detent.
-            let (dx, dy) = if event.hasPreciseScrollingDeltas() {
-                (event.scrollingDeltaX() as f32, event.scrollingDeltaY() as f32)
+            let delta = if event.hasPreciseScrollingDeltas() {
+                Vec2::new(event.scrollingDeltaX() as f32, event.scrollingDeltaY() as f32)
             } else {
-                (
+                Vec2::new(
                     event.scrollingDeltaX() as f32 * 40.0,
                     event.scrollingDeltaY() as f32 * 40.0,
                 )
@@ -631,8 +632,7 @@ define_class!(
                 .borrow_mut()
                 .dispatch(PlatformEvent::Scroll {
                     pos,
-                    dx,
-                    dy,
+                    delta,
                     modifiers,
                 });
         }
@@ -767,10 +767,10 @@ impl TempoView {
 
     /// Convert AppKit window coordinates (bottom-left origin, Y-up, logical points) into
     /// view-local top-left Y-down logical points.
-    fn convert_window_point(&self, window_pt: NSPoint) -> (f32, f32) {
+    fn convert_window_point(&self, window_pt: NSPoint) -> Vec2 {
         let pt = self.convertPoint_fromView(window_pt, None);
         let height = self.bounds().size.height;
-        (pt.x as f32, (height - pt.y) as f32)
+        Vec2::new(pt.x as f32, (height - pt.y) as f32)
     }
 
     /// Sync `CAMetalLayer` scale/drawable size and `GpuState` swapchain size inside a

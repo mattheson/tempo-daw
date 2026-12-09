@@ -17,8 +17,9 @@ use bytemuck::{Pod, Zeroable};
 use fontdue::{Font, FontSettings};
 
 use crate::color::Color;
+use crate::geom::{ClipRect, Vec2};
 use crate::gpu::{GpuSlot, StorageBuffer, create_alpha_pipeline};
-use crate::scene::{ClipRect, GpuInitCx};
+use crate::scene::GpuInitCx;
 
 const TEXT_SHADER_SRC: &str = include_str!("shaders/text.wgsl");
 const GEIST_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
@@ -252,7 +253,7 @@ impl TextLayer {
         size_logical: f32,
         face: FontFace,
         scale: f32,
-    ) -> (f32, f32) {
+    ) -> Vec2 {
         let size_phys = (size_logical * scale).round().max(1.0);
         let font = self.font(face);
         let line_h = self.line_metrics_phys(face, size_phys).1 / scale;
@@ -269,7 +270,7 @@ impl TextLayer {
             prev = Some(ch);
         }
 
-        (width_phys / scale, line_h)
+        Vec2::new(width_phys / scale, line_h)
     }
 
     /// Return `text` unchanged if it fits within `max_width_logical` logical points (with a `0.5`
@@ -698,13 +699,13 @@ mod tests {
             FontFace::MonoRegular,
             FontFace::MonoMedium,
         ] {
-            let (w, h) = layer.measure_text("Tempo 120.0", 12.0, face, 2.0);
-            assert!(w > 20.0 && h > 8.0);
+            let m = layer.measure_text("Tempo 120.0", 12.0, face, 2.0);
+            assert!(m.x > 20.0 && m.y > 8.0);
         }
 
         for mono in [FontFace::MonoRegular, FontFace::MonoMedium] {
-            let (w_zero, _) = layer.measure_text("000.0", 14.0, mono, 2.0);
-            let (w_one, _) = layer.measure_text("111.1", 14.0, mono, 2.0);
+            let w_zero = layer.measure_text("000.0", 14.0, mono, 2.0).x;
+            let w_one = layer.measure_text("111.1", 14.0, mono, 2.0).x;
             assert!((w_zero - w_one).abs() < 1e-4);
             assert_ne!(layer.font(mono).lookup_glyph_index('\u{2212}'), 0);
             assert_ne!(layer.font(mono).lookup_glyph_index('\u{221E}'), 0);
@@ -775,7 +776,7 @@ mod tests {
         let long = "Splice_128bpm_Fm_Analog_Synth_Arp_Wet_Final_Master_v3_SuperLongExportName_2026";
         let fitted = layer.fit_text_with_ellipsis(long, 200.0, 10.5, FontFace::MonoRegular, 2.0);
         assert!(fitted.ends_with('…'));
-        let (fitted_w, _) = layer.measure_text(&fitted, 10.5, FontFace::MonoRegular, 2.0);
+        let fitted_w = layer.measure_text(&fitted, 10.5, FontFace::MonoRegular, 2.0).x;
         assert!(fitted_w <= 200.5, "fitted width {fitted_w} exceeded 200px");
 
         assert_eq!(

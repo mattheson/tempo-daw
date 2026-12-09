@@ -5,8 +5,9 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::Color;
+use crate::geom::ClipRect;
 use crate::gpu::{GpuSlot, StorageBuffer, create_alpha_pipeline};
-use crate::scene::{ClipRect, GpuInitCx};
+use crate::scene::GpuInitCx;
 
 const QUAD_SHADER_SRC: &str = include_str!("shaders/quad.wgsl");
 

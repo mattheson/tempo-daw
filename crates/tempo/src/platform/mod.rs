@@ -14,6 +14,7 @@ mod macos;
 
 use crate::app::App;
 use crate::color::Srgb;
+use crate::geom::Vec2;
 
 /// Keyboard modifier flags decoupled from OS event types.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,34 +80,33 @@ pub enum TitlebarHit {
     DoubleClick,
 }
 
-/// Input and lifecycle events forwarded from the OS shell in top-left logical points (`f32`).
+/// Input and lifecycle events forwarded from the OS shell in top-left logical points ([`Vec2`]).
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub enum PlatformEvent {
     MouseDown {
-        pos: (f32, f32),
+        pos: Vec2,
         button: MouseButton,
         click_count: u32,
         modifiers: Modifiers,
     },
     MouseUp {
-        pos: (f32, f32),
+        pos: Vec2,
         button: MouseButton,
         modifiers: Modifiers,
     },
     MouseMoved {
-        pos: (f32, f32),
+        pos: Vec2,
         modifiers: Modifiers,
     },
     MouseExited,
     Scroll {
-        pos: (f32, f32),
-        dx: f32,
-        dy: f32,
+        pos: Vec2,
+        delta: Vec2,
         modifiers: Modifiers,
     },
     Pinch {
-        pos: (f32, f32),
+        pos: Vec2,
         delta: f32,
         modifiers: Modifiers,
     },

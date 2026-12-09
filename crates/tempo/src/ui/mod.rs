@@ -26,11 +26,13 @@ mod layout;
 mod tree;
 
 #[allow(unused_imports)]
+pub use crate::geom::{Edges, Rect, Vec2};
+#[allow(unused_imports)]
 pub use interaction::{
     ElementHandlers, ElementId, Hitbox, InteractionState, PaintCx, PinchEvent, PointerEvent,
     PrepaintCx, ScrollEvent,
 };
 #[allow(unused_imports)]
-pub use layout::{Align, Axis, Edges, Justify, LayoutStyle, Rect, Size};
+pub use layout::{Align, Axis, Justify, LayoutStyle, Size};
 #[allow(unused_imports)]
 pub use tree::{Div, DivId, Text, TextStyle, Ui, UiTree, div, text, text_style};

@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use crate::color::Color;
+use crate::geom::{ClipRect, Rect, Vec2};
 use crate::platform::{CursorHint, Modifiers};
 use crate::quad::{Direction, QuadInstance};
-use crate::scene::{ClipRect, Scene};
+use crate::scene::Scene;
 use crate::text::FontFace;
-use crate::ui::layout::Rect;
 use crate::util::fnv1a_hash;
 
 /// Stable lightweight identifier for interactive UI elements (64-bit FNV-1a hash).
@@ -30,13 +30,9 @@ pub struct Hitbox {
 }
 
 impl Hitbox {
-    /// True when `(x, y)` lies inside both `bounds` and `clip` (half-open logical points).
-    pub fn contains(self, x: f32, y: f32) -> bool {
-        self.bounds.contains(x, y)
-            && x >= self.clip.min_x
-            && x < self.clip.max_x
-            && y >= self.clip.min_y
-            && y < self.clip.max_y
+    /// True when `pos` lies inside both `bounds` and `clip` (half-open logical points).
+    pub fn contains(self, pos: Vec2) -> bool {
+        self.bounds.contains(pos) && self.clip.contains(pos)
     }
 }
 
@@ -44,32 +40,27 @@ impl Hitbox {
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub struct PointerEvent {
-    pub x: f32,
-    pub y: f32,
-    pub dx: f32,
-    pub dy: f32,
+    pub pos: Vec2,
+    pub delta: Vec2,
     pub modifiers: Modifiers,
     pub bounds: Rect,
 }
 
-/// Scroll event at logical cursor position `(x, y)` with logical-point deltas `(dx, dy)`.
+/// Scroll event at logical cursor position `pos` with logical-point `delta`.
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub struct ScrollEvent {
-    pub x: f32,
-    pub y: f32,
-    pub dx: f32,
-    pub dy: f32,
+    pub pos: Vec2,
+    pub delta: Vec2,
     pub modifiers: Modifiers,
     pub bounds: Rect,
 }
 
-/// Trackpad pinch gesture at logical cursor position `(x, y)`.
+/// Trackpad pinch gesture at logical cursor position `pos`.
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub struct PinchEvent {
-    pub x: f32,
-    pub y: f32,
+    pub pos: Vec2,
     pub delta: f32,
     pub modifiers: Modifiers,
     pub bounds: Rect,
@@ -127,7 +118,7 @@ impl ClipStack {
     }
 
     pub(crate) fn push(&mut self, rect: Rect) {
-        let next = intersect_clip(self.current(), rect.to_clip_rect());
+        let next = self.current().intersect(rect.to_clip_rect());
         self.stack.push(next);
     }
 
@@ -139,15 +130,6 @@ impl ClipStack {
     }
 }
 
-fn intersect_clip(a: ClipRect, b: ClipRect) -> ClipRect {
-    ClipRect {
-        min_x: a.min_x.max(b.min_x),
-        min_y: a.min_y.max(b.min_y),
-        max_x: a.max_x.min(b.max_x),
-        max_y: a.max_y.min(b.max_y),
-    }
-}
-
 /// Minimum pointer travel in logical points before a draggable press transitions into a drag.
 const DRAG_THRESHOLD_PT: f32 = 3.0;
 
@@ -155,11 +137,11 @@ const DRAG_THRESHOLD_PT: f32 = 3.0;
 ///
 /// Reuses its `hitboxes` and `handlers` allocations across frames via [`PrepaintCx`].
 pub struct InteractionState<S> {
-    cursor: Option<(f32, f32)>,
+    cursor: Option<Vec2>,
     pub(crate) hovered: Option<ElementId>,
     pub(crate) active: Option<ElementId>,
     middle_active: Option<ElementId>,
-    drag_origin: Option<(f32, f32)>,
+    drag_origin: Option<Vec2>,
     dragging: bool,
     active_bounds: Option<Rect>,
     middle_bounds: Option<Rect>,
@@ -261,11 +243,11 @@ impl<S> InteractionState<S> {
     }
 
     /// Topmost interactive hitbox under `pos` (reverse paint order).
-    pub fn hit_test(&self, pos: (f32, f32)) -> Option<Hitbox> {
+    pub fn hit_test(&self, pos: Vec2) -> Option<Hitbox> {
         self.hitboxes
             .iter()
             .rev()
-            .find(|hb| hb.contains(pos.0, pos.1))
+            .find(|hb| hb.contains(pos))
             .copied()
     }
 
@@ -312,7 +294,7 @@ impl<S> InteractionState<S> {
     /// Process cursor motion; returns `true` when hover or an active drag changed state.
     pub fn on_cursor_moved(
         &mut self,
-        pos: (f32, f32),
+        pos: Vec2,
         modifiers: Modifiers,
         state: &mut S,
     ) -> bool {
@@ -321,18 +303,16 @@ impl<S> InteractionState<S> {
         self.cursor = Some(pos);
         self.hovered = self.compute_hovered();
 
-        let dx = pos.0 - prev.0;
-        let dy = pos.1 - prev.1;
-        let moved = dx.abs() > 1e-4 || dy.abs() > 1e-4;
+        let delta = pos - prev;
+        let moved = delta.x.abs() > 1e-4 || delta.y.abs() > 1e-4;
         let mut dirty = self.hovered != prev_hovered;
 
         if let Some(id) = self.active {
             let has_drag = self.active_has_drag_handler();
             let mut started_drag = false;
             if has_drag && !self.dragging {
-                if let Some((ox, oy)) = self.drag_origin {
-                    let dist_sq = (pos.0 - ox) * (pos.0 - ox) + (pos.1 - oy) * (pos.1 - oy);
-                    if dist_sq >= DRAG_THRESHOLD_PT * DRAG_THRESHOLD_PT {
+                if let Some(origin) = self.drag_origin {
+                    if (pos - origin).len_sq() >= DRAG_THRESHOLD_PT * DRAG_THRESHOLD_PT {
                         self.dragging = true;
                         started_drag = true;
                     }
@@ -341,14 +321,10 @@ impl<S> InteractionState<S> {
             if self.dragging && (moved || started_drag) {
                 // Deliver accumulated travel from `drag_origin` when crossing the threshold so
                 // total delivered drag distance does not depend on OS motion event coalescing.
-                let (drag_dx, drag_dy) = if started_drag {
-                    if let Some((ox, oy)) = self.drag_origin {
-                        (pos.0 - ox, pos.1 - oy)
-                    } else {
-                        (dx, dy)
-                    }
+                let drag_delta = if started_drag {
+                    self.drag_origin.map_or(delta, |origin| pos - origin)
                 } else {
-                    (dx, dy)
+                    delta
                 };
                 let bounds = self
                     .bounds_of(id)
@@ -357,10 +333,8 @@ impl<S> InteractionState<S> {
                 if let Some(cb) = self.handlers.get_mut(&id).and_then(|h| h.on_drag.as_mut()) {
                     cb(
                         PointerEvent {
-                            x: pos.0,
-                            y: pos.1,
-                            dx: drag_dx,
-                            dy: drag_dy,
+                            pos,
+                            delta: drag_delta,
                             modifiers,
                             bounds,
                         },
@@ -384,10 +358,8 @@ impl<S> InteractionState<S> {
                 {
                     cb(
                         PointerEvent {
-                            x: pos.0,
-                            y: pos.1,
-                            dx,
-                            dy,
+                            pos,
+                            delta,
                             modifiers,
                             bounds,
                         },
@@ -410,7 +382,7 @@ impl<S> InteractionState<S> {
     }
 
     /// Capture the topmost hitbox under `pos` on left press; returns `true` if a hitbox matched.
-    pub fn on_left_press(&mut self, pos: (f32, f32), modifiers: Modifiers, state: &mut S) -> bool {
+    pub fn on_left_press(&mut self, pos: Vec2, modifiers: Modifiers, state: &mut S) -> bool {
         self.cursor = Some(pos);
         let Some(hit) = self.hit_test(pos) else {
             self.active = None;
@@ -433,10 +405,8 @@ impl<S> InteractionState<S> {
         {
             cb(
                 PointerEvent {
-                    x: pos.0,
-                    y: pos.1,
-                    dx: 0.0,
-                    dy: 0.0,
+                    pos,
+                    delta: Vec2::ZERO,
                     modifiers,
                     bounds: hit.bounds,
                 },
@@ -448,7 +418,7 @@ impl<S> InteractionState<S> {
 
     /// Release left capture, firing `on_click` if the pointer is still over the captured hitbox
     /// and did not transition into a drag. Returns `true` if state changed.
-    pub fn on_left_release(&mut self, pos: (f32, f32), state: &mut S) -> bool {
+    pub fn on_left_release(&mut self, pos: Vec2, state: &mut S) -> bool {
         self.cursor = Some(pos);
         let Some(id) = self.active.take() else {
             return false;
@@ -469,18 +439,18 @@ impl<S> InteractionState<S> {
 
     fn topmost_hitbox(
         &self,
-        pos: (f32, f32),
+        pos: Vec2,
         pred: impl Fn(&ElementHandlers<S>) -> bool,
     ) -> Option<Hitbox> {
         self.hitboxes
             .iter()
             .rev()
-            .find(|hb| hb.contains(pos.0, pos.1) && self.handlers.get(&hb.id).is_some_and(&pred))
+            .find(|hb| hb.contains(pos) && self.handlers.get(&hb.id).is_some_and(&pred))
             .copied()
     }
 
     /// Capture the topmost hitbox supporting `on_middle_drag` under `pos`.
-    pub fn on_middle_press(&mut self, pos: (f32, f32)) -> bool {
+    pub fn on_middle_press(&mut self, pos: Vec2) -> bool {
         self.cursor = Some(pos);
         if let Some(hb) = self.topmost_hitbox(pos, |h| h.on_middle_drag.is_some()) {
             self.middle_active = Some(hb.id);
@@ -513,9 +483,8 @@ impl<S> InteractionState<S> {
     /// Dispatch a scroll event to the topmost hitbox under `pos` that registered `on_scroll`.
     pub fn on_scroll(
         &mut self,
-        pos: (f32, f32),
-        dx: f32,
-        dy: f32,
+        pos: Vec2,
+        delta: Vec2,
         modifiers: Modifiers,
         state: &mut S,
     ) -> bool {
@@ -530,10 +499,8 @@ impl<S> InteractionState<S> {
         {
             cb(
                 ScrollEvent {
-                    x: pos.0,
-                    y: pos.1,
-                    dx,
-                    dy,
+                    pos,
+                    delta,
                     modifiers,
                     bounds: hb.bounds,
                 },
@@ -547,7 +514,7 @@ impl<S> InteractionState<S> {
     /// Dispatch a pinch gesture to the topmost hitbox under `pos` that registered `on_pinch`.
     pub fn on_pinch(
         &mut self,
-        pos: (f32, f32),
+        pos: Vec2,
         delta: f32,
         modifiers: Modifiers,
         state: &mut S,
@@ -563,8 +530,7 @@ impl<S> InteractionState<S> {
         {
             cb(
                 PinchEvent {
-                    x: pos.0,
-                    y: pos.1,
+                    pos,
                     delta,
                     modifiers,
                     bounds: hb.bounds,
@@ -748,7 +714,7 @@ impl<'a> PaintCx<'a> {
     }
 
     /// Measure single-line `(width, height)` in logical points at the current `scale_factor`.
-    pub fn measure_text(&self, text: &str, size_logical: f32, face: FontFace) -> (f32, f32) {
+    pub fn measure_text(&self, text: &str, size_logical: f32, face: FontFace) -> Vec2 {
         self.scene
             .text()
             .measure_text(text, size_logical, face, self.scale_factor)
@@ -815,18 +781,18 @@ mod tests {
         {
             let (mut pp, saved) = inter.begin_prepaint(&mut clips);
             pp.insert_hitbox(id, Rect::new(0.0, 0.0, 40.0, 20.0));
-            pp.on_drag(id, |ev, s: &mut i32| *s += ev.dx as i32);
+            pp.on_drag(id, |ev, s: &mut i32| *s += ev.delta.x as i32);
             inter.finish_prepaint(saved);
         }
 
-        assert!(inter.on_left_press((10.0, 10.0), Modifiers::default(), &mut state));
-        inter.on_cursor_moved((20.0, 10.0), Modifiers::default(), &mut state);
+        assert!(inter.on_left_press(Vec2::new(10.0, 10.0), Modifiers::default(), &mut state));
+        inter.on_cursor_moved(Vec2::new(20.0, 10.0), Modifiers::default(), &mut state);
         assert_eq!(state, 10);
 
         // Next frame culls the element completely (empty prepaint).
         let (_, saved) = inter.begin_prepaint(&mut clips);
         inter.finish_prepaint(saved);
-        inter.on_cursor_moved((35.0, 10.0), Modifiers::default(), &mut state);
+        inter.on_cursor_moved(Vec2::new(35.0, 10.0), Modifiers::default(), &mut state);
         assert_eq!(state, 25);
     }
 
@@ -847,16 +813,16 @@ mod tests {
         }
 
         // Click-only button still fires on release even after moving > 3pt inside bounds.
-        assert!(inter.on_left_press((10.0, 12.0), Modifiers::default(), &mut state));
-        inter.on_cursor_moved((20.0, 12.0), Modifiers::default(), &mut state);
-        inter.on_left_release((20.0, 12.0), &mut state);
+        assert!(inter.on_left_press(Vec2::new(10.0, 12.0), Modifiers::default(), &mut state));
+        inter.on_cursor_moved(Vec2::new(20.0, 12.0), Modifiers::default(), &mut state);
+        inter.on_left_release(Vec2::new(20.0, 12.0), &mut state);
         assert_eq!(state, 1);
 
         // Moving onto `other` while holding `btn` suppresses hover bleed and cancels click.
-        assert!(inter.on_left_press((10.0, 12.0), Modifiers::default(), &mut state));
-        inter.on_cursor_moved((60.0, 12.0), Modifiers::default(), &mut state);
+        assert!(inter.on_left_press(Vec2::new(10.0, 12.0), Modifiers::default(), &mut state));
+        inter.on_cursor_moved(Vec2::new(60.0, 12.0), Modifiers::default(), &mut state);
         assert_eq!(inter.hovered, None);
-        inter.on_left_release((60.0, 12.0), &mut state);
+        inter.on_left_release(Vec2::new(60.0, 12.0), &mut state);
         assert_eq!(state, 1);
 
         // Focus loss cancels both left and middle captures even when both are held simultaneously.
@@ -864,24 +830,24 @@ mod tests {
             let (mut pp, saved) = inter.begin_prepaint(&mut clips);
             pp.insert_hitbox(btn, Rect::new(0.0, 0.0, 40.0, 24.0));
             pp.on_click(btn, |s: &mut i32| *s += 1);
-            pp.on_middle_drag(btn, |ev, s: &mut i32| *s += ev.dx as i32);
+            pp.on_middle_drag(btn, |ev, s: &mut i32| *s += ev.delta.x as i32);
             inter.finish_prepaint(saved);
         }
-        assert!(inter.on_left_press((10.0, 12.0), Modifiers::default(), &mut state));
-        assert!(inter.on_middle_press((10.0, 12.0)));
+        assert!(inter.on_left_press(Vec2::new(10.0, 12.0), Modifiers::default(), &mut state));
+        assert!(inter.on_middle_press(Vec2::new(10.0, 12.0)));
         assert!(inter.cancel_active());
         assert!(!inter.has_active_capture());
-        inter.on_cursor_moved((30.0, 12.0), Modifiers::default(), &mut state);
+        inter.on_cursor_moved(Vec2::new(30.0, 12.0), Modifiers::default(), &mut state);
         assert_eq!(state, 1);
 
         // Removing a button's `on_click` handler mid-press must NOT fire the stale click on release.
-        assert!(inter.on_left_press((10.0, 12.0), Modifiers::default(), &mut state));
+        assert!(inter.on_left_press(Vec2::new(10.0, 12.0), Modifiers::default(), &mut state));
         {
             let (mut pp, saved) = inter.begin_prepaint(&mut clips);
             pp.insert_hitbox(btn, Rect::new(0.0, 0.0, 40.0, 24.0));
             inter.finish_prepaint(saved);
         }
-        inter.on_left_release((10.0, 12.0), &mut state);
+        inter.on_left_release(Vec2::new(10.0, 12.0), &mut state);
         assert_eq!(state, 1);
     }
 
@@ -896,13 +862,17 @@ mod tests {
             {
                 let (mut pp, saved) = inter.begin_prepaint(&mut clips);
                 pp.insert_hitbox(id, Rect::new(0.0, 0.0, 40.0, 20.0));
-                pp.on_drag(id, |ev, acc: &mut f32| *acc += ev.dx);
+                pp.on_drag(id, |ev, acc: &mut f32| *acc += ev.delta.x);
                 inter.finish_prepaint(saved);
             }
 
-            assert!(inter.on_left_press((10.0, 10.0), Modifiers::default(), &mut total_dx));
+            assert!(inter.on_left_press(
+                Vec2::new(10.0, 10.0),
+                Modifiers::default(),
+                &mut total_dx
+            ));
             for &x in steps {
-                inter.on_cursor_moved((x, 10.0), Modifiers::default(), &mut total_dx);
+                inter.on_cursor_moved(Vec2::new(x, 10.0), Modifiers::default(), &mut total_dx);
             }
             total_dx
         };

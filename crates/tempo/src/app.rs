@@ -3,6 +3,7 @@
 //! Pairs domain state ([`AppState`]) with a persistent [`UiTree`] and [`InteractionState`],
 //! translating [`PlatformEvent`]s into UI interactions and populating [`Scene`] each frame.
 
+use crate::geom::{Rect, Vec2};
 use crate::platform::{
     CursorHint, EventOutcome, Key, MouseButton, PlatformEvent, TitlebarHit,
 };
@@ -10,7 +11,7 @@ use crate::quad::Direction;
 use crate::scene::Scene;
 use crate::text::FontFace;
 use crate::theme::Theme;
-use crate::ui::{Align, ElementId, InteractionState, Rect, Ui, UiTree, div, text, text_style};
+use crate::ui::{Align, ElementId, InteractionState, Ui, UiTree, div, text, text_style};
 
 const TITLEBAR_HEIGHT: f32 = 44.0;
 #[cfg(target_os = "macos")]
@@ -94,7 +95,7 @@ impl App {
                         redraw: true,
                         titlebar: TitlebarHit::None,
                     }
-                } else if pos.1 < TITLEBAR_HEIGHT {
+                } else if pos.y < TITLEBAR_HEIGHT {
                     EventOutcome {
                         handled: true,
                         redraw: false,
@@ -136,13 +137,12 @@ impl App {
             },
             PlatformEvent::Scroll {
                 pos,
-                dx,
-                dy,
+                delta,
                 modifiers,
             } => {
-                let handled =
-                    self.interaction
-                        .on_scroll(pos, dx, dy, modifiers, &mut self.state);
+                let handled = self
+                    .interaction
+                    .on_scroll(pos, delta, modifiers, &mut self.state);
                 EventOutcome {
                     handled,
                     redraw: handled,
@@ -179,7 +179,7 @@ impl App {
     }
 
     /// Populate `scene` for `logical_size` in top-left logical points at HiDPI `scale_factor`.
-    pub fn draw(&mut self, logical_size: (f32, f32), scale_factor: f32, scene: &mut Scene) {
+    pub fn draw(&mut self, logical_size: Vec2, scale_factor: f32, scene: &mut Scene) {
         let state = &self.state;
         self.ui.render(
             state,
@@ -301,7 +301,11 @@ fn build_ui(ui: &mut Ui<'_, AppState>, state: &AppState, scale: f32) {
                     let bg_id = ElementId::new("workspace_bg");
                     cx.insert_hitbox(bg_id, bounds);
                     cx.on_scroll(bg_id, |ev, app| {
-                        let delta = if ev.dx.abs() > 0.01 { ev.dx } else { ev.dy };
+                        let delta = if ev.delta.x.abs() > 0.01 {
+                            ev.delta.x
+                        } else {
+                            ev.delta.y
+                        };
                         app.scroll(delta);
                     });
 

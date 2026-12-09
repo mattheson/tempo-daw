@@ -16,6 +16,7 @@ use std::marker::PhantomData;
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::Color;
+use crate::geom::Vec2;
 use crate::scene::{GpuInitCx, Scene};
 use crate::util::block_on;
 
@@ -186,7 +187,7 @@ impl GpuState {
     /// replay draw runs in painter's order, and queue presentation.
     pub fn render_frame(
         &mut self,
-        draw: impl FnOnce((f32, f32), f32, &mut Scene),
+        draw: impl FnOnce(Vec2, f32, &mut Scene),
     ) -> RenderOutcome {
         if self.needs_configure {
             self.surface.configure(&self.device, &self.config);
@@ -215,7 +216,7 @@ impl GpuState {
         };
 
         // Derive logical size from the acquired texture so uniforms and layout always match the target.
-        let logical_size = (
+        let logical_size = Vec2::new(
             (frame.texture.width() as f32 / self.scale_factor).max(1.0),
             (frame.texture.height() as f32 / self.scale_factor).max(1.0),
         );
@@ -223,7 +224,7 @@ impl GpuState {
         draw(logical_size, self.scale_factor, &mut self.scene);
 
         let uniforms = FrameUniforms {
-            logical_size: [logical_size.0, logical_size.1],
+            logical_size: logical_size.to_array(),
             scale_factor: self.scale_factor,
             _pad: 0.0,
         };

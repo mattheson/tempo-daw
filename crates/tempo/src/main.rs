@@ -8,12 +8,14 @@
 //! - [`gpu`]: cross-platform `wgpu` surface configuration and frame execution
 //! - [`quad`]: instanced 2D SDF quad & triangle [`quad::QuadLayer`]
 //! - [`text`]: instanced `fontdue` glyph-atlas [`text::TextLayer`]
+//! - [`geom`]: shared 2D logical-point geometry (`Vec2`, `Rect`, `Edges`, `ClipRect`)
 //! - [`color`] / [`theme`]: sRGB/linear color types and centralized graphite design tokens
 
 #![warn(rustdoc::broken_intra_doc_links)]
 
 mod app;
 mod color;
+mod geom;
 mod gpu;
 mod platform;
 mod quad;

@@ -10,6 +10,7 @@ use std::hash::Hash;
 use std::ops::Range;
 
 use crate::color::{Color, Srgb};
+use crate::geom::{Edges, Rect, Vec2};
 use crate::platform::CursorHint;
 use crate::scene::Scene;
 use crate::text::FontFace;
@@ -17,7 +18,7 @@ use crate::ui::interaction::{
     ClipStack, ElementHandlers, ElementId, InteractionState, PaintCx, PinchEvent, PointerEvent,
     PrepaintCx, ScrollEvent,
 };
-use crate::ui::layout::{Align, Axis, Edges, Justify, LayoutStyle, Rect, Size, arrange_children};
+use crate::ui::layout::{Align, Axis, FlexSlot, Justify, LayoutStyle, Size, arrange_children};
 
 mod sealed {
     pub trait Sealed {}
@@ -401,7 +402,7 @@ struct Node<S> {
     first_child: Option<usize>,
     last_child: Option<usize>,
     next_sibling: Option<usize>,
-    measured: (f32, f32),
+    measured: Vec2,
     bounds: Rect,
 }
 
@@ -427,7 +428,8 @@ pub struct UiTree<S> {
     // Reusable scratch vectors for `arrange_children` (avoiding per-container Vec allocations).
     child_ids: Vec<usize>,
     child_styles: Vec<LayoutStyle>,
-    child_measured: Vec<(f32, f32)>,
+    child_measured: Vec<Vec2>,
+    child_slots: Vec<FlexSlot>,
     child_rects: Vec<Rect>,
     clips: ClipStack,
 }
@@ -440,6 +442,7 @@ impl<S> Default for UiTree<S> {
             child_ids: Vec::with_capacity(16),
             child_styles: Vec::with_capacity(16),
             child_measured: Vec::with_capacity(16),
+            child_slots: Vec::with_capacity(16),
             child_rects: Vec::with_capacity(16),
             clips: ClipStack::new(),
         }
@@ -452,7 +455,7 @@ impl<S> UiTree<S> {
     pub fn render(
         &mut self,
         state: &S,
-        viewport_size: (f32, f32),
+        viewport_size: Vec2,
         scale_factor: f32,
         interaction: &mut InteractionState<S>,
         scene: &mut Scene,
@@ -482,7 +485,7 @@ impl<S> UiTree<S> {
 
         // 1. Layout: bottom-up intrinsic measure, then top-down bounds assignment.
         self.measure_node(root, scale_factor, scene);
-        let window_rect = Rect::new(0.0, 0.0, viewport_size.0, viewport_size.1);
+        let window_rect = Rect::new(0.0, 0.0, viewport_size.x, viewport_size.y);
         self.arrange_node(root, window_rect);
 
         // 2. Prepaint: collect hitboxes and local event handlers in paint order.
@@ -501,7 +504,7 @@ impl<S> UiTree<S> {
         Self::paint_node(&self.nodes, &self.text_buf, root, state, &mut paint_cx);
     }
 
-    fn measure_node(&mut self, idx: usize, scale: f32, scene: &Scene) -> (f32, f32) {
+    fn measure_node(&mut self, idx: usize, scale: f32, scene: &Scene) -> Vec2 {
         if let NodeKind::Text { range, style } = &self.nodes[idx].kind {
             let measured = scene.text().measure_text(
                 &self.text_buf[range.clone()],
@@ -521,17 +524,9 @@ impl<S> UiTree<S> {
         let mut child = self.nodes[idx].first_child;
         while let Some(c) = child {
             let next = self.nodes[c].next_sibling;
-            let (cw, ch) = self.measure_node(c, scale, scene);
-            match style.axis {
-                Axis::Row => {
-                    main_sum += cw;
-                    cross_max = cross_max.max(ch);
-                }
-                Axis::Col => {
-                    main_sum += ch;
-                    cross_max = cross_max.max(cw);
-                }
-            }
+            let (c_main, c_cross) = style.axis.main_cross(self.measure_node(c, scale, scene));
+            main_sum += c_main;
+            cross_max = cross_max.max(c_cross);
             child_count += 1;
             child = next;
         }
@@ -551,8 +546,9 @@ impl<S> UiTree<S> {
             Size::Auto => content_h + style.padding.vertical(),
             Size::Grow(_) => 0.0,
         };
-        self.nodes[idx].measured = (w, h);
-        (w, h)
+        let measured = Vec2::new(w, h);
+        self.nodes[idx].measured = measured;
+        measured
     }
 
     fn arrange_node(&mut self, idx: usize, bounds: Rect) {
@@ -580,6 +576,7 @@ impl<S> UiTree<S> {
             style,
             &self.child_styles,
             &self.child_measured,
+            &mut self.child_slots,
             &mut self.child_rects,
         );
 
@@ -721,7 +718,7 @@ impl<S> Ui<'_, S> {
             first_child: None,
             last_child: None,
             next_sibling: None,
-            measured: (0.0, 0.0),
+            measured: Vec2::ZERO,
             bounds: Rect::default(),
         });
         if let Some(p) = self.parent {
@@ -827,20 +824,34 @@ mod tests {
             });
         };
 
-        tree.render(&clicks, (200.0, 40.0), 2.0, &mut inter, &mut scene, build);
+        tree.render(
+            &clicks,
+            Vec2::new(200.0, 40.0),
+            2.0,
+            &mut inter,
+            &mut scene,
+            build,
+        );
         let quads = scene.quads().instances();
         assert_eq!(quads.len(), 1);
         assert_eq!(quads[0].bounds, [10.0, 5.0, 60.0, 30.0]);
         assert_eq!(quads[0].clip_rect, [0.0, 0.0, 200.0, 40.0]);
 
         let cap_after_first = tree.nodes.capacity();
-        assert!(inter.on_left_press((25.0, 15.0), Modifiers::default(), &mut clicks));
+        assert!(inter.on_left_press(Vec2::new(25.0, 15.0), Modifiers::default(), &mut clicks));
         assert_eq!(inter.cursor_hint(), CursorHint::Pointer);
-        assert!(inter.on_left_release((25.0, 15.0), &mut clicks));
+        assert!(inter.on_left_release(Vec2::new(25.0, 15.0), &mut clicks));
         assert_eq!(clicks, 1);
 
         scene.clear();
-        tree.render(&clicks, (200.0, 40.0), 2.0, &mut inter, &mut scene, build);
+        tree.render(
+            &clicks,
+            Vec2::new(200.0, 40.0),
+            2.0,
+            &mut inter,
+            &mut scene,
+            build,
+        );
         assert_eq!(tree.nodes.capacity(), cap_after_first);
         assert_eq!(scene.quads().instances().len(), 1);
     }
@@ -862,16 +873,26 @@ mod tests {
             });
         };
 
-        tree.render(&120.0, (120.0, 28.0), 2.0, &mut inter, &mut scene, |ui| {
-            build(ui, 120.0)
-        });
+        tree.render(
+            &120.0,
+            Vec2::new(120.0, 28.0),
+            2.0,
+            &mut inter,
+            &mut scene,
+            |ui| build(ui, 120.0),
+        );
         let text_cap = tree.text_buf.capacity();
         assert!(!scene.text().instances().is_empty());
 
         scene.clear();
-        tree.render(&128.5, (120.0, 28.0), 2.0, &mut inter, &mut scene, |ui| {
-            build(ui, 128.5)
-        });
+        tree.render(
+            &128.5,
+            Vec2::new(120.0, 28.0),
+            2.0,
+            &mut inter,
+            &mut scene,
+            |ui| build(ui, 128.5),
+        );
         assert_eq!(tree.text_buf.capacity(), text_cap);
         assert!(!scene.text().instances().is_empty());
     }
@@ -882,9 +903,16 @@ mod tests {
         let mut tree = UiTree::<()>::default();
         let mut inter = InteractionState::<()>::default();
         let mut scene = Scene::new_headless();
-        tree.render(&(), (100.0, 100.0), 1.0, &mut inter, &mut scene, |ui| {
-            ui.leaf(div());
-            ui.leaf(div());
-        });
+        tree.render(
+            &(),
+            Vec2::new(100.0, 100.0),
+            1.0,
+            &mut inter,
+            &mut scene,
+            |ui| {
+                ui.leaf(div());
+                ui.leaf(div());
+            },
+        );
     }
 }

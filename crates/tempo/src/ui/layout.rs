@@ -1,81 +1,6 @@
 //! Lightweight flexbox-style 2D layout engine in logical points (top-left origin).
 
-use crate::scene::ClipRect;
-
-/// Axis-aligned rectangle in logical points (top-left origin, half-open `[x, right) x [y, bottom)`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-impl Rect {
-    /// Construct a rectangle with non-negative `w` and `h` (clamped `>= 0.0`).
-    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self {
-            x,
-            y,
-            w: w.max(0.0),
-            h: h.max(0.0),
-        }
-    }
-
-    pub fn right(self) -> f32 {
-        self.x + self.w
-    }
-
-    pub fn bottom(self) -> f32 {
-        self.y + self.h
-    }
-
-    /// Half-open point containment: `x in [self.x, right)` and `y in [self.y, bottom)`.
-    pub fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
-    }
-
-    pub fn inset(self, edges: Edges) -> Self {
-        Self::new(
-            self.x + edges.left,
-            self.y + edges.top,
-            self.w - edges.left - edges.right,
-            self.h - edges.top - edges.bottom,
-        )
-    }
-
-    pub fn to_clip_rect(self) -> ClipRect {
-        ClipRect::new(self.x, self.y, self.w, self.h)
-    }
-}
-
-/// Padding insets in logical points.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Edges {
-    pub top: f32,
-    pub right: f32,
-    pub bottom: f32,
-    pub left: f32,
-}
-
-impl Edges {
-    pub fn xy(horizontal: f32, vertical: f32) -> Self {
-        Self {
-            top: vertical,
-            right: horizontal,
-            bottom: vertical,
-            left: horizontal,
-        }
-    }
-
-    pub fn horizontal(self) -> f32 {
-        self.left + self.right
-    }
-
-    pub fn vertical(self) -> f32 {
-        self.top + self.bottom
-    }
-}
+use crate::geom::{Edges, Rect, Vec2};
 
 /// Primary layout axis of a container.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,6 +8,43 @@ pub enum Axis {
     #[default]
     Row,
     Col,
+}
+
+impl Axis {
+    /// Split a 2D logical-point vector into `(main, cross)` components along `self`.
+    pub fn main_cross(self, v: Vec2) -> (f32, f32) {
+        match self {
+            Self::Row => (v.x, v.y),
+            Self::Col => (v.y, v.x),
+        }
+    }
+
+    /// Reconstruct a positioned [`Rect`] from container `origin`, `(main_pos, cross_pos)`,
+    /// `(main_size, cross_size)`, and vertical `scroll_y`.
+    fn rect(
+        self,
+        origin: Vec2,
+        main_pos: f32,
+        cross_pos: f32,
+        main_size: f32,
+        cross_size: f32,
+        scroll_y: f32,
+    ) -> Rect {
+        match self {
+            Self::Row => Rect::new(
+                origin.x + main_pos,
+                origin.y + cross_pos - scroll_y,
+                main_size,
+                cross_size,
+            ),
+            Self::Col => Rect::new(
+                origin.x + cross_pos,
+                origin.y + main_pos - scroll_y,
+                cross_size,
+                main_size,
+            ),
+        }
+    }
 }
 
 /// Cross-axis alignment of children inside a container.
@@ -156,170 +118,121 @@ impl LayoutStyle {
     }
 }
 
-/// Compute logical-point child [`Rect`]s inside `container` according to `style`, writing results
-/// into `out` (cleared first) to avoid per-container heap allocations.
-pub fn arrange_children(
+/// Sanitized per-child main-axis flex state reused as scratch across containers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FlexSlot {
+    Rigid(f32),
+    Shrinkable {
+        size: f32,
+        floor: f32,
+        weight: f32,
+        frozen: bool,
+    },
+    Grow {
+        weight: f32,
+        floor: f32,
+        resolved: Option<f32>,
+    },
+}
+
+impl FlexSlot {
+    fn from_child(axis: Axis, cs: LayoutStyle, measured: Vec2) -> Self {
+        let floor = if axis == Axis::Row {
+            cs.min_width.max(0.0)
+        } else {
+            0.0
+        };
+        match cs.main_size(axis) {
+            Size::Grow(w) if w.is_finite() && w > 0.0 => Self::Grow {
+                weight: w,
+                floor,
+                resolved: None,
+            },
+            Size::Grow(_) => Self::Rigid(0.0),
+            Size::Auto | Size::Px(_) => {
+                let raw = match cs.main_size(axis) {
+                    Size::Auto => axis.main_cross(measured).0.max(0.0),
+                    Size::Px(px) => px.max(0.0),
+                    Size::Grow(_) => 0.0,
+                };
+                let sw = if cs.shrink.is_finite() {
+                    cs.shrink.max(0.0)
+                } else {
+                    0.0
+                };
+                let clamped_floor = floor.min(raw);
+                if sw > 0.0 && raw > clamped_floor + 1e-4 {
+                    Self::Shrinkable {
+                        size: raw,
+                        floor: clamped_floor,
+                        weight: sw,
+                        frozen: false,
+                    }
+                } else {
+                    Self::Rigid(raw)
+                }
+            }
+        }
+    }
+
+    fn resolved_size(self) -> f32 {
+        match self {
+            Self::Rigid(s) => s,
+            Self::Shrinkable { size, .. } => size,
+            Self::Grow { resolved, .. } => resolved.unwrap_or(0.0),
+        }
+    }
+}
+
+/// Compute logical-point child [`Rect`]s inside `container` according to `style`, reusing `slots`
+/// and `out` to avoid per-container heap allocations.
+pub(crate) fn arrange_children(
     container: Rect,
     style: LayoutStyle,
     child_styles: &[LayoutStyle],
-    measured: &[(f32, f32)],
+    measured: &[Vec2],
+    slots: &mut Vec<FlexSlot>,
     out: &mut Vec<Rect>,
 ) {
     out.clear();
+    slots.clear();
     let count = child_styles.len();
     if count == 0 {
         return;
     }
 
     let inner = container.inset(style.padding);
-    let (avail_main, avail_cross) = match style.axis {
-        Axis::Row => (inner.w, inner.h),
-        Axis::Col => (inner.h, inner.w),
-    };
+    let (avail_main, avail_cross) = style.axis.main_cross(inner.size());
     let total_gap = style.gap * (count.saturating_sub(1) as f32);
 
+    // 1. Classify children once with sanitized weights and floors.
     let mut fixed_main = 0.0f32;
     let mut total_grow = 0.0f32;
-    for (cs, &(mw, mh)) in child_styles.iter().zip(measured.iter()) {
-        match cs.main_size(style.axis) {
-            Size::Auto => {
-                fixed_main += match style.axis {
-                    Axis::Row => mw,
-                    Axis::Col => mh,
-                };
-            }
-            Size::Px(px) => fixed_main += px.max(0.0),
-            Size::Grow(weight) if weight.is_finite() && weight > 0.0 => total_grow += weight,
-            Size::Grow(_) => {}
-        }
-    }
-
-    let mut remaining = (avail_main - fixed_main - total_gap).max(0.0);
-
-    // Reserve main-axis `min_width` for growable items so narrow viewports shrink shrinkable
-    // siblings before crushing a growable item below its floor.
     let mut grow_min_floor = 0.0f32;
-    if style.axis == Axis::Row && total_grow > 0.0 {
-        for cs in child_styles {
-            if let Size::Grow(w) = cs.main_size(style.axis) {
-                if w.is_finite() && w > 0.0 && cs.min_width > 0.0 {
-                    grow_min_floor += cs.min_width;
-                }
+    for (&cs, &m) in child_styles.iter().zip(measured.iter()) {
+        let slot = FlexSlot::from_child(style.axis, cs, m);
+        match slot {
+            FlexSlot::Rigid(s) | FlexSlot::Shrinkable { size: s, .. } => fixed_main += s,
+            FlexSlot::Grow { weight, floor, .. } => {
+                total_grow += weight;
+                grow_min_floor += floor;
             }
         }
+        slots.push(slot);
     }
+
+    // 2. Iteratively shrink `Shrinkable` items on overflow while honoring `min_width` floors,
+    //    reserving `grow_min_floor` so growable siblings are not crushed before shrinkables yield.
     let overflow = (fixed_main + total_gap + grow_min_floor - avail_main).max(0.0);
+    let total_shrunk = resolve_shrink(slots, overflow);
 
-    // Resolve main-axis sizes in `out[i].w` (`-1.0` = unfrozen positive `Grow`), reusing `out`
-    // as zero-alloc scratch (`out[i].x = 1.0` marks a shrinkable item frozen at its floor).
-    out.resize(count, Rect::default());
-    for (i, (cs, &(mw, mh))) in child_styles.iter().zip(measured.iter()).enumerate() {
-        out[i].x = 0.0;
-        match cs.main_size(style.axis) {
-            Size::Grow(weight) if total_grow > 0.0 && weight.is_finite() && weight > 0.0 => {
-                out[i].w = -1.0;
-            }
-            Size::Grow(_) => out[i].w = 0.0,
-            Size::Auto => {
-                out[i].w = match style.axis {
-                    Axis::Row => mw,
-                    Axis::Col => mh,
-                };
-            }
-            Size::Px(px) => out[i].w = px.max(0.0),
-        }
+    // 3. Iteratively resolve `Grow` items against remaining space while honoring `min_width`.
+    let remaining = (avail_main - (fixed_main - total_shrunk) - total_gap).max(0.0);
+    if total_grow > 0.0 {
+        resolve_grow(slots, remaining, total_grow);
     }
 
-    // Iteratively shrink `Auto`/`Px` siblings while honoring `min_width` floors on `Axis::Row`,
-    // redistributing remaining deficit to unfrozen shrinkable siblings.
-    let mut total_shrunk = 0.0f32;
-    if overflow > 0.0 {
-        let mut deficit = overflow;
-        loop {
-            if deficit <= 1e-4 {
-                break;
-            }
-            let mut active_weight = 0.0f32;
-            for (i, cs) in child_styles.iter().enumerate() {
-                if out[i].x != 0.0 || matches!(cs.main_size(style.axis), Size::Grow(_)) {
-                    continue;
-                }
-                let sw = if cs.shrink.is_finite() {
-                    cs.shrink.max(0.0)
-                } else {
-                    0.0
-                };
-                let floor = if style.axis == Axis::Row {
-                    cs.min_width.min(out[i].w)
-                } else {
-                    0.0
-                };
-                if sw > 0.0 && out[i].w > floor + 1e-4 {
-                    active_weight += out[i].w * sw;
-                }
-            }
-            if active_weight <= 0.0 {
-                break;
-            }
-
-            let mut froze_any = false;
-            for (i, cs) in child_styles.iter().enumerate() {
-                if out[i].x != 0.0 || matches!(cs.main_size(style.axis), Size::Grow(_)) {
-                    continue;
-                }
-                let sw = if cs.shrink.is_finite() {
-                    cs.shrink.max(0.0)
-                } else {
-                    0.0
-                };
-                let floor = if style.axis == Axis::Row {
-                    cs.min_width.min(out[i].w)
-                } else {
-                    0.0
-                };
-                if sw > 0.0 && out[i].w > floor + 1e-4 {
-                    let cut = deficit * (out[i].w * sw / active_weight);
-                    if out[i].w - cut <= floor + 1e-4 {
-                        let applied = (out[i].w - floor).max(0.0);
-                        out[i].w = floor;
-                        out[i].x = 1.0;
-                        deficit = (deficit - applied).max(0.0);
-                        total_shrunk += applied;
-                        froze_any = true;
-                    }
-                }
-            }
-            if !froze_any {
-                for (i, cs) in child_styles.iter().enumerate() {
-                    if out[i].x != 0.0 || matches!(cs.main_size(style.axis), Size::Grow(_)) {
-                        continue;
-                    }
-                    let sw = if cs.shrink.is_finite() {
-                        cs.shrink.max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let floor = if style.axis == Axis::Row {
-                        cs.min_width.min(out[i].w)
-                    } else {
-                        0.0
-                    };
-                    if sw > 0.0 && out[i].w > floor + 1e-4 {
-                        let cut = deficit * (out[i].w * sw / active_weight);
-                        let next = (out[i].w - cut).max(floor);
-                        total_shrunk += out[i].w - next;
-                        out[i].w = next;
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    if total_shrunk > 0.0 {
-        remaining = (avail_main - (fixed_main - total_shrunk) - total_gap).max(0.0);
-    }
-
+    // 4. Position each resolved child along main and cross axes.
     let start_offset = if total_grow == 0.0 {
         let content_main = (fixed_main - total_shrunk) + total_gap;
         let extra = (avail_main - content_main).max(0.0);
@@ -332,93 +245,171 @@ pub fn arrange_children(
         0.0
     };
 
-    // Iteratively freeze any `Grow` item whose proportional share violates `min_width`,
-    // redistributing the remaining space among unfrozen `Grow` siblings so rows never overflow.
-    if total_grow > 0.0 {
-        let mut free_main = remaining;
-        let mut free_grow = total_grow;
-        loop {
-            let mut froze_any = false;
-            for (i, cs) in child_styles.iter().enumerate() {
-                if out[i].w >= 0.0 {
-                    continue;
-                }
-                if let Size::Grow(weight) = cs.main_size(style.axis) {
-                    let share = if free_grow > 0.0 {
-                        free_main * (weight / free_grow)
-                    } else {
-                        0.0
-                    };
-                    let floor = if style.axis == Axis::Row {
-                        cs.min_width
-                    } else {
-                        0.0
-                    };
-                    if floor > 0.0 && share < floor {
-                        out[i].w = floor;
-                        free_main = (free_main - floor).max(0.0);
-                        free_grow -= weight;
-                        froze_any = true;
-                    }
-                }
-            }
-            if !froze_any {
-                break;
-            }
-        }
-        for (i, cs) in child_styles.iter().enumerate() {
-            if out[i].w < 0.0 {
-                out[i].w = match cs.main_size(style.axis) {
-                    Size::Grow(weight) if free_grow > 0.0 => free_main * (weight / free_grow),
-                    _ => 0.0,
-                };
-            }
-        }
-    }
-
     let mut cursor_main = start_offset;
-    for (i, (cs, &(mw, mh))) in child_styles.iter().zip(measured.iter()).enumerate() {
-        let child_main = out[i].w;
-
+    for ((&slot, &cs), &m) in slots.iter().zip(child_styles.iter()).zip(measured.iter()) {
+        let child_main = slot.resolved_size();
         let child_cross = match cs.cross_size(style.axis) {
             Size::Px(px) => px.max(0.0),
             Size::Grow(_) => avail_cross,
             Size::Auto => match style.align {
                 Align::Stretch => avail_cross,
-                _ => match style.axis {
-                    Axis::Row => mh,
-                    Axis::Col => mw,
-                },
+                _ => style.axis.main_cross(m).1,
             },
         };
-
         let cross_offset = match style.align {
             Align::Stretch | Align::Start => 0.0,
             Align::Center => (avail_cross - child_cross) * 0.5,
             Align::End => avail_cross - child_cross,
         };
 
-        out[i] = match style.axis {
-            Axis::Row => Rect::new(
-                inner.x + cursor_main,
-                inner.y + cross_offset - style.scroll_y,
-                child_main,
-                child_cross,
-            ),
-            Axis::Col => Rect::new(
-                inner.x + cross_offset,
-                inner.y + cursor_main - style.scroll_y,
-                child_cross,
-                child_main,
-            ),
-        };
+        out.push(style.axis.rect(
+            inner.origin(),
+            cursor_main,
+            cross_offset,
+            child_main,
+            child_cross,
+            style.scroll_y,
+        ));
         cursor_main += child_main + style.gap;
+    }
+}
+
+fn resolve_shrink(slots: &mut [FlexSlot], overflow: f32) -> f32 {
+    if overflow <= 0.0 {
+        return 0.0;
+    }
+    let mut deficit = overflow;
+    let mut total_shrunk = 0.0f32;
+    loop {
+        if deficit <= 1e-4 {
+            break;
+        }
+        let active_weight: f32 = slots
+            .iter()
+            .filter_map(|slot| match *slot {
+                FlexSlot::Shrinkable {
+                    size,
+                    floor,
+                    weight,
+                    frozen: false,
+                } if size > floor + 1e-4 => Some(size * weight),
+                _ => None,
+            })
+            .sum();
+        if active_weight <= 0.0 {
+            break;
+        }
+
+        let mut froze_any = false;
+        for slot in slots.iter_mut() {
+            if let FlexSlot::Shrinkable {
+                size,
+                floor,
+                weight,
+                frozen,
+            } = slot
+            {
+                if !*frozen && *size > *floor + 1e-4 {
+                    let cut = deficit * (*size * *weight / active_weight);
+                    if *size - cut <= *floor + 1e-4 {
+                        let applied = (*size - *floor).max(0.0);
+                        *size = *floor;
+                        *frozen = true;
+                        deficit = (deficit - applied).max(0.0);
+                        total_shrunk += applied;
+                        froze_any = true;
+                    }
+                }
+            }
+        }
+        if !froze_any {
+            for slot in slots.iter_mut() {
+                if let FlexSlot::Shrinkable {
+                    size,
+                    floor,
+                    weight,
+                    frozen: false,
+                } = slot
+                {
+                    if *size > *floor + 1e-4 {
+                        let cut = deficit * (*size * *weight / active_weight);
+                        let next = (*size - cut).max(*floor);
+                        total_shrunk += *size - next;
+                        *size = next;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    total_shrunk
+}
+
+fn resolve_grow(slots: &mut [FlexSlot], remaining: f32, total_grow: f32) {
+    let mut free_main = remaining;
+    let mut free_grow = total_grow;
+    loop {
+        let mut froze_any = false;
+        for slot in slots.iter_mut() {
+            if let FlexSlot::Grow {
+                weight,
+                floor,
+                resolved,
+            } = slot
+            {
+                if resolved.is_some() {
+                    continue;
+                }
+                let share = if free_grow > 0.0 {
+                    free_main * (*weight / free_grow)
+                } else {
+                    0.0
+                };
+                if *floor > 0.0 && share < *floor {
+                    *resolved = Some(*floor);
+                    free_main = (free_main - *floor).max(0.0);
+                    free_grow -= *weight;
+                    froze_any = true;
+                }
+            }
+        }
+        if !froze_any {
+            break;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if let FlexSlot::Grow {
+            weight,
+            resolved,
+            ..
+        } = slot
+        {
+            if resolved.is_none() {
+                *resolved = Some(if free_grow > 0.0 {
+                    free_main * (*weight / free_grow)
+                } else {
+                    0.0
+                });
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_arrange(
+        container: Rect,
+        style: LayoutStyle,
+        children: &[LayoutStyle],
+        measured: &[Vec2],
+    ) -> Vec<Rect> {
+        let mut slots = Vec::new();
+        let mut rects = Vec::new();
+        arrange_children(container, style, children, measured, &mut slots, &mut rects);
+        rects
+    }
 
     #[test]
     fn arrange_children_ignores_nan_and_negative_flex_weights() {
@@ -440,13 +431,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut rects = Vec::new();
-        arrange_children(
+        let rects = run_arrange(
             Rect::new(0.0, 0.0, 300.0, 40.0),
             style,
             &children,
-            &[(0.0, 0.0); 3],
-            &mut rects,
+            &[Vec2::ZERO; 3],
         );
         assert_eq!(rects[0].w, 0.0);
         assert_eq!(rects[1].w, 0.0);
@@ -472,13 +461,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut rects = Vec::new();
-        arrange_children(
+        let rects = run_arrange(
             Rect::new(0.0, 0.0, 200.0, 30.0),
             style,
             &children,
-            &[(100.0, 30.0), (150.0, 30.0)],
-            &mut rects,
+            &[Vec2::new(100.0, 30.0), Vec2::new(150.0, 30.0)],
         );
         assert!((rects[0].w - 100.0).abs() < 1e-3);
         assert!((rects[1].w - 90.0).abs() < 1e-3);
@@ -502,13 +489,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut rects = Vec::new();
-        arrange_children(
+        let rects = run_arrange(
             Rect::new(0.0, 0.0, 150.0, 30.0),
             style,
             &children,
-            &[(120.0, 30.0), (0.0, 30.0)],
-            &mut rects,
+            &[Vec2::new(120.0, 30.0), Vec2::new(0.0, 30.0)],
         );
         assert!((rects[0].w - 90.0).abs() < 1e-3);
         assert!((rects[1].w - 60.0).abs() < 1e-3);
@@ -538,13 +523,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut rects = Vec::new();
-        arrange_children(
+        let rects = run_arrange(
             Rect::new(0.0, 0.0, 100.0, 30.0),
             style,
             &children,
-            &[(0.0, 30.0); 3],
-            &mut rects,
+            &[Vec2::new(0.0, 30.0); 3],
         );
         assert!((rects[0].w - 60.0).abs() < 1e-3);
         assert!((rects[1].w - 30.0).abs() < 1e-3);
@@ -572,13 +555,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut rects = Vec::new();
-        arrange_children(
+        let rects = run_arrange(
             Rect::new(0.0, 0.0, 100.0, 30.0),
             style,
             &children,
-            &[(100.0, 30.0), (40.0, 30.0)],
-            &mut rects,
+            &[Vec2::new(100.0, 30.0), Vec2::new(40.0, 30.0)],
         );
         assert!((rects[0].w - 80.0).abs() < 1e-3);
         assert!((rects[1].w - 20.0).abs() < 1e-3);
