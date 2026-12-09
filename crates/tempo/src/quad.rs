@@ -115,35 +115,23 @@ impl QuadLayer {
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("quad_bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
+                    count: None,
+                }],
             });
 
         let layout = cx
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("quad_pipeline_layout"),
-                bind_group_layouts: &[Some(&bgl)],
+                bind_group_layouts: &[Some(cx.frame_bgl), Some(&bgl)],
                 immediate_size: 0,
             });
 
@@ -178,7 +166,7 @@ impl QuadLayer {
 
         let instance_cap = 64;
         let instance_buf = create_instance_buffer(cx.device, instance_cap);
-        let bind_group = create_bind_group(cx.device, &bgl, cx.uniform_buf, &instance_buf);
+        let bind_group = create_bind_group(cx.device, &bgl, &instance_buf);
 
         Self {
             instances: Vec::with_capacity(64),
@@ -229,12 +217,7 @@ impl GpuLayer for QuadLayer {
         self.instances.len() as u32
     }
 
-    fn upload(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        uniform_buf: &wgpu::Buffer,
-    ) {
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let Some(gpu) = &mut self.gpu else {
             return;
         };
@@ -244,7 +227,7 @@ impl GpuLayer for QuadLayer {
         if self.instances.len() > gpu.instance_cap {
             gpu.instance_cap = self.instances.len().next_power_of_two();
             gpu.instance_buf = create_instance_buffer(device, gpu.instance_cap);
-            gpu.bind_group = create_bind_group(device, &gpu.bgl, uniform_buf, &gpu.instance_buf);
+            gpu.bind_group = create_bind_group(device, &gpu.bgl, &gpu.instance_buf);
         }
         queue.write_buffer(&gpu.instance_buf, 0, bytemuck::cast_slice(&self.instances));
     }
@@ -257,7 +240,7 @@ impl GpuLayer for QuadLayer {
             return;
         }
         pass.set_pipeline(&gpu.pipeline);
-        pass.set_bind_group(0, &gpu.bind_group, &[]);
+        pass.set_bind_group(1, &gpu.bind_group, &[]);
         pass.draw(0..6, range);
     }
 }
@@ -274,21 +257,14 @@ fn create_instance_buffer(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
 fn create_bind_group(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
-    uniform_buf: &wgpu::Buffer,
     instance_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("quad_bg"),
         layout: bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: instance_buf.as_entire_binding(),
-            },
-        ],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: instance_buf.as_entire_binding(),
+        }],
     })
 }

@@ -46,6 +46,8 @@ pub struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     uniform_buf: wgpu::Buffer,
+    frame_bgl: wgpu::BindGroupLayout,
+    frame_bg: wgpu::BindGroup,
     clear_color: wgpu::Color,
     scene: Scene,
 }
@@ -130,6 +132,29 @@ impl GpuState {
             mapped_at_creation: false,
         });
 
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame_bg"),
+            layout: &frame_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+
         Self {
             surface,
             config,
@@ -137,6 +162,8 @@ impl GpuState {
             device,
             queue,
             uniform_buf,
+            frame_bgl,
+            frame_bg,
             clear_color: clear_color.into(),
             scene: Scene::default(),
         }
@@ -147,7 +174,7 @@ impl GpuState {
         let cx = GpuInitCx {
             device: &self.device,
             surface_format: self.config.format,
-            uniform_buf: &self.uniform_buf,
+            frame_bgl: &self.frame_bgl,
         };
         init(&cx, &mut self.scene);
     }
@@ -191,8 +218,7 @@ impl GpuState {
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-        self.scene
-            .upload_all(&self.device, &self.queue, &self.uniform_buf);
+        self.scene.upload_all(&self.device, &self.queue);
 
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -213,6 +239,7 @@ impl GpuState {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            pass.set_bind_group(0, &self.frame_bg, &[]);
             self.scene.replay(&mut pass);
         }
         self.queue.submit([encoder.finish()]);

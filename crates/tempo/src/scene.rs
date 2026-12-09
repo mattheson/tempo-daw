@@ -14,7 +14,7 @@
 //! Scene::clear()
 //!   ─▶ UI / canvas callbacks push via Scene::draw_on::<L>(...)
 //!        └─ records & coalesces DrawRun { layer_idx, range }
-//!   ─▶ Scene::upload_all(&device, &queue, &uniform_buf)
+//!   ─▶ Scene::upload_all(&device, &queue)
 //!   ─▶ Scene::replay(&mut render_pass)  ──► exact painter's-order draw calls
 //! ```
 
@@ -58,8 +58,10 @@ impl ClipRect {
 pub struct GpuInitCx<'a> {
     pub device: &'a wgpu::Device,
     pub surface_format: wgpu::TextureFormat,
-    /// Shared per-frame viewport uniform buffer bound at `@group(0) @binding(0)`.
-    pub uniform_buf: &'a wgpu::Buffer,
+    /// Shared `@group(0)` bind group layout containing per-frame viewport uniforms at `@binding(0)`.
+    ///
+    /// Bound once per render pass by the renderer; layers place their own resources in `@group(1)`.
+    pub frame_bgl: &'a wgpu::BindGroupLayout,
 }
 
 /// Self-contained GPU primitive owning its WGSL pipeline, per-frame CPU batch, and GPU buffers.
@@ -74,14 +76,11 @@ pub trait GpuLayer: Any {
     fn len(&self) -> u32;
 
     /// Stream staged CPU instances (and any dirty caches like glyph atlases) to the GPU.
-    fn upload(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        uniform_buf: &wgpu::Buffer,
-    );
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue);
 
     /// Emit draw call(s) for staged instances `range` inside the active render pass.
+    ///
+    /// `@group(0)` is already bound to the frame uniforms; layers bind their own resources at `@group(1)`.
     fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, range: Range<u32>);
 }
 
@@ -188,14 +187,9 @@ impl Scene {
     }
 
     /// Upload staged data for every registered layer with non-empty instances (or dirty caches).
-    pub(crate) fn upload_all(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        uniform_buf: &wgpu::Buffer,
-    ) {
+    pub(crate) fn upload_all(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         for entry in &mut self.layers {
-            entry.layer.upload(device, queue, uniform_buf);
+            entry.layer.upload(device, queue);
         }
     }
 
@@ -241,7 +235,7 @@ mod tests {
                 fn len(&self) -> u32 {
                     self.0.len() as u32
                 }
-                fn upload(&mut self, _: &wgpu::Device, _: &wgpu::Queue, _: &wgpu::Buffer) {}
+                fn upload(&mut self, _: &wgpu::Device, _: &wgpu::Queue) {}
                 fn draw_range(&self, _: &mut wgpu::RenderPass<'_>, _: Range<u32>) {}
             }
         };

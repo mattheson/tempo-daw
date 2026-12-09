@@ -22,7 +22,7 @@ struct QuadInstance {
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
-@group(0) @binding(1) var<storage, read> quads: array<QuadInstance>;
+@group(1) @binding(0) var<storage, read> quads: array<QuadInstance>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
