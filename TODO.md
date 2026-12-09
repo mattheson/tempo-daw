@@ -64,7 +64,7 @@ See [prototype/docs/graphics-and-architecture-notes.md](prototype/docs/graphics-
 - [ ] Compiled audio graph (`ExecutionPlan` + `BufferPool` + persistent generational `NodeArena`) enabling glitch-free live rewiring without resetting audio tails.
 - [ ] Track insert FX chains, buses/sends, and automatic Plugin Delay Compensation (PDC).
 - [ ] Built-in core effects in `tempo-dsp` (EQ/filter, delay, reverb, compressor) + ping-pong phosphor oscilloscope / vectorscope (Shader 3).
-- [ ] Disk read-ahead streaming thread for long stems/recordings.
+- [ ] Hybrid RAM-vs-disk streaming (`AudioAsset::{InMemory, Streamed}`): keep short clips (`<= 15-30s`) in RAM and stream longer stems via fixed `65,536`-frame chunks on a background disk reader thread, with ~50–100 ms pinned RAM pre-roll at clip `source_offset` / `LoopRegion.start`, proxy PCM cache for sample-accurate compressed seeking, and lock-free chunk swaps + deferred GC drops (keep `AudioRenderer` reading through an `AudioAsset` sample-access helper so `Project`/`Command`/UI stay untouched).
 - [ ] Streaming chunked GPU waveform peak cache: reserve a reusable 64 MiB GPU staging buffer to compute and cache the persistent mipmap pyramid in chunks (supporting multi-hour stems and disk-cached `.peaks` files), uploading only the tiny visible raw-PCM window on demand when zoomed in to sample level (`< 32 spp`).
 
 ---
