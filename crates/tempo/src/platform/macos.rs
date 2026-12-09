@@ -3,19 +3,23 @@
 //! # Thread Contract
 //! **Main thread only.** All AppKit and CoreAnimation calls require [`MainThreadMarker`].
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 
 use objc2::rc::Retained;
-use objc2::runtime::Sel;
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2::runtime::{ProtocolObject, Sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSMenu, NSMenuItem, NSWindow,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSMenu, NSMenuItem, NSView, NSViewLayerContentsRedrawPolicy, NSWindow,
+    NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
-use objc2_quartz_core::CAMetalLayer;
+use objc2_foundation::{
+    NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
+};
+use objc2_quartz_core::{CALayer, CALayerDelegate, CAMetalLayer, CATransaction};
 
 use crate::gpu::GpuState;
 
@@ -56,36 +60,38 @@ pub(super) fn run() {
         w.setAppearance(Some(&dark));
     }
     w.center();
-    w.makeKeyAndOrderFront(None);
 
     let scale = w.backingScaleFactor().max(1.0);
-    let s = |f: f64| (f * scale).round();
-
-    let phys_w = s(800.);
-    let phys_h = s(600.);
+    let phys_w = (r.size.width * scale).round().max(1.0);
+    let phys_h = (r.size.height * scale).round().max(1.0);
 
     let l = CAMetalLayer::new();
+    l.setOpaque(true);
     l.setContentsScale(scale);
     l.setDrawableSize(CGSize::new(phys_w, phys_h));
 
-    let v = w.contentView().expect("has content view");
-
-    v.setLayer(Some(&l));
-    v.setWantsLayer(true);
-
-    // SAFETY: `l` is a valid, initialized `CAMetalLayer` declared before `gpu` (and also retained
-    // by `v`), so it outlives `GpuState` on the main thread.
-    let mut gpu = unsafe {
+    // SAFETY: `l` is a valid, initialized `CAMetalLayer` moved into `TempoViewIvars` after `gpu`
+    // (so `gpu` drops before `l`) on the main thread.
+    let gpu = unsafe {
         GpuState::from_metal_layer(
             Retained::as_ptr(&l) as *mut c_void,
             phys_w as u32,
             phys_h as u32,
         )
     };
-    gpu.render();
+
+    let view = TempoView::new(mtm, r, l, gpu);
+    w.setContentView(Some(&view));
+    w.setDelegate(Some(ProtocolObject::from_ref(&*view)));
+    app.setDelegate(Some(ProtocolObject::from_ref(&*view)));
+
+    w.makeKeyAndOrderFront(None);
+    view.ivars().metal_layer.setNeedsDisplay();
 
     app.activate();
     app.run();
+    w.setDelegate(None);
+    app.setDelegate(None);
 }
 
 fn setup_menu(mtm: MainThreadMarker, app: &NSApplication) {
@@ -146,4 +152,155 @@ fn menu_item(
 ) -> Retained<NSMenuItem> {
     // SAFETY: we are on the main thread based on `mtm`
     unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, Some(action), key) }
+}
+
+struct TempoViewIvars {
+    // Declared before `metal_layer` so `GpuState` (and its `'static` surface) drops first.
+    gpu: RefCell<GpuState>,
+    metal_layer: Retained<CAMetalLayer>,
+}
+
+// SAFETY: `TempoView` subclasses `NSView` on the main thread; every `#[unsafe(method(...))]`
+// selector and signature matches the corresponding AppKit/QuartzCore override or protocol method.
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TempoViewIvars]
+    struct TempoView;
+
+    unsafe impl NSObjectProtocol for TempoView {}
+
+    unsafe impl CALayerDelegate for TempoView {
+        #[unsafe(method(displayLayer:))]
+        fn display_layer(&self, _layer: &CALayer) {
+            self.update_drawable_size(self.bounds().size);
+            let layer = &self.ivars().metal_layer;
+            // Synchronize Metal presentation with the active `CATransaction` so live-resize
+            // frames commit atomically with the window's new bounds.
+            layer.setPresentsWithTransaction(true);
+            self.ivars().gpu.borrow_mut().render();
+            layer.setPresentsWithTransaction(false);
+        }
+    }
+
+    unsafe impl NSWindowDelegate for TempoView {
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, notification: &NSNotification) {
+            let Some(obj) = notification.object() else {
+                return;
+            };
+            let Ok(window) = obj.downcast::<NSWindow>() else {
+                return;
+            };
+            if window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+            {
+                self.ivars().metal_layer.setNeedsDisplay();
+            }
+        }
+
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            self.ivars().metal_layer.setNeedsDisplay();
+        }
+    }
+
+    unsafe impl NSApplicationDelegate for TempoView {
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn application_should_terminate_after_last_window_closed(
+            &self,
+            _sender: &NSApplication,
+        ) -> bool {
+            true
+        }
+    }
+
+    impl TempoView {
+        #[unsafe(method_id(makeBackingLayer))]
+        fn make_backing_layer(&self) -> Retained<CALayer> {
+            self.ivars().metal_layer.clone().into_super()
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            let old_size = self.frame().size;
+            if (old_size.width - new_size.width).abs() < f64::EPSILON
+                && (old_size.height - new_size.height).abs() < f64::EPSILON
+            {
+                return;
+            }
+            // SAFETY: `self` is an initialized `NSView` subclass on the main thread; forwarding
+            // `setFrameSize:` matches `NSView`'s `(NSSize) -> void` signature.
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+            self.update_drawable_size(new_size);
+        }
+
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn view_did_change_backing_properties(&self) {
+            // SAFETY: `self` is an initialized `NSView` subclass on the main thread; forwarding
+            // `viewDidChangeBackingProperties` matches `NSView`'s `() -> void` signature.
+            let _: () = unsafe { msg_send![super(self), viewDidChangeBackingProperties] };
+            self.update_drawable_size(self.bounds().size);
+            self.ivars().metal_layer.setNeedsDisplay();
+        }
+    }
+);
+
+impl TempoView {
+    fn new(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        metal_layer: Retained<CAMetalLayer>,
+        gpu: GpuState,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(TempoViewIvars {
+            gpu: RefCell::new(gpu),
+            metal_layer,
+        });
+        // SAFETY: `this` is freshly allocated on the main thread with initialized ivars;
+        // `NSView`'s designated initializer `initWithFrame:` returns a retained `TempoView`.
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        // Set `wantsLayer` before `DuringViewResize` so AppKit wires `makeBackingLayer` and
+        // routes live-resize redraws to `CALayerDelegate::displayLayer:`.
+        view.setWantsLayer(true);
+        view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
+
+        view
+    }
+
+    /// Sync `CAMetalLayer` scale and `GpuState` swapchain size inside a disabled-actions
+    /// `CATransaction` so CoreAnimation never implicitly animates layer geometry during resize.
+    fn update_drawable_size(&self, size: NSSize) {
+        let layer = &self.ivars().metal_layer;
+        let scale = self
+            .window()
+            .map(|w| w.backingScaleFactor())
+            .unwrap_or_else(|| layer.contentsScale())
+            .max(1.0);
+        let phys_w = (size.width * scale).round().max(1.0);
+        let phys_h = (size.height * scale).round().max(1.0);
+
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        if (layer.contentsScale() - scale).abs() > f64::EPSILON {
+            layer.setContentsScale(scale);
+        }
+        let cur_drawable = layer.drawableSize();
+        if (cur_drawable.width - phys_w).abs() > f64::EPSILON
+            || (cur_drawable.height - phys_h).abs() > f64::EPSILON
+        {
+            layer.setDrawableSize(CGSize::new(phys_w, phys_h));
+        }
+        self.ivars()
+            .gpu
+            .borrow_mut()
+            .resize(phys_w as u32, phys_h as u32);
+        CATransaction::commit();
+    }
 }
