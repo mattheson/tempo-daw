@@ -1,5 +1,5 @@
 [workspace]
 resolver = "3"
 # Add your new crates here (e.g. members = ["crates/*"]) once you create them.
-members = []
+members = ["crates/tempo"]
 exclude = ["prototype", "old"]
