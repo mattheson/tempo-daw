@@ -6,19 +6,7 @@ use std::path::{Path, PathBuf};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
-    CODEC_TYPE_FLAC, CODEC_TYPE_NULL, CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_F32BE,
-    CODEC_TYPE_PCM_F32BE_PLANAR, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F32LE_PLANAR,
-    CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64BE_PLANAR, CODEC_TYPE_PCM_F64LE,
-    CODEC_TYPE_PCM_F64LE_PLANAR, CODEC_TYPE_PCM_MULAW, CODEC_TYPE_PCM_S8, CODEC_TYPE_PCM_S8_PLANAR,
-    CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16BE_PLANAR, CODEC_TYPE_PCM_S16LE,
-    CODEC_TYPE_PCM_S16LE_PLANAR, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24BE_PLANAR,
-    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S24LE_PLANAR, CODEC_TYPE_PCM_S32BE,
-    CODEC_TYPE_PCM_S32BE_PLANAR, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_S32LE_PLANAR,
-    CODEC_TYPE_PCM_U8, CODEC_TYPE_PCM_U8_PLANAR, CODEC_TYPE_PCM_U16BE, CODEC_TYPE_PCM_U16BE_PLANAR,
-    CODEC_TYPE_PCM_U16LE, CODEC_TYPE_PCM_U16LE_PLANAR, CODEC_TYPE_PCM_U24BE,
-    CODEC_TYPE_PCM_U24BE_PLANAR, CODEC_TYPE_PCM_U24LE, CODEC_TYPE_PCM_U24LE_PLANAR,
-    CODEC_TYPE_PCM_U32BE, CODEC_TYPE_PCM_U32BE_PLANAR, CODEC_TYPE_PCM_U32LE,
-    CODEC_TYPE_PCM_U32LE_PLANAR, CodecType, DecoderOptions,
+    CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CodecType, DecoderOptions,
 };
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
@@ -305,7 +293,7 @@ impl AudioData {
             }
         }
 
-        if has_authoritative_n_frames(codec) {
+        if !has_estimated_n_frames(codec) {
             if let Some(expected) = expected_n_frames {
                 if (mono_mix.len() as u64) < expected {
                     return Err(DecodeError::Truncated {
@@ -360,49 +348,13 @@ impl AudioData {
     }
 }
 
-fn has_authoritative_n_frames(codec: CodecType) -> bool {
-    matches!(
-        codec,
-        CODEC_TYPE_FLAC
-            | CODEC_TYPE_PCM_S32LE
-            | CODEC_TYPE_PCM_S32LE_PLANAR
-            | CODEC_TYPE_PCM_S32BE
-            | CODEC_TYPE_PCM_S32BE_PLANAR
-            | CODEC_TYPE_PCM_S24LE
-            | CODEC_TYPE_PCM_S24LE_PLANAR
-            | CODEC_TYPE_PCM_S24BE
-            | CODEC_TYPE_PCM_S24BE_PLANAR
-            | CODEC_TYPE_PCM_S16LE
-            | CODEC_TYPE_PCM_S16LE_PLANAR
-            | CODEC_TYPE_PCM_S16BE
-            | CODEC_TYPE_PCM_S16BE_PLANAR
-            | CODEC_TYPE_PCM_S8
-            | CODEC_TYPE_PCM_S8_PLANAR
-            | CODEC_TYPE_PCM_U32LE
-            | CODEC_TYPE_PCM_U32LE_PLANAR
-            | CODEC_TYPE_PCM_U32BE
-            | CODEC_TYPE_PCM_U32BE_PLANAR
-            | CODEC_TYPE_PCM_U24LE
-            | CODEC_TYPE_PCM_U24LE_PLANAR
-            | CODEC_TYPE_PCM_U24BE
-            | CODEC_TYPE_PCM_U24BE_PLANAR
-            | CODEC_TYPE_PCM_U16LE
-            | CODEC_TYPE_PCM_U16LE_PLANAR
-            | CODEC_TYPE_PCM_U16BE
-            | CODEC_TYPE_PCM_U16BE_PLANAR
-            | CODEC_TYPE_PCM_U8
-            | CODEC_TYPE_PCM_U8_PLANAR
-            | CODEC_TYPE_PCM_F32LE
-            | CODEC_TYPE_PCM_F32LE_PLANAR
-            | CODEC_TYPE_PCM_F32BE
-            | CODEC_TYPE_PCM_F32BE_PLANAR
-            | CODEC_TYPE_PCM_F64LE
-            | CODEC_TYPE_PCM_F64LE_PLANAR
-            | CODEC_TYPE_PCM_F64BE
-            | CODEC_TYPE_PCM_F64BE_PLANAR
-            | CODEC_TYPE_PCM_ALAW
-            | CODEC_TYPE_PCM_MULAW
-    )
+// MPEG streams without a Xing/VBRI header estimate `n_frames` from file size and frame 0's
+// bitrate, which can disagree with the actual decoded frame count on VBR files.
+//
+// All other enabled demuxers (WAV/PCM, FLAC, Ogg/Vorbis) report exact container frame counts
+// when `enable_gapless` is disabled.
+fn has_estimated_n_frames(codec: CodecType) -> bool {
+    matches!(codec, CODEC_TYPE_MP1 | CODEC_TYPE_MP2 | CODEC_TYPE_MP3)
 }
 
 fn format_options() -> FormatOptions {
