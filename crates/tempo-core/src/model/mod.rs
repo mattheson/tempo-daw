@@ -15,7 +15,7 @@ pub mod command;
 pub mod project;
 pub mod time;
 
-pub use audio::{AudioData, DecodeError, INTERNAL_SAMPLE_CEILING, sanitize_internal_sample};
+pub use audio::{AudioData, DecodeError};
 pub use command::{Command, CommandOutcome, TrimAnchor};
 pub use project::{
     AssetStore, AudioAssetId, AudioClip, ClipId, ColorRgb, DEFAULT_SAMPLE_RATE, LoopRegion,

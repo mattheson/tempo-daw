@@ -34,6 +34,7 @@ Every crate root (`lib.rs`, `main.rs`) and major subsystem root (`model`, `dsp`,
 
 ### 2. Item Doc Comments (`///`)
 - **Lead with one tight summary sentence** (rustdoc displays the first paragraph in module index tables).
+- **Keep paragraphs short and scannable:** separate distinct sentences, edge cases, or invariants with blank `///` lines or short bullet lists — avoid dense multi-sentence walls of text.
 - **Use intra-doc links** (`[`Tick`]`, `[`AudioRenderer::render_block`]`) instead of plain backticks when referencing in-scope or reachable Rust symbols, so rustdoc verifies them.
 - **Always state units & coordinate spaces** whenever non-obvious:
   - Musical time (`Tick`, `960_000 PPQN`) vs sample counts (`u64` at output device SR vs asset native SR).

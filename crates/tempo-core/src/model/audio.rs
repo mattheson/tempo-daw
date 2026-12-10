@@ -27,27 +27,9 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use thiserror::Error;
 
+use crate::dsp::sanitize_internal_sample;
+
 use super::time::AssetSample;
-
-/// Generous internal headroom ceiling (`1000.0`, `+60 dBFS`) preventing corrupt source floats from
-/// overflowing `f32` into `Inf`/`NaN` downstream.
-pub const INTERNAL_SAMPLE_CEILING: f32 = 1000.0;
-
-/// Subnormal flush threshold (`1e-24`, `-480 dBFS`), inaudible and bit-transparent for real audio.
-const SUBNORMAL_FLOOR: f32 = 1e-24;
-
-/// Sanitize one internal PCM sample: replace non-finite/subnormal floats with `0.0` and clamp
-/// extreme magnitudes to `±`[`INTERNAL_SAMPLE_CEILING`].
-#[inline]
-pub fn sanitize_internal_sample(s: f32) -> f32 {
-    if !s.is_finite() || s.abs() < SUBNORMAL_FLOOR {
-        0.0
-    } else if s.abs() > INTERNAL_SAMPLE_CEILING {
-        s.clamp(-INTERNAL_SAMPLE_CEILING, INTERNAL_SAMPLE_CEILING)
-    } else {
-        s
-    }
-}
 
 /// Errors produced when decoding an audio file into [`AudioData`].
 #[derive(Debug, Error)]
@@ -121,7 +103,7 @@ impl AudioData {
             channels[0]
                 .iter()
                 .zip(channels[1].iter())
-                .map(|(&l, &r)| 0.5 * (l + r))
+                .map(|(&l, &r)| sanitize_internal_sample(0.5 * (l + r)))
                 .collect()
         };
         Some(Self {
@@ -318,7 +300,7 @@ impl AudioData {
                     };
                     channels[0].push(left);
                     channels[1].push(right);
-                    mono_mix.push(0.5 * (left + right));
+                    mono_mix.push(sanitize_internal_sample(0.5 * (left + right)));
                 }
             }
         }
@@ -458,6 +440,14 @@ mod tests {
         assert_eq!(stereo.channel(0).unwrap(), &[0.0, 0.4]);
         assert_eq!(stereo.channel(1).unwrap(), &[1000.0, 0.6]);
         assert_eq!(stereo.mono_mix(), &[500.0, 0.5]);
+
+        // Stereo average of `(1e-24, 0.0)` falls below `1e-24` and must be sanitized to `0.0`
+        // so `mono_mix()` upholds the same sample invariant as channel planes.
+        let sub_mix =
+            AudioData::from_planar(48_000, vec![vec![1e-24], vec![0.0]]).expect("valid stereo");
+        assert_eq!(sub_mix.channel(0).unwrap(), &[1e-24]);
+        assert_eq!(sub_mix.channel(1).unwrap(), &[0.0]);
+        assert_eq!(sub_mix.mono_mix(), &[0.0]);
     }
 
     #[test]
