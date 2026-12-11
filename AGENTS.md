@@ -43,6 +43,7 @@ Every crate root (`lib.rs`, `main.rs`) and major subsystem root (`model`, `dsp`,
 - **Always state thread/RT contracts** on types crossing thread boundaries (`TripleBufferTx`/`Rx`, `Telemetry`, `AudioEngine`, `JobRunner`, `ImportManager`).
 - **Skip doc-spam** on self-evident getters, trivial setters, or obvious struct fields unless there is a non-obvious default, clamp, or invariant (e.g. fallback to `DEFAULT_SAMPLE_RATE`).
 - **Never document call sites or consumers:** describe what an item does and its own invariants/contract — never list where or by whom it is called (e.g. avoid `"used by X"`, `"called from Y"`), because callers change and comments go stale.
+- **Keep generic primitives role-based, not tier-bound:** in docs for reusable/generic types (e.g. `TripleBuffer<T>`, `Smoother`, `StereoBuffer`), describe execution in terms of role (`"on the caller's thread"`, `"writer"`, `"reader"`) rather than hardcoding specific application threads or concrete payload types. Reserve concrete thread-tier names (`Main thread`, `CoreAudio RT thread`) for domain types actually bound to those tiers.
 
 ### 3. Inline Comments (`//`)
 - **Explain *why*, never *what*:** keep inline comments for non-obvious invariants, math tricks (telescoping endpoint deltas, IEEE-754 `fetch_max`, OKLab mixing), platform/GPU quirks (`setWantsLayer` before `DuringViewResize`, `presentsWithTransaction`, `setReleasedWhenClosed(false)`), and ordering constraints.
